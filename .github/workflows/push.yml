@@ -125,6 +125,8 @@ jobs:
         run: cargo test
   docker:
     runs-on: ubuntu-24.04-arm
+    needs: [super-linter, mypy, pytest, rust]
+    if: success()
     permissions:
       contents: read
       packages: write
@@ -153,7 +155,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
   notify:
-    needs: [super-linter, mypy, pytest, rust]
+    needs: [docker]
     if: >-
       success() &&
       github.event_name == 'push' &&
