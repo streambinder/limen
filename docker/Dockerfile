@@ -42,9 +42,16 @@ RUN curl -fsSL "https://github.com/facebookincubator/muse-gadget-sdk/archive/${M
 
 # Patch: the stock 60s chat timeout (REQUEST_TIMEOUT_S) is far too short
 # for real Muse turns; raise it to 30 minutes inside our own image.
+# The 256 KiB per-event cap (MAX_CHAT_EVENT_BYTES) is too small too:
+# the replay of a long session delivers bigger event lines, and the
+# wait dies on them; raise it to 4 MiB inside our own image.
 RUN sed -i 's/^REQUEST_TIMEOUT_S = 60$/REQUEST_TIMEOUT_S = 1800/' \
         /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/link_client.py \
+    && sed -i 's/^MAX_CHAT_EVENT_BYTES = 256 \* 1024$/MAX_CHAT_EVENT_BYTES = 4 * 1024 * 1024/' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/link_client.py \
     && grep -n '^REQUEST_TIMEOUT_S' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/link_client.py \
+    && grep -n '^MAX_CHAT_EVENT_BYTES' \
         /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/link_client.py
 
 # Commands Muse runs on this device execute as this unprivileged account.
