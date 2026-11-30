@@ -14,6 +14,16 @@ assistant text. The shim extracts text from the receipt when it can.
 A client opts out of the wait per request with
 `"wait_reply": false`. The call then returns the receipt immediately.
 
+## Incremental turns
+
+The Muse keeps the session history, so the shim sends only the
+new tail of each request: everything after the last assistant
+message. A first turn sends the whole request. A follow-up turn
+sends only the new user message, or the new tool results. No
+state is kept on the shim: the tail is the part of the request
+the Muse has not seen yet. A turn whose tail renders empty, for
+example an empty tool result, falls back to the full history.
+
 ## Streaming completions
 
 A call with `stream: true` opens a subscription on the session. The
@@ -67,10 +77,10 @@ in that shape becomes a real OpenAI response with `tool_calls`
 and `finish_reason: tool_calls`; any other reply comes back as
 plain text. Tools execute on the client, never in the shim.
 
-Follow-up turns carry the tool history as text: an assistant
-message with `tool_calls` and a `tool` message with its result
-render as prompt lines, with the result labelled by its tool
-name. `tool_choice: "none"` skips the injection; a
+A follow-up turn sends only the new tool results, rendered as
+prompt lines with the result labelled by its tool name. The
+assistant call that named the tool stays in the session history
+and is not re-sent. `tool_choice: "none"` skips the injection; a
 `{"type": "function", "function": {"name": ...}}` choice requires
 that tool. A streaming request with tools is answered as one
 buffered SSE chunk plus `[DONE]`, never as live deltas: the

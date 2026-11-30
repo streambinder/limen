@@ -106,10 +106,18 @@ fn tool_call_lines(map: &serde_json::Map<String, Value>) -> Vec<String> {
 /// tool calls and `tool` results render as text lines too, so the
 /// follow-up turn carries the tool history.
 pub fn build_prompt(messages: &Value) -> String {
+    build_prompt_from(messages, 0)
+}
+
+/// Flatten the request messages from `start` onward. Tool names
+/// still come from the whole request, so a `tool` result keeps the
+/// tool it answers even when the assistant call that named it sits
+/// before `start`.
+pub fn build_prompt_from(messages: &Value, start: usize) -> String {
     let names = tool_call_names(messages);
     let mut lines = Vec::new();
     if let Value::Array(items) = messages {
-        for item in items {
+        for item in items.iter().skip(start) {
             let Some(map) = item.as_object() else {
                 continue;
             };
@@ -137,6 +145,31 @@ pub fn build_prompt(messages: &Value) -> String {
         }
     }
     lines.join("\n\n")
+}
+
+/// Render only the new tail of the request: everything after the
+/// last assistant message. The Muse keeps the session history, so
+/// re-sending it every turn only grows the prompt; the tail is the
+/// part the Muse has not seen yet. A request with no assistant
+/// message renders in full (the first turn), and one that ends with
+/// an assistant message renders that message alone.
+pub fn build_prompt_incremental(messages: &Value) -> String {
+    let Value::Array(items) = messages else {
+        return String::new();
+    };
+    let mut start = 0;
+    for (index, item) in items.iter().enumerate() {
+        if item
+            .as_object()
+            .is_some_and(|map| map.get("role").and_then(Value::as_str) == Some("assistant"))
+        {
+            start = index + 1;
+        }
+    }
+    if start >= items.len() && !items.is_empty() {
+        start = items.len() - 1;
+    }
+    build_prompt_from(messages, start)
 }
 
 /// Best-effort extraction of assistant text from a reply payload:
@@ -209,6 +242,73 @@ pub fn json_fallback(response: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn incremental_first_turn_renders_all() {
+        let messages = json!([
+            {"role": "system", "content": "rules"},
+            {"role": "user", "content": "hi"}
+        ]);
+        assert_eq!(
+            build_prompt_incremental(&messages),
+            "system: rules\n\nuser: hi"
+        );
+    }
+
+    #[test]
+    fn incremental_renders_only_tail() {
+        let messages = json!([
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "two"},
+            {"role": "user", "content": "three"}
+        ]);
+        assert_eq!(build_prompt_incremental(&messages), "user: three");
+    }
+
+    #[test]
+    fn incremental_renders_all_tool_results() {
+        let messages = json!([
+            {"role": "user", "content": "multiply and grep"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "multiply", "arguments": "{\"a\": 17, \"b\": 23}"}},
+                {"id": "call_2", "type": "function",
+                 "function": {"name": "grep", "arguments": "{\"pattern\": \"x\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "391"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "match"}
+        ]);
+        let prompt = build_prompt_incremental(&messages);
+        assert!(prompt.contains("tool multiply: 391"));
+        assert!(prompt.contains("tool grep: match"));
+        assert!(!prompt.contains("multiply and grep"));
+    }
+
+    #[test]
+    fn incremental_empty_tail_falls_back_to_last() {
+        let messages = json!([
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "two"}
+        ]);
+        assert_eq!(build_prompt_incremental(&messages), "assistant: two");
+    }
+
+    #[test]
+    fn incremental_consecutive_user_messages() {
+        let messages = json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"},
+            {"role": "user", "content": "d"}
+        ]);
+        assert_eq!(build_prompt_incremental(&messages), "user: c\n\nuser: d");
+    }
+
+    #[test]
+    fn incremental_empty_and_non_array() {
+        assert_eq!(build_prompt_incremental(&json!([])), "");
+        assert_eq!(build_prompt_incremental(&Value::Null), "");
+    }
 
     #[test]
     fn message_text_variants() {

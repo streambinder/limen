@@ -26,7 +26,7 @@ use crate::gadget::{Gadget, GadgetError, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, resolve_model};
-use crate::prompt::{build_prompt, extract_text, json_fallback};
+use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::tools::{
     ToolCall, ToolDef, parse_tool_calls, parse_tool_choice, parse_tools, tool_appendix,
@@ -415,7 +415,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let tools = parse_tools(body);
         let tool_choice = parse_tool_choice(body);
         let tools_on = tools_active(&tools, &tool_choice);
-        let mut prompt = build_prompt(body.get("messages").unwrap_or(&Value::Null));
+        let messages = body.get("messages").unwrap_or(&Value::Null);
+        // The Muse keeps the session history, so the shim sends
+        // only the new tail: everything after the last assistant
+        // message. No state is kept: the tail is the part of the
+        // request the Muse has not seen yet.
+        let mut prompt = build_prompt_incremental(messages);
         // The image rides with this turn: one per request, format
         // and size enforced here, before the service ever sees it.
         // It validates first, so a bad image reports its own error
@@ -423,7 +428,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let image = if listen_only {
             None
         } else {
-            match extract_image(body.get("messages").unwrap_or(&Value::Null)) {
+            match extract_image(messages) {
                 Ok(image) => image,
                 Err(message) => {
                     return json_response(
@@ -433,6 +438,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
             }
         };
+        // A tail that renders empty (for example an empty tool
+        // result) falls back to the full history, as before, so
+        // the turn still reaches the Muse.
+        if prompt.is_empty() && !listen_only && image.is_none() {
+            prompt = build_prompt(messages);
+        }
         // An image-only turn still needs words for the service, so
         // the shim supplies the minimal text itself.
         if prompt.is_empty() && !listen_only {
@@ -1666,6 +1677,9 @@ mod tests {
 
     #[tokio::test]
     async fn post_tool_history_renders_in_prompt() {
+        // The tail is the tool result: the earlier user question
+        // and the assistant call that named the tool are already
+        // in the session history, so they are not re-sent.
         let gadget = gadget_with_reply(json!({
             "ok": true,
             "reply": "The product is 391.",
@@ -1679,16 +1693,104 @@ mod tests {
                     {"id": "call_1", "type": "function",
                      "function": {"name": "multiply", "arguments": "{\"a\": 17, \"b\": 23}"}}
                 ]},
-                {"role": "tool", "tool_call_id": "call_1", "content": "391"},
-                {"role": "user", "content": "thanks"}
+                {"role": "tool", "tool_call_id": "call_1", "content": "391"}
             ], "model": "muse",
             "tools": [{"type": "function", "function": {"name": "multiply", "description": "Multiply"}}]}"#,
         )
         .await;
         assert_eq!(status, 200);
         let prompt = gadget.ask_calls.lock().unwrap()[0].0.clone();
-        assert!(prompt.contains("[called tool `multiply` with arguments"));
         assert!(prompt.contains("tool multiply: 391"));
+        assert!(!prompt.contains("what is 17 times 23?"));
+    }
+
+    #[tokio::test]
+    async fn post_completion_sends_only_new_tail() {
+        // Two turns on one server: the second request carries the
+        // first turn's messages again, but only the new user
+        // message is sent to the service.
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": "first answer", "response": "receipt"})),
+            Ok(json!({"ok": true, "reply": "second answer", "response": "receipt"})),
+        ]));
+        let replies = Arc::new(FakeReplyWait::panicking());
+        let server = serve_with(config_open(), gadget.clone(), replies).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"messages": [{"role": "user", "content": "first question"}], "model": "muse"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _, _) = post(
+            server.port,
+            r#"{"messages": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "first answer"},
+                {"role": "user", "content": "second question"}], "model": "muse"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "user: first question");
+        assert_eq!(calls[1].0, "user: second question");
+    }
+
+    #[tokio::test]
+    async fn post_completion_tail_keeps_all_tool_results() {
+        // A turn that answers several tool calls sends every
+        // result, not just the last message.
+        let gadget = gadget_with_reply(json!({
+            "ok": true,
+            "reply": "done",
+            "response": "receipt",
+        }));
+        let (status, _, _) = completion_case(
+            gadget.clone(),
+            r#"{"messages": [
+                {"role": "user", "content": "multiply and grep"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "multiply", "arguments": "{\"a\": 17, \"b\": 23}"}},
+                    {"id": "call_2", "type": "function",
+                     "function": {"name": "grep", "arguments": "{\"pattern\": \"x\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "391"},
+                {"role": "tool", "tool_call_id": "call_2", "content": "match"}
+            ], "model": "muse",
+            "tools": [{"type": "function", "function": {"name": "multiply", "description": "Multiply"}}]}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let prompt = gadget.ask_calls.lock().unwrap()[0].0.clone();
+        assert!(prompt.contains("tool multiply: 391"));
+        assert!(prompt.contains("tool grep: match"));
+        assert!(!prompt.contains("multiply and grep"));
+    }
+
+    #[tokio::test]
+    async fn post_completion_empty_tail_falls_back_to_history() {
+        // A tail that renders empty (an empty tool result) falls
+        // back to the full history instead of failing the turn.
+        let gadget = gadget_with_reply(json!({
+            "ok": true,
+            "reply": "done",
+            "response": "receipt",
+        }));
+        let (status, _, _) = completion_case(
+            gadget.clone(),
+            r#"{"messages": [
+                {"role": "user", "content": "run the silent command"},
+                {"role": "assistant", "content": "running it"},
+                {"role": "tool", "tool_call_id": "call_1", "content": ""}
+            ], "model": "muse"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let prompt = gadget.ask_calls.lock().unwrap()[0].0.clone();
+        assert!(prompt.contains("run the silent command"));
     }
 
     #[tokio::test]
