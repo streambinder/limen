@@ -167,22 +167,17 @@ static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 /// Parse a `{"tool_calls": [...]}` JSON object out of the reply
 /// text: the whole text, else the outermost braces, with an optional
 /// markdown fence stripped. The Muse sometimes slips a character:
-/// a lone invalid escape such as `\d` in a regex, or a missing
-/// closing brace. Those two slips are repaired and retried before
-/// giving up, so one malformed reply does not stall the loop. A
-/// reply cut off mid-value is never completed: it goes to the
-/// correction turn instead.
+/// a lone invalid escape such as `\d` in a regex, a missing
+/// closing brace, or a closer dropped before the comma between two
+/// calls. Those slips are repaired and retried before giving up,
+/// so one malformed reply does not stall the loop. A reply cut off
+/// mid-value is never completed: it goes to the correction turn
+/// instead.
 /// Names must match a defined tool and arguments must be an object
 /// (or a JSON string holding one); anything else returns None and
 /// the reply stays plain text.
 pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> {
-    let mut trimmed = text.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-    {
-        trimmed = rest.trim().strip_suffix("```").unwrap_or(rest).trim();
-    }
+    let trimmed = strip_fence(text);
     let repaired = repair_escapes(trimmed);
     let balanced = repair_braces(&repaired);
     // The brace repair only runs on a text that ends with a closer:
@@ -212,7 +207,28 @@ pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> 
             return Some(calls);
         }
     }
+    for base in [trimmed, repaired.as_str()] {
+        if let Some(fixed) = repair_missing_closer(base)
+            && let Some(calls) = try_parse_calls(&fixed, tools)
+        {
+            return Some(calls);
+        }
+    }
     None
+}
+
+/// Strip a markdown fence and surrounding whitespace: the reply
+/// proper, for parsing and for the diagnosis.
+fn strip_fence(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+    {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    }
 }
 
 /// Parse one candidate JSON text into tool calls, or None.
@@ -335,6 +351,120 @@ fn repair_braces(text: &str) -> String {
         out.push(if open == '{' { '}' } else { ']' });
     }
     out
+}
+
+/// Opening and closing braces outside strings, for the diagnosis.
+fn brace_balance(text: &str) -> (usize, usize) {
+    let mut open = 0;
+    let mut close = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => open += 1,
+            '}' => close += 1,
+            _ => {}
+        }
+    }
+    (open, close)
+}
+
+/// Byte indices of the structural commas in the text: a `,`
+/// outside any string. Commas inside argument strings are not
+/// separators, so they are skipped.
+fn structural_comma_positions(text: &str) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            ',' => positions.push(index),
+            _ => {}
+        }
+    }
+    positions
+}
+
+/// Insert the one `}` a reply dropped before the comma that
+/// separates two tool calls: `..."}]}, {"name": ...` is missing
+/// the closer of the first call object. The JSON error position is
+/// where the parser first noticed the break, so the structural
+/// comma just before it is the separator whose object never
+/// closed. Returns None when there is no such comma. The result
+/// is only a candidate: the caller still parses it and gives up
+/// when it does not parse.
+fn repair_missing_closer(text: &str) -> Option<String> {
+    let err = serde_json::from_str::<Value>(text).err()?;
+    let mut offset = err.column().saturating_sub(1);
+    for line in text.lines().take(err.line().saturating_sub(1)) {
+        offset += line.len() + 1;
+    }
+    let pos = structural_comma_positions(text)
+        .into_iter()
+        .rfind(|&p| p < offset)?;
+    let mut out = String::with_capacity(text.len() + 1);
+    out.push_str(&text[..pos]);
+    out.push('}');
+    out.push_str(&text[pos..]);
+    Some(out)
+}
+
+/// A one-line diagnosis of why a reply did not parse as tool
+/// calls, for the correction hint: the JSON error, and the brace
+/// balance when it does not add up. A reply that does not end with
+/// a closer was cut off mid-value, so the hint says so instead.
+/// The diagnosis names the defect, never the reply content.
+pub fn parse_diagnosis(text: &str) -> String {
+    let trimmed = strip_fence(text);
+    if !trimmed.ends_with('}') && !trimmed.ends_with(']') {
+        return "your reply looks cut off before the end; send the complete JSON object"
+            .to_string();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(_) => {
+            "the JSON parses but the tool names or arguments do not match the request".to_string()
+        }
+        Err(err) => {
+            let (open, close) = brace_balance(trimmed);
+            if open > close {
+                let missing = open - close;
+                let braces = if missing == 1 {
+                    "a closing brace is missing".to_string()
+                } else {
+                    format!("{missing} closing braces are missing")
+                };
+                format!("{err}; {open} opening braces but only {close} closing braces, so {braces}")
+            } else if close > open {
+                format!(
+                    "{err}; {close} closing braces but only {open} opening braces, so there are extra closing braces"
+                )
+            } else {
+                err.to_string()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -519,6 +649,39 @@ mod tests {
             let calls = parse_tool_calls(text, &defs()).unwrap();
             assert_eq!(calls[0].name, "read");
         }
+    }
+
+    #[test]
+    fn parse_repairs_missing_brace_before_comma() {
+        // A two-call reply whose first call object lost its closer
+        // before the comma separating it from the second call: a
+        // slip seen in one live reply. The calls must parse with
+        // their full arguments, not truncated ones.
+        let text = r#"{"tool_calls": [{"name": "read", "arguments": {"path": "/tmp/work/file.txt"}, {"name": "multiply", "arguments": {"a": 2, "b": 3}}]}"#;
+        let calls = parse_tool_calls(text, &defs()).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments, json!({"path": "/tmp/work/file.txt"}));
+        assert_eq!(calls[1].name, "multiply");
+        assert_eq!(calls[1].arguments, json!({"a": 2, "b": 3}));
+        // The same slip together with a lone invalid escape: the
+        // escape repair runs first, then the closer repair.
+        let both = r#"{"tool_calls": [{"name": "read", "arguments": {"command": "grep -E '(\d+)' /tmp/work/list.txt"}, {"name": "multiply", "arguments": {"a": 2, "b": 3}}]}"#;
+        let calls = parse_tool_calls(both, &defs()).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(
+            calls[0].arguments,
+            json!({"command": "grep -E '(\\d+)' /tmp/work/list.txt"})
+        );
+    }
+
+    #[test]
+    fn parse_diagnosis_names_the_defect() {
+        let missing = r#"{"tool_calls": [{"name": "read", "arguments": {"path": "/tmp/work/file.txt"}, {"name": "multiply", "arguments": {"a": 2, "b": 3}}]}"#;
+        assert!(parse_diagnosis(missing).contains("a closing brace is missing"));
+        let cut_off = r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17"#;
+        assert!(parse_diagnosis(cut_off).contains("cut off"));
     }
 
     #[test]
