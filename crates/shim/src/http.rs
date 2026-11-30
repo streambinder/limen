@@ -29,8 +29,8 @@ use crate::model::{model_list, resolve_model};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::tools::{
-    ToolCall, ToolDef, parse_tool_calls, parse_tool_choice, parse_tools, tool_appendix,
-    tools_active,
+    ToolCall, ToolDef, parse_diagnosis, parse_tool_calls, parse_tool_choice, parse_tools,
+    tool_appendix, tools_active,
 };
 use crate::translator::StreamTranslator;
 
@@ -650,10 +650,17 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     }
 
     /// The correction turn sent when a reply does not parse as tool
-    /// calls: it says the JSON shape was wrong and asks the Muse to
-    /// re-emit it, nothing else. The session already holds the tool
-    /// appendix and the failed reply, so the hint stays one line.
-    const TOOL_CALL_RETRY_HINT: &str = "Your previous reply was not valid tool_calls JSON. Reply again with ONLY the JSON object {\"tool_calls\": [{\"name\": \"<tool>\", \"arguments\": {...}}]} and nothing else.";
+    /// calls: it names what is broken in the reply, so the Muse can
+    /// fix that defect instead of re-emitting the same JSON, and
+    /// asks it to re-emit the call, nothing else. The session
+    /// already holds the tool appendix and the failed reply, so the
+    /// hint stays short.
+    fn tool_call_retry_hint(content: &str) -> String {
+        format!(
+            "Your previous reply was not valid tool_calls JSON: {}. Reply again with ONLY the JSON object {{\"tool_calls\": [{{\"name\": \"<tool>\", \"arguments\": {{...}}}}]}} and nothing else.",
+            parse_diagnosis(content)
+        )
+    }
 
     /// Parse tool calls from a turn's reply; when the reply looks
     /// like an attempted tool call but does not parse, send one
@@ -678,7 +685,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         log("tool_calls parse failed; asking the Muse to retry once");
         let retry = self
             .ask_turn_content(
-                Self::TOOL_CALL_RETRY_HINT.to_string(),
+                Self::tool_call_retry_hint(&content),
                 session_id,
                 Some(std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S)),
                 started,
@@ -1893,6 +1900,9 @@ mod tests {
         let calls = gadget.ask_calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert!(calls[1].0.contains("not valid tool_calls JSON"));
+        // The first reply was cut off mid-value, so the hint names
+        // that defect instead of asking for the same reply again.
+        assert!(calls[1].0.contains("cut off"));
     }
 
     /// When the correction turn also fails to parse, the latest

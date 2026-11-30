@@ -87,13 +87,14 @@ buffered SSE chunk plus `[DONE]`, never as live deltas: the
 tool_calls JSON would otherwise leak out as text first.
 
 The Muse sometimes slips a character when it emits the JSON: a
-lone invalid escape such as `\d` in a regular expression, or a missing closing
-brace. The shim repairs those two slips and parses the call. When
-a reply still does not parse, the shim sends one correction turn
-telling the Muse the JSON shape was wrong and asking it to re-emit
-the call; only when that turn also fails does the reply come back
-as plain text. A reply cut off mid-value is never completed from
-partial arguments: it goes straight to the correction turn.
+lone invalid escape such as `\d` in a regular expression, a missing closing
+brace, or a closer dropped before the comma between two calls. The
+shim repairs those slips and parses the call. When a reply still
+does not parse, the shim sends one correction turn naming what is
+broken in the JSON and asking the Muse to re-emit the call; only
+when that turn also fails does the reply come back as plain text.
+A reply cut off mid-value is never completed from partial
+arguments: it goes straight to the correction turn.
 
 ## Image input
 
