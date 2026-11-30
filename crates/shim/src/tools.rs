@@ -166,9 +166,15 @@ static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Parse a `{"tool_calls": [...]}` JSON object out of the reply
 /// text: the whole text, else the outermost braces, with an optional
-/// markdown fence stripped. Names must match a defined tool and
-/// arguments must be an object (or a JSON string holding one);
-/// anything else returns None and the reply stays plain text.
+/// markdown fence stripped. The Muse sometimes slips a character:
+/// a lone invalid escape such as `\d` in a regex, or a missing
+/// closing brace. Those two slips are repaired and retried before
+/// giving up, so one malformed reply does not stall the loop. A
+/// reply cut off mid-value is never completed: it goes to the
+/// correction turn instead.
+/// Names must match a defined tool and arguments must be an object
+/// (or a JSON string holding one); anything else returns None and
+/// the reply stays plain text.
 pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> {
     let mut trimmed = text.trim();
     if let Some(rest) = trimmed
@@ -177,14 +183,41 @@ pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> 
     {
         trimmed = rest.trim().strip_suffix("```").unwrap_or(rest).trim();
     }
-    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
-        let start = trimmed.find('{')?;
-        let end = trimmed.rfind('}')?;
-        if end <= start {
-            return None;
+    let repaired = repair_escapes(trimmed);
+    let balanced = repair_braces(&repaired);
+    // The brace repair only runs on a text that ends with a closer:
+    // a reply cut off mid-value has lost content, and completing it
+    // would fabricate a call from partial arguments. That reply
+    // goes to the correction turn instead.
+    let mut candidates = vec![trimmed, repaired.as_str()];
+    if trimmed.ends_with('}') || trimmed.ends_with(']') {
+        candidates.push(balanced.as_str());
+    }
+    for candidate in candidates {
+        if let Some(calls) = try_parse_calls(candidate, tools) {
+            return Some(calls);
         }
-        serde_json::from_str::<Value>(&trimmed[start..=end]).ok()
-    })?;
+    }
+    for candidate in [trimmed, repaired.as_str()] {
+        let Some(start) = candidate.find('{') else {
+            continue;
+        };
+        let Some(end) = candidate.rfind('}') else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        if let Some(calls) = try_parse_calls(&candidate[start..=end], tools) {
+            return Some(calls);
+        }
+    }
+    None
+}
+
+/// Parse one candidate JSON text into tool calls, or None.
+fn try_parse_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> {
+    let parsed = serde_json::from_str::<Value>(text).ok()?;
     let calls = parsed.get("tool_calls")?.as_array()?;
     if calls.is_empty() {
         return None;
@@ -213,6 +246,95 @@ pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> 
         });
     }
     Some(out)
+}
+
+/// Escape lone backslashes: a `\` followed by a character that is
+/// not a JSON escape (`" \ / b f n r t u`) becomes `\\`, so a regex
+/// such as `(\d+)` parses. Already-escaped backslashes are left
+/// alone.
+fn repair_escapes(text: &str) -> String {
+    const VALID: &[char] = &['"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'];
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek() {
+            None => out.push_str("\\\\"),
+            Some(&next) if VALID.contains(&next) => {
+                out.push('\\');
+                out.push(chars.next().unwrap());
+            }
+            Some(_) => out.push_str("\\\\"),
+        }
+    }
+    out
+}
+
+/// Repair a JSON text whose braces do not balance: insert a
+/// missing closer before the closer that follows it, drop an
+/// extraneous closer, and append the closers left open at the end.
+/// Braces inside strings do not count; an unterminated string is
+/// left alone. The result is only a candidate: the caller still
+/// parses it and gives up when it does not parse.
+fn repair_braces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '{' | '[' => {
+                stack.push(ch);
+                out.push(ch);
+            }
+            '}' | ']' => {
+                let want = if ch == '}' { '{' } else { '[' };
+                if stack.last() == Some(&want) {
+                    stack.pop();
+                    out.push(ch);
+                } else if stack.contains(&want) {
+                    // A closer for an opener below the top: close
+                    // the openers above it first.
+                    while let Some(&open) = stack.last() {
+                        if open == want {
+                            break;
+                        }
+                        out.push(if open == '{' { '}' } else { ']' });
+                        stack.pop();
+                    }
+                    stack.pop();
+                    out.push(ch);
+                }
+                // Else an extraneous closer: drop it.
+            }
+            _ => out.push(ch),
+        }
+    }
+    if in_string {
+        return text.to_string();
+    }
+    while let Some(open) = stack.pop() {
+        out.push(if open == '{' { '}' } else { ']' });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -356,5 +478,67 @@ mod tests {
         )
         .unwrap();
         assert_ne!(first[0].id, again[0].id);
+    }
+
+    #[test]
+    fn repair_escapes_fixes_invalid_escapes_only() {
+        assert_eq!(repair_escapes(r"a (\d+) b"), r"a (\\d+) b");
+        assert_eq!(repair_escapes(r#"a \n \" \\ b"#), r#"a \n \" \\ b"#);
+        assert_eq!(repair_escapes("trailing \\"), "trailing \\\\");
+    }
+
+    #[test]
+    fn repair_braces_fixes_unbalanced_text() {
+        assert_eq!(
+            repair_braces(r#"{"tool_calls": [{"name": "read", "arguments": {}}]}"#),
+            r#"{"tool_calls": [{"name": "read", "arguments": {}}]}"#
+        );
+        assert_eq!(
+            repair_braces(r#"{"tool_calls": [{"name": "read", "arguments": {}}]"#),
+            r#"{"tool_calls": [{"name": "read", "arguments": {}}]}"#
+        );
+        assert_eq!(
+            repair_braces(r#"{"tool_calls": [{"name": "read", "arguments": {"command": "x"}]}"#),
+            r#"{"tool_calls": [{"name": "read", "arguments": {"command": "x"}}]}"#
+        );
+        assert_eq!(repair_braces(r#"{"a": "{""#), r#"{"a": "{"}"#);
+        assert_eq!(repair_braces(r#"{"a": "}"}"#), r#"{"a": "}"}"#);
+        assert_eq!(repair_braces("{\"a\": 1}}"), "{\"a\": 1}");
+    }
+
+    #[test]
+    fn parse_repairs_malformed_reply() {
+        // A read call whose argument holds a regex with a lone `\d`
+        // escape, and whose entry brace is missing: the two slips
+        // the Muse made in one live reply. Each slip alone, and
+        // both together, must still parse.
+        let missing_brace = r#"{"tool_calls": [{"name": "read", "arguments": {"command": "grep -E '(\\d+)' /tmp/work/list.txt"}]}"#;
+        let bad_escape = r#"{"tool_calls": [{"name": "read", "arguments": {"command": "grep -E '(\d+)' /tmp/work/list.txt"}}]}"#;
+        let both = r#"{"tool_calls": [{"name": "read", "arguments": {"command": "grep -E '(\d+)' /tmp/work/list.txt"}]}"#;
+        for text in [missing_brace, bad_escape, both] {
+            let calls = parse_tool_calls(text, &defs()).unwrap();
+            assert_eq!(calls[0].name, "read");
+        }
+    }
+
+    #[test]
+    fn parse_still_rejects_unrepairable_replies() {
+        assert!(parse_tool_calls("not json at all", &defs()).is_none());
+        assert!(
+            parse_tool_calls(
+                r#"{"tool_calls": [{"name": "nope", "arguments": {}}]}"#,
+                &defs()
+            )
+            .is_none()
+        );
+        // Cut off mid-value: completing it would fabricate a call
+        // from partial arguments, so it stays unparsed.
+        assert!(
+            parse_tool_calls(
+                r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17"#,
+                &defs()
+            )
+            .is_none()
+        );
     }
 }
