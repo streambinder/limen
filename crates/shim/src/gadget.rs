@@ -305,10 +305,10 @@ impl Gadget for UnixGadget {
     }
 }
 
-/// One identity query: `{"op": "identity"}` on a fresh socket.
+/// One name query: `{"op": "muse_name"}` on a fresh socket.
 /// Returns the name, or (None, reason) when it cannot be learned.
 pub async fn query_identity_once<G: Gadget>(gadget: &G) -> (Option<String>, Option<String>) {
-    let reply = match gadget.raw(json!({"op": "identity"})).await {
+    let reply = match gadget.raw(json!({"op": "muse_name"})).await {
         Ok(reply) => reply,
         Err(e) => return (None, Some(e.to_string())),
     };
@@ -319,18 +319,14 @@ pub async fn query_identity_once<G: Gadget>(gadget: &G) -> (Option<String>, Opti
         };
         return (None, Some(error));
     }
-    let name = reply
-        .get("identity")
-        .and_then(Value::as_object)
-        .and_then(|identity| identity.get("name"))
-        .and_then(Value::as_str);
+    let name = reply.get("muse_name").and_then(Value::as_str);
     match name {
         Some(name) if !name.trim().is_empty() => (Some(name.trim().to_string()), None),
-        _ => (None, Some("no name in identity".to_string())),
+        _ => (None, Some("no name for the Muse".to_string())),
     }
 }
 
-/// Ask the service for its identity until it answers or `wait`
+/// Ask the service for the Muse's name until it answers or `wait`
 /// elapses, polling every `poll`. Returns the name, or None.
 pub async fn discover_muse_name<G: Gadget>(
     gadget: &G,
@@ -347,7 +343,7 @@ pub async fn discover_muse_name<G: Gadget>(
         reason = error;
         if Instant::now() >= deadline {
             log(&format!(
-                "identity discovery failed after {}s: {}",
+                "Muse name discovery failed after {}s: {}",
                 wait.as_secs(),
                 reason.as_deref().unwrap_or("")
             ));
@@ -885,15 +881,14 @@ mod tests {
     async fn query_identity_once_returns_name() {
         let gadget = FakeGadget::new().with_ask_replies(vec![]);
         let mut gadget = gadget;
-        gadget.raw_replies = std::sync::Mutex::new(
-            vec![Ok(json!({"ok": true, "identity": {"name": "Muse"}}))].into(),
-        );
+        gadget.raw_replies =
+            std::sync::Mutex::new(vec![Ok(json!({"ok": true, "muse_name": "Muse"}))].into());
         assert_eq!(
             query_identity_once(&gadget).await,
             (Some("Muse".to_string()), None)
         );
         let sent = gadget.raw_sent.lock().unwrap();
-        assert_eq!(*sent, vec![json!({"op": "identity"})]);
+        assert_eq!(*sent, vec![json!({"op": "muse_name"})]);
     }
 
     #[tokio::test]
@@ -942,7 +937,7 @@ mod tests {
             vec![
                 Ok(json!({"ok": false, "error": "not connected"})),
                 Ok(json!({"ok": false, "error": "not connected"})),
-                Ok(json!({"ok": true, "identity": {"name": "Muse"}})),
+                Ok(json!({"ok": true, "muse_name": "Muse"})),
             ]
             .into(),
         );
