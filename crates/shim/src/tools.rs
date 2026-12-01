@@ -435,17 +435,30 @@ fn repair_missing_closer(text: &str) -> Option<String> {
 /// calls, for the correction hint: the JSON error, and the brace
 /// balance when it does not add up. A reply that does not end with
 /// a closer was cut off mid-value, so the hint says so instead.
-/// The diagnosis names the defect, never the reply content.
-pub fn parse_diagnosis(text: &str) -> String {
+/// When the JSON parses but a call names a tool the request does
+/// not define, the hint names that tool with the tools that are
+/// available: the Muse sometimes reaches for a tool from another
+/// harness instead of one in the request. The diagnosis names the
+/// defect, never the reply content.
+pub fn parse_diagnosis(text: &str, tools: &[ToolDef]) -> String {
     let trimmed = strip_fence(text);
     if !trimmed.ends_with('}') && !trimmed.ends_with(']') {
         return "your reply looks cut off before the end; send the complete JSON object"
             .to_string();
     }
     match serde_json::from_str::<Value>(trimmed) {
-        Ok(_) => {
-            "the JSON parses but the tool names or arguments do not match the request".to_string()
-        }
+        Ok(parsed) => match unknown_tool_name(&parsed, tools) {
+            Some(name) => {
+                let available = tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("tool \"{name}\" is not available; the available tools are: {available}")
+            }
+            None => "the JSON parses but the tool names or arguments do not match the request"
+                .to_string(),
+        },
         Err(err) => {
             let (open, close) = brace_balance(trimmed);
             if open > close {
@@ -465,6 +478,19 @@ pub fn parse_diagnosis(text: &str) -> String {
             }
         }
     }
+}
+
+/// The first tool name in a parsed reply that no defined tool
+/// carries, if any.
+fn unknown_tool_name(parsed: &Value, tools: &[ToolDef]) -> Option<String> {
+    let calls = parsed.get("tool_calls")?.as_array()?;
+    for entry in calls {
+        let name = entry.get("name")?.as_str()?;
+        if !tools.iter().any(|tool| tool.name == name) {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -679,9 +705,17 @@ mod tests {
     #[test]
     fn parse_diagnosis_names_the_defect() {
         let missing = r#"{"tool_calls": [{"name": "read", "arguments": {"path": "/tmp/work/file.txt"}, {"name": "multiply", "arguments": {"a": 2, "b": 3}}]}"#;
-        assert!(parse_diagnosis(missing).contains("a closing brace is missing"));
+        assert!(parse_diagnosis(missing, &defs()).contains("a closing brace is missing"));
         let cut_off = r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17"#;
-        assert!(parse_diagnosis(cut_off).contains("cut off"));
+        assert!(parse_diagnosis(cut_off, &defs()).contains("cut off"));
+    }
+
+    #[test]
+    fn parse_diagnosis_names_an_unknown_tool() {
+        let wrong_tool = r#"{"tool_calls": [{"name": "muse.write", "arguments": {"path": "/tmp/work/out.txt", "content": "hi"}}]}"#;
+        let diagnosis = parse_diagnosis(wrong_tool, &defs());
+        assert!(diagnosis.contains("tool \"muse.write\" is not available"));
+        assert!(diagnosis.contains("available tools are: multiply, read"));
     }
 
     #[test]
