@@ -131,7 +131,7 @@ serves it as its model. `SHIM_MODEL_ALIASES` adds further names for
 the same Muse and is the fallback when discovery fails; with
 neither the shim refuses to start.
 
-Discovery asks the service for the Muse identity (`GET /identity`)
+Discovery asks the service for the Muse name (`{"op": "muse_name"}`)
 through the local socket. The service may not be registered yet
 when the shim starts, so discovery retries for up to
 `SHIM_DISCOVERY_WAIT_S` seconds.

@@ -99,9 +99,8 @@ mod tests {
     fn fake_with_identity(name: Option<&str>) -> FakeGadget {
         let mut gadget = FakeGadget::new();
         if let Some(name) = name {
-            gadget.raw_replies = std::sync::Mutex::new(
-                vec![Ok(json!({"ok": true, "identity": {"name": name}}))].into(),
-            );
+            gadget.raw_replies =
+                std::sync::Mutex::new(vec![Ok(json!({"ok": true, "muse_name": name}))].into());
         } else {
             gadget.raw_replies =
                 std::sync::Mutex::new(vec![Ok(json!({"ok": false, "error": "down"}))].into());

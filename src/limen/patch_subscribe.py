@@ -12,7 +12,9 @@ adds the streaming mode to service.py only:
   turn (correlation is by order, see its docstring).
 * A socket request with "subscribe": true opens the subscription
   before send_chat, forwards each event as its own JSON line
-  (upstream's own {"op": "subscribe_chat"} routing is preserved).
+  (upstream's own {"op": "subscribe_chat"} routing is preserved,
+  and the branch hooks into _handle_local's else arm, after the
+  native {"op": "muse_name"} dispatch).
   ({"event": ...}) while the turn runs, and finishes with the usual
   result line as the last line. Requests without it keep the exact
   one-line behaviour.
@@ -113,64 +115,23 @@ class Service:
 ''',
     ),
     (
-        """    async def _handle_local(self, reader, writer) -> None:
-        too_long = False
-        try:
-            try:
-                line = await asyncio.wait_for(reader.readline(), 10)
-            except ValueError:  # the line is over the stream limit
-                too_long = True
-                reply = {"ok": False,
-                         "error": f"the request is over {MAX_LOCAL_REQUEST // (1024 * 1024)} MiB"}
-            else:
-                request = json.loads(line)
-                if isinstance(request, dict) and request.get("op") == "subscribe_chat":
-                    await self._local_subscribe(request, reader, writer)
-                    return
-                reply = await self._local_request(line)
-        except Exception as exc:
-            reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        writer.write(json.dumps(reply).encode() + b"\\n")
-        try:
-            await writer.drain()
-            if too_long:
-                # Closing with unread input resets the connection, which can
-                # lose the reply before the sender reads it.
-                await _discard_line(reader)
-        finally:
-            writer.close()
+        """                if isinstance(request, dict) and request.get("op") == "muse_name":
+                    reply = self._local_muse_name()
+                else:
+                    reply = await self._local_request(line)
 """,
-        """    async def _handle_local(self, reader, writer) -> None:
-        too_long = False
-        try:
-            try:
-                line = await asyncio.wait_for(reader.readline(), 10)
-            except ValueError:  # the line is over the stream limit
-                too_long = True
-                reply = {"ok": False,
-                         "error": f"the request is over {MAX_LOCAL_REQUEST // (1024 * 1024)} MiB"}
-            else:
-                request = json.loads(line)
-                if isinstance(request, dict) and request.get("op") == "subscribe_chat":
-                    await self._local_subscribe(request, reader, writer)
-                    return
-                if self._wants_subscribe(line):
-                    await self._local_stream_request(line, writer)
-                    return
-                reply = await self._local_request(line)
-        except Exception as exc:
-            reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        writer.write(json.dumps(reply).encode() + b"\\n")
-        try:
-            await writer.drain()
-            if too_long:
-                # Closing with unread input resets the connection, which can
-                # lose the reply before the sender reads it.
-                await _discard_line(reader)
-        finally:
-            writer.close()
-
-    @staticmethod
+        """                if isinstance(request, dict) and request.get("op") == "muse_name":
+                    reply = self._local_muse_name()
+                else:
+                    if self._wants_subscribe(line):
+                        await self._local_stream_request(line, writer)
+                        return
+                    reply = await self._local_request(line)
+""",
+    ),
+    (
+        "    async def _local_subscribe(self, request, reader, writer) -> None:\n",
+        """    @staticmethod
     def _wants_subscribe(line: bytes) -> bool:
         try:
             request = json.loads(line)
@@ -352,6 +313,7 @@ class Service:
                 pass
         writer.write(json.dumps(result).encode() + b"\\n")
         await writer.drain()
+    async def _local_subscribe(self, request, reader, writer) -> None:
 """,
     ),
 ]

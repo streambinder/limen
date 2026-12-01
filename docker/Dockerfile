@@ -22,7 +22,7 @@ RUN cargo build --release --locked
 FROM docker.io/library/debian:bookworm-slim
 
 # Pinned upstream commit of facebookincubator/muse-gadget-sdk.
-ARG MUSEGADGET_COMMIT=55cbf4822976592002ee05579fca5eb1f79c676b
+ARG MUSEGADGET_COMMIT=14aa2e13e94944892bc989ac9f9499643220455a
 
 # python3-dbus / python3-gi / python3-cryptography come from the distro,
 # exactly like the upstream installer does on Debian/Raspberry Pi OS.
@@ -71,14 +71,6 @@ RUN python3 /tmp/patch_subscribe.py \
     && grep -n '_local_stream_request\|subscribe_chat' \
         /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
     && rm /tmp/patch_subscribe.py
-
-# Patch: answer {"op": "identity"} on the local socket with the
-# attached Muse's identity, so the shim learns its model name.
-COPY src/limen/patch_identity.py /tmp/patch_identity.py
-RUN python3 /tmp/patch_identity.py \
-    && grep -n '_local_identity' \
-        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
-    && rm /tmp/patch_identity.py
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=rust-shim /build/target/release/limen-shim /usr/local/bin/limen-shim
