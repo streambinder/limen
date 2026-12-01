@@ -651,24 +651,32 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
 
     /// The correction turn sent when a reply does not parse as tool
     /// calls: it names what is broken in the reply, so the Muse can
-    /// fix that defect instead of re-emitting the same JSON, and
-    /// asks it to re-emit the call, nothing else. The session
-    /// already holds the tool appendix and the failed reply, so the
-    /// hint stays short.
-    fn tool_call_retry_hint(content: &str) -> String {
+    /// fix that defect instead of re-emitting the same JSON, tells
+    /// it not to send the same reply again, and, when the reply
+    /// used a tool the request does not define, names that tool
+    /// with the tools that are available. When the Muse already
+    /// re-sent the identical reply once, the hint says so outright.
+    /// The session already holds the tool appendix and the failed
+    /// reply, so the hint stays short.
+    fn tool_call_retry_hint(content: &str, tools: &[ToolDef], repeated: bool) -> String {
+        let diagnosis = parse_diagnosis(content, tools);
+        let repeat_note = if repeated {
+            " You sent the identical reply again; it is still invalid, so you must change it."
+        } else {
+            " Do not send the same reply again: it was rejected for the reason above."
+        };
         format!(
-            "Your previous reply was not valid tool_calls JSON: {}. Reply again with ONLY the JSON object {{\"tool_calls\": [{{\"name\": \"<tool>\", \"arguments\": {{...}}}}]}} and nothing else.",
-            parse_diagnosis(content)
+            "Your previous reply was not valid tool_calls JSON: {diagnosis}.{repeat_note} Reply again with ONLY a corrected JSON object {{\"tool_calls\": [{{\"name\": \"<tool>\", \"arguments\": {{...}}}}]}} and nothing else.",
         )
     }
 
     /// Parse tool calls from a turn's reply; when the reply looks
-    /// like an attempted tool call but does not parse, send one
-    /// correction turn and parse its reply instead. Returns the
-    /// calls, if any, and the text to fall back to. A plain-text
-    /// answer is not a failed tool call: it returns at once, with
-    /// no retry. A failed correction never fails the turn: the
-    /// latest reply stays plain text, as before.
+    /// like an attempted tool call but does not parse, send up to
+    /// two correction turns and parse their replies instead.
+    /// Returns the calls, if any, and the text to fall back to. A
+    /// plain-text answer is not a failed tool call: it returns at
+    /// once, with no retry. A failed correction never fails the
+    /// turn: the latest reply stays plain text, as before.
     async fn tool_calls_with_retry(
         &self,
         content: String,
@@ -682,29 +690,37 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         if !content.contains("\"tool_calls\"") {
             return (None, content);
         }
-        log("tool_calls parse failed; asking the Muse to retry once");
-        let retry = self
-            .ask_turn_content(
-                Self::tool_call_retry_hint(&content),
-                session_id,
-                Some(std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S)),
-                started,
-                None,
-            )
-            .await;
-        match retry {
-            Ok(retry_content) => {
-                if let Some(calls) = parse_tool_calls(&retry_content, tools) {
-                    return (Some(calls), retry_content);
+        let mut failed = content;
+        let mut previous: Option<String> = None;
+        for attempt in 1..=2 {
+            let repeated = previous.as_ref().is_some_and(|p| *p == failed);
+            log(&format!(
+                "tool_calls parse failed; asking the Muse to retry (attempt {attempt} of 2)"
+            ));
+            let retry = self
+                .ask_turn_content(
+                    Self::tool_call_retry_hint(&failed, tools, repeated),
+                    session_id.clone(),
+                    Some(std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S)),
+                    started,
+                    None,
+                )
+                .await;
+            match retry {
+                Ok(reply_content) => {
+                    if let Some(calls) = parse_tool_calls(&reply_content, tools) {
+                        return (Some(calls), reply_content);
+                    }
+                    previous = Some(std::mem::replace(&mut failed, reply_content));
                 }
-                log("tool_calls retry failed; returning text");
-                (None, retry_content)
-            }
-            Err(_) => {
-                log("tool_calls retry failed; returning text");
-                (None, content)
+                Err(_) => {
+                    log("tool_calls retry failed; returning text");
+                    return (None, failed);
+                }
             }
         }
+        log("tool_calls retry failed; returning text");
+        (None, failed)
     }
 
     /// A streaming request with tools, answered as one buffered SSE
@@ -1905,13 +1921,14 @@ mod tests {
         assert!(calls[1].0.contains("cut off"));
     }
 
-    /// When the correction turn also fails to parse, the latest
-    /// reply stays plain text and the turn still succeeds.
+    /// When both correction turns fail to parse, the latest reply
+    /// stays plain text and the turn still succeeds.
     #[tokio::test]
     async fn post_tools_returns_text_when_retry_fails() {
         let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
             Ok(json!({"ok": true, "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17"#, "response": "receipt"})),
             Ok(json!({"ok": true, "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 18"#, "response": "receipt"})),
+            Ok(json!({"ok": true, "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 19"#, "response": "receipt"})),
         ]));
         let (status, _, raw) = completion_case_with_replies(
             gadget.clone(),
@@ -1924,9 +1941,91 @@ mod tests {
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
         assert_eq!(
             body["choices"][0]["message"]["content"],
-            r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 18"#
+            r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 19"#
         );
-        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 2);
+        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 3);
+    }
+
+    /// The second correction turn recovers a reply the first one
+    /// did not: two retries before giving up.
+    #[tokio::test]
+    async fn post_tools_succeeds_on_second_retry() {
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17"#, "response": "receipt"})),
+            Ok(json!({"ok": true, "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 18"#, "response": "receipt"})),
+            Ok(json!({
+                "ok": true,
+                "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17, "b": 23}}]}"#,
+                "response": "receipt",
+            })),
+        ]));
+        let (status, _, raw) = completion_case_with_replies(
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+            TOOLS_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = json_body(&raw);
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 3);
+    }
+
+    /// When the first correction re-sends the identical reply, the
+    /// second hint says so outright instead of repeating the same
+    /// diagnosis.
+    #[tokio::test]
+    async fn post_tools_second_hint_names_identical_reply() {
+        let bad = r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17"#;
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": bad, "response": "receipt"})),
+            Ok(json!({"ok": true, "reply": bad, "response": "receipt"})),
+            Ok(json!({
+                "ok": true,
+                "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17, "b": 23}}]}"#,
+                "response": "receipt",
+            })),
+        ]));
+        let (status, _, raw) = completion_case_with_replies(
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+            TOOLS_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = json_body(&raw);
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].0.contains("Do not send the same reply again"));
+        assert!(calls[2].0.contains("identical reply again"));
+    }
+
+    /// When a reply parses but names a tool the request does not
+    /// define, the hint names that tool with the tools available.
+    #[tokio::test]
+    async fn post_tools_hint_names_unknown_tool() {
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": r#"{"tool_calls": [{"name": "muse.write", "arguments": {"path": "/tmp/work/out.txt", "content": "hi"}}]}"#, "response": "receipt"})),
+            Ok(json!({
+                "ok": true,
+                "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17, "b": 23}}]}"#,
+                "response": "receipt",
+            })),
+        ]));
+        let (status, _, raw) = completion_case_with_replies(
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+            TOOLS_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = json_body(&raw);
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].0.contains("tool \"muse.write\" is not available"));
+        assert!(calls[1].0.contains("available tools are: multiply"));
     }
 
     #[tokio::test]
