@@ -22,7 +22,7 @@ RUN cargo build --release --locked
 FROM docker.io/library/debian:bookworm-slim
 
 # Pinned upstream commit of facebookincubator/muse-gadget-sdk.
-ARG MUSEGADGET_COMMIT=14aa2e13e94944892bc989ac9f9499643220455a
+ARG MUSEGADGET_COMMIT=5de5b3715b68d3d564e707cf33830e3fb42e6020
 
 # python3-dbus / python3-gi / python3-cryptography come from the distro,
 # exactly like the upstream installer does on Debian/Raspberry Pi OS.
