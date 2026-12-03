@@ -41,6 +41,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VALIDATE_ALL_CODEBASE: ${{ !contains(github.event_name, 'pull_request') }}
+          # Commitlint lints the push range; a dispatch has no range
+          # (--from and --to point at the same commit) so it fails.
+          VALIDATE_GIT_COMMITLINT: ${{ github.event_name != 'workflow_dispatch' }}
           VALIDATE_PYTHON_PYINK: false
           VALIDATE_PYTHON_BLACK: false
           VALIDATE_PYTHON_PYLINT: false
