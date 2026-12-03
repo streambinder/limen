@@ -377,9 +377,15 @@ pub mod fake {
         pub raw_sent: Mutex<Vec<Value>>,
         pub ask_replies: Mutex<VecDeque<Result<Value, GadgetError>>>,
         pub ask_calls: Mutex<Vec<AskCall>>,
+        /// Delay before an `ask` answers: a hanging wait send, so a
+        /// test can prove the abort ends it promptly.
+        pub ask_sleep: Mutex<Duration>,
         pub listen_items: Mutex<VecDeque<Result<SocketItem, GadgetError>>>,
         pub listen_calls: Mutex<Vec<Option<String>>>,
         pub listen_sets_ready: bool,
+        /// Hold the listen stream open after the scripted items:
+        /// a drain that would otherwise end on channel close.
+        pub listen_hold: bool,
         pub stream_items: Mutex<VecDeque<Result<SocketItem, GadgetError>>>,
         pub stream_calls: Mutex<Vec<StreamCall>>,
     }
@@ -391,9 +397,11 @@ pub mod fake {
                 raw_sent: Mutex::new(Vec::new()),
                 ask_replies: Mutex::new(VecDeque::new()),
                 ask_calls: Mutex::new(Vec::new()),
+                ask_sleep: Mutex::new(Duration::ZERO),
                 listen_items: Mutex::new(VecDeque::new()),
                 listen_calls: Mutex::new(Vec::new()),
                 listen_sets_ready: true,
+                listen_hold: false,
                 stream_items: Mutex::new(VecDeque::new()),
                 stream_calls: Mutex::new(Vec::new()),
             }
@@ -442,6 +450,8 @@ pub mod fake {
                 .lock()
                 .unwrap()
                 .push((prompt, session_id, wait_s, image));
+            let sleep = *self.ask_sleep.lock().unwrap();
+            tokio::time::sleep(sleep).await;
             self.ask_replies
                 .lock()
                 .unwrap()
@@ -462,6 +472,7 @@ pub mod fake {
             let (tx, rx) = mpsc::unbounded_channel();
             let items: Vec<_> = self.listen_items.lock().unwrap().drain(..).collect();
             let sets_ready = self.listen_sets_ready;
+            let hold = self.listen_hold;
             tokio::spawn(async move {
                 if sets_ready && let Some(ready) = ready {
                     let _ = ready.send(true);
@@ -470,6 +481,9 @@ pub mod fake {
                     if tx.send(item).is_err() {
                         return;
                     }
+                }
+                if hold {
+                    std::future::pending::<()>().await;
                 }
             });
             rx

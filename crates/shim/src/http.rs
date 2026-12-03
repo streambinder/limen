@@ -296,6 +296,8 @@ enum HybridOutcome {
     Done,
     Answered,
     Fallback,
+    /// The client went away mid-stream: the flow ends silently.
+    Aborted,
 }
 
 /// The shim: configuration, gadget client and reply drop.
@@ -805,15 +807,21 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// any chunk.
     async fn stream_response(&self, request: StreamRequest) -> HttpResponse {
         let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
+        // The abort signal: the response body sends it when the
+        // client goes away, and the flow stops waiting on it. The
+        // sender is also dropped when this handler ends before the
+        // first frame, which reads as an abort too.
+        let (abort_tx, abort_rx) = watch::channel(false);
         let shim = self.clone();
         tokio::spawn(async move {
-            shim.run_stream_flow(request, tx).await;
+            shim.run_stream_flow(request, tx, abort_rx).await;
         });
         match rx.recv().await {
             Some(StreamMsg::Frame(first)) => {
                 let body = StreamBody::new(FrameStream {
                     rx,
                     first: Some(first),
+                    abort: abort_tx,
                 });
                 Response::builder()
                     .status(StatusCode::OK)
@@ -837,7 +845,14 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
 
     /// The streaming flow: listen-only, hybrid, or legacy, then the
     /// reply-drop fallback. Emits SSE frames (or one failure) on `tx`.
-    async fn run_stream_flow(&self, request: StreamRequest, tx: mpsc::UnboundedSender<StreamMsg>) {
+    /// `abort` fires when the client goes away: the flow then stops
+    /// waiting and ends silently, without a finish frame.
+    async fn run_stream_flow(
+        &self,
+        request: StreamRequest,
+        tx: mpsc::UnboundedSender<StreamMsg>,
+        abort: watch::Receiver<bool>,
+    ) {
         let StreamRequest {
             prompt,
             forwarded,
@@ -866,7 +881,11 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let mut translator = StreamTranslator::with_follow(listen);
         if listen {
             let rx = self.gadget.listen(session_id.as_deref(), None, None);
-            let (result, error) = drain(rx, &mut translator, &mut sink, started).await;
+            let (result, error, was_aborted) =
+                drain(rx, &mut translator, &mut sink, started, abort.clone()).await;
+            if was_aborted {
+                return;
+            }
             if drain_outcome(&result, error, &sink, &tx).await {
                 return;
             }
@@ -885,6 +904,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     &mut sink,
                     started,
                     &tx,
+                    abort.clone(),
                 )
                 .await
             {
@@ -893,6 +913,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     return;
                 }
                 HybridOutcome::Answered => return,
+                HybridOutcome::Aborted => return,
                 HybridOutcome::Fallback => {
                     translator = StreamTranslator::new();
                     sink.appends = 0;
@@ -902,7 +923,11 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let rx = self
             .gadget
             .stream(&forwarded, session_id.as_deref(), image.as_ref());
-        let (result, error) = drain(rx, &mut translator, &mut sink, started).await;
+        let (result, error, was_aborted) =
+            drain(rx, &mut translator, &mut sink, started, abort).await;
+        if was_aborted {
+            return;
+        }
         if drain_outcome(&result, error, &sink, &tx).await {
             return;
         }
@@ -945,6 +970,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         sink: &mut SseSink,
         started: Instant,
         tx: &mpsc::UnboundedSender<StreamMsg>,
+        abort: watch::Receiver<bool>,
     ) -> HybridOutcome {
         let SendTurn {
             prompt,
@@ -964,6 +990,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let ready_rx_sender = ready_rx;
         let stop_rx_sender = stop_rx.clone();
         let stop_tx_sender = stop_tx.clone();
+        let mut abort_sender = abort.clone();
         let sender = tokio::spawn(async move {
             // Wait for the subscription to open, polling every 100ms,
             // and give up without sending once the drain ends.
@@ -976,9 +1003,18 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let outcome = gadget
-                .ask(prompt_owned, sender_session, Some(wait_s), image)
-                .await;
+            // The wait send ends with the client: on abort the ask
+            // future is dropped, which closes its socket, instead
+            // of holding the turn until the timeout.
+            let outcome = tokio::select! {
+                outcome = gadget
+                    .ask(prompt_owned, sender_session, Some(wait_s), image)
+                    => Some(outcome),
+                _ = abort_sender.changed() => None,
+            };
+            let Some(outcome) = outcome else {
+                return;
+            };
             let mut slot = slot_sender.lock().unwrap();
             match outcome {
                 Ok(reply) => slot.reply = Some(reply),
@@ -989,9 +1025,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let rx = self
             .gadget
             .listen(session_id.as_deref(), Some(ready_tx), Some(stop_rx));
-        let (_result, error) = drain(rx, translator, sink, started).await;
+        let (_result, error, was_aborted) = drain(rx, translator, sink, started, abort).await;
         let _ = stop_tx.send(true);
         let _ = sender.await;
+        if was_aborted {
+            return HybridOutcome::Aborted;
+        }
         let (reply, slot_error) = {
             let slot = slot.lock().unwrap();
             (slot.reply.clone(), slot.error.clone())
@@ -1058,43 +1097,54 @@ fn error_400_invalid_json() -> HttpResponse {
 }
 
 /// Drain one socket line stream into the translator, forwarding live
-/// deltas. Returns the final result line, if any, and the socket
-/// error, if the stream failed.
+/// deltas. Returns the final result line, if any, the socket error,
+/// if the stream failed, and whether the client went away: on abort
+/// the drain stops at once, so the subscription socket closes with
+/// the receiver instead of being drained until the timeout.
 async fn drain(
     mut rx: mpsc::UnboundedReceiver<Result<SocketItem, GadgetError>>,
     translator: &mut StreamTranslator,
     sink: &mut SseSink,
     started: Instant,
-) -> (Option<Value>, Option<GadgetError>) {
+    mut abort: watch::Receiver<bool>,
+) -> (Option<Value>, Option<GadgetError>, bool) {
     let mut result = None;
-    while let Some(item) = rx.recv().await {
-        match item {
-            Err(e) => {
-                log(&format!(
-                    "stream failed after {:.1}s: {e}",
-                    started.elapsed().as_secs_f32()
-                ));
-                return (result, Some(e));
-            }
-            Ok(SocketItem::Result(value)) => {
-                result = Some(value);
-                break;
-            }
-            Ok(SocketItem::Event(event)) => {
-                let name = py_str(event.get("event").unwrap_or(&Value::Null));
-                if name == "delta.text_append" {
-                    sink.appends += 1;
-                } else {
-                    log(&format!("stream event {name}"));
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                match item {
+                    None => break,
+                    Some(Err(e)) => {
+                        log(&format!(
+                            "stream failed after {:.1}s: {e}",
+                            started.elapsed().as_secs_f32()
+                        ));
+                        return (result, Some(e), false);
+                    }
+                    Some(Ok(SocketItem::Result(value))) => {
+                        result = Some(value);
+                        break;
+                    }
+                    Some(Ok(SocketItem::Event(event))) => {
+                        let name = py_str(event.get("event").unwrap_or(&Value::Null));
+                        if name == "delta.text_append" {
+                            sink.appends += 1;
+                        } else {
+                            log(&format!("stream event {name}"));
+                        }
+                        let delta = translator.feed(&event);
+                        if !delta.is_empty() {
+                            sink.send_delta(&delta).await;
+                        }
+                    }
                 }
-                let delta = translator.feed(&event);
-                if !delta.is_empty() {
-                    sink.send_delta(&delta).await;
-                }
+            }
+            _ = abort.changed() => {
+                return (result, None, true);
             }
         }
     }
-    (result, None)
+    (result, None, false)
 }
 
 /// Handle a drained stream's outcome: a socket error before any
@@ -1139,10 +1189,18 @@ async fn fail_turn(result: &Value, sink: &SseSink, tx: &mpsc::UnboundedSender<St
 }
 
 /// The SSE body: the first frame the handler already received, then
-/// the rest of the channel until it closes.
+/// the rest of the channel until it closes. Dropping the body signals
+/// the abort: the client went away, so the flow stops waiting.
 struct FrameStream {
     rx: mpsc::UnboundedReceiver<StreamMsg>,
     first: Option<Bytes>,
+    abort: watch::Sender<bool>,
+}
+
+impl Drop for FrameStream {
+    fn drop(&mut self) {
+        let _ = self.abort.send(true);
+    }
 }
 
 impl Stream for FrameStream {
@@ -1580,7 +1638,9 @@ mod tests {
             *calls,
             vec![(
                 "user: hi".to_string(),
-                Some("My-Session".to_string()),
+                // A non-UUID session value is a label: it maps to a
+                // UUIDv5, it is never sent to the service as-is.
+                Some("b9eefe92-a71c-59eb-9df6-eecaa52cefac".to_string()),
                 None,
                 None
             )]
@@ -1590,9 +1650,12 @@ mod tests {
     #[tokio::test]
     async fn post_completion_uses_wait_reply_text() {
         // Non-streaming takes the reply from the service wait path: no
-        // footer in the prompt and no reply drop involved.
-        let gadget =
-            gadget_with_reply(json!({"ok": true, "reply": "waited text", "response": "receipt"}));
+        // footer in the prompt and no reply drop involved. The wait
+        // reply already joins a turn's replies with empty lines, and
+        // the shim passes that text through.
+        let gadget = gadget_with_reply(json!({
+            "ok": true, "reply": "First\n\nSecond", "response": "receipt"
+        }));
         let replies = Arc::new(FakeReplyWait::panicking());
         let (status, _, raw) = completion_case_with_replies(
             gadget.clone(),
@@ -1603,13 +1666,31 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(
             json_body(&raw)["choices"][0]["message"]["content"],
-            "waited text"
+            "First\n\nSecond"
         );
         let calls = gadget.ask_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1, Some("bob".to_string()));
+        assert_eq!(
+            calls[0].1,
+            Some("c834fa79-2b77-5509-94c2-8da870713b64".to_string())
+        );
         assert!(!calls[0].0.contains("[limen]"));
         assert_eq!(calls[0].2, Some(30));
+    }
+
+    #[tokio::test]
+    async fn post_main_session_source_is_main_chat() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi", "response": "r"}));
+        let (status, _, _) = completion_case_with_headers(
+            gadget.clone(),
+            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "muse"}"#,
+            &[("X-Session-Id", "main")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, None);
     }
 
     #[tokio::test]
@@ -2091,7 +2172,7 @@ mod tests {
             *calls,
             vec![(
                 "user: hi".to_string(),
-                Some("sess-9".to_string()),
+                Some("22322fab-9225-5897-ab91-a496539de9ba".to_string()),
                 Some(30),
                 None
             )]
@@ -2113,7 +2194,7 @@ mod tests {
             *calls,
             vec![(
                 "user: hi".to_string(),
-                Some("sess-header".to_string()),
+                Some("d4b4130c-d402-5b42-977f-1ac4057cbb47".to_string()),
                 Some(30),
                 None
             )]
@@ -2454,6 +2535,48 @@ mod tests {
         assert_eq!(calls[0].1, None);
         assert!(!calls[0].0.contains("[limen]"));
         assert_eq!(calls[0].2, Some(30));
+    }
+
+    #[tokio::test]
+    async fn stream_two_replies_join_with_blank_line() {
+        let gadget = Arc::new(
+            FakeGadget::new()
+                .with_ask_replies(vec![Ok(json!({
+                    "ok": true, "reply": "First\n\nSecond", "response": "receipt"
+                }))])
+                .with_listen_items(vec![
+                    ev(event("message.user", "n1", "")),
+                    ev(event("delta.message_start", "s1", "")),
+                    ev(event("delta.text_append", "a1", "First")),
+                    ev(event("delta.message_done", "a1", "First")),
+                    ev(event("delta.message_start", "s2", "")),
+                    ev(event("delta.text_append", "a2", "Second")),
+                    ev(event("delta.message_done", "a2", "Second")),
+                ]),
+        );
+        let replies = Arc::new(FakeReplyWait::panicking());
+        let (status, content_type, raw) =
+            stream_case_with_replies(gadget.clone(), replies, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("text/event-stream"));
+        // The two replies arrive as separate deltas; joined, they
+        // are the wait text, never one chunk.
+        let text = String::from_utf8_lossy(&raw);
+        let mut contents = String::new();
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(data).unwrap();
+            if let Some(content) = chunk["choices"][0]["delta"]["content"].as_str() {
+                contents.push_str(content);
+            }
+        }
+        assert_eq!(contents, "First\n\nSecond");
+        assert!(text.contains("data: [DONE]"));
     }
 
     #[tokio::test]
@@ -2838,6 +2961,105 @@ mod tests {
         }
         let text = String::from_utf8_lossy(&rest);
         assert!(text.contains(r#""content": "live""#));
+    }
+
+    /// An abort signal that fires after 50ms, for tests that prove
+    /// a wait ends promptly when the client goes away.
+    fn abort_after_50ms() -> watch::Receiver<bool> {
+        let (abort_tx, abort_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = abort_tx.send(true);
+        });
+        abort_rx
+    }
+
+    #[tokio::test]
+    async fn drain_stops_when_client_aborts() {
+        let (sink_tx, _sink_rx) = mpsc::unbounded_channel::<StreamMsg>();
+        let mut sink = SseSink {
+            comp_id: "test".to_string(),
+            created: 0,
+            model: "muse".to_string(),
+            sent: false,
+            frames: 0,
+            appends: 0,
+            tx: sink_tx,
+            started: Instant::now(),
+        };
+        let (item_tx, item_rx) = mpsc::unbounded_channel();
+        item_tx.send(ev(event("message.user", "n1", ""))).unwrap();
+        item_tx
+            .send(ev(event("delta.text_append", "a1", "Hi")))
+            .unwrap();
+        // No more items: without the abort the drain would block.
+        let abort_rx = abort_after_50ms();
+        let mut translator = StreamTranslator::new();
+        let started = Instant::now();
+        let (result, error, was_aborted) =
+            drain(item_rx, &mut translator, &mut sink, started, abort_rx).await;
+        assert!(was_aborted);
+        assert!(result.is_none());
+        assert!(error.is_none());
+        assert_eq!(translator.accumulated, "Hi");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn frame_stream_drop_signals_abort() {
+        let (_tx, rx) = mpsc::unbounded_channel::<StreamMsg>();
+        let (abort_tx, abort_rx) = watch::channel(false);
+        {
+            let _stream = FrameStream {
+                rx,
+                first: None,
+                abort: abort_tx,
+            };
+        }
+        assert!(*abort_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn stream_hybrid_abort_stops_wait() {
+        // The wait send hangs for 30s and the subscription stays
+        // open; the abort ends the hybrid path promptly instead.
+        let mut gadget = FakeGadget::new();
+        gadget.listen_hold = true;
+        *gadget.ask_sleep.lock().unwrap() = Duration::from_secs(30);
+        gadget.listen_items =
+            std::sync::Mutex::new(vec![ev(event("message.user", "n1", ""))].into());
+        let gadget = Arc::new(gadget);
+        let shim = Shim::new(config_open(), gadget, Arc::new(FakeReplyWait::new()));
+        let (tx, _rx) = mpsc::unbounded_channel::<StreamMsg>();
+        let abort_rx = abort_after_50ms();
+        let mut translator = StreamTranslator::new();
+        let mut sink = SseSink {
+            comp_id: "test".to_string(),
+            created: 0,
+            model: "muse".to_string(),
+            sent: false,
+            frames: 0,
+            appends: 0,
+            tx: tx.clone(),
+            started: Instant::now(),
+        };
+        let started = Instant::now();
+        let outcome = shim
+            .stream_hybrid(
+                SendTurn {
+                    prompt: "hi".to_string(),
+                    session_id: None,
+                    image: None,
+                },
+                &mut translator,
+                &mut sink,
+                started,
+                &tx,
+                abort_rx,
+            )
+            .await;
+        assert!(matches!(outcome, HybridOutcome::Aborted));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

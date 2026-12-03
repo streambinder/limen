@@ -62,8 +62,9 @@ for this credential.
 
 A user credential reaches the session management routes. The web
 client uses a user credential, so it lists sessions by name. The shim
-cannot list sessions by name. It resolves a name only from static
-configuration.
+cannot list sessions by name. A configured alias resolves from static
+configuration; any other label maps deterministically to a session
+UUID. See [Model addressing](capabilities.md#model-addressing).
 
 Live deltas are not a scope difference. The server sends live deltas
 only for main-chat turns, for both credentials.

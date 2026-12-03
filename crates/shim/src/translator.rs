@@ -37,6 +37,9 @@ pub struct StreamTranslator {
     pub accumulated: String,
     pub done_text: String,
     pub finished: bool,
+    /// A reply ended and the next text belongs to a new reply:
+    /// it joins the stream with a empty line.
+    pending_separator: bool,
 }
 
 impl StreamTranslator {
@@ -51,6 +54,23 @@ impl StreamTranslator {
         }
     }
 
+    /// Append `text` as a new reply, joined with a empty line when
+    /// text is already accumulated. The wait path joins replies the
+    /// same way, so the two paths agree.
+    fn join(&mut self, text: &str) -> String {
+        self.pending_separator = false;
+        if text.is_empty() {
+            return String::new();
+        }
+        if self.accumulated.is_empty() {
+            self.accumulated.push_str(text);
+            return text.to_string();
+        }
+        self.accumulated.push_str("\n\n");
+        self.accumulated.push_str(text);
+        format!("\n\n{text}")
+    }
+
     /// Feed one event; returns the text to emit ("" when nothing).
     pub fn feed(&mut self, event: &Value) -> String {
         let name = event.get("event").map_or(String::new(), py_str);
@@ -60,6 +80,7 @@ impl StreamTranslator {
                 self.accumulated.clear();
                 self.done_text.clear();
                 self.finished = false;
+                self.pending_separator = false;
             }
             self.started = true;
             return String::new();
@@ -68,6 +89,11 @@ impl StreamTranslator {
             return String::new();
         }
         if name == "delta.message_start" {
+            // A new reply starts after the previous one finished:
+            // its text joins the stream with a empty line.
+            if self.finished {
+                self.pending_separator = true;
+            }
             return String::new();
         }
         if name != "delta.text_append"
@@ -77,16 +103,46 @@ impl StreamTranslator {
             return String::new();
         }
         if name == "delta.text_append" {
+            if !text.is_empty() && (self.finished || self.pending_separator) {
+                // A finished reply never gains appends, so this one
+                // starts a new reply: join it with a empty line.
+                self.finished = false;
+                return self.join(&text);
+            }
             self.accumulated.push_str(&text);
             return text;
         }
+        // A done or assistant event ends a reply. When it carries
+        // the text of a new reply, that text joins with a blank
+        // line instead of being dropped.
+        let new_reply = self.pending_separator || self.finished;
         self.finished = true;
         if name == "delta.message_done" {
             self.done_text = text.clone();
+            if !text.is_empty()
+                && self.accumulated.contains("\n\n")
+                && self.accumulated.ends_with(text.as_str())
+            {
+                // The done text is the tail of the joined stream:
+                // keep the whole joined text for the finish check.
+                self.done_text = self.accumulated.clone();
+            }
         }
         if self.accumulated.is_empty() && !text.is_empty() {
+            self.pending_separator = false;
             self.accumulated = text.clone();
             return text;
+        }
+        if new_reply && !text.is_empty() && text != self.accumulated {
+            // The full text of a second reply: join it instead of
+            // dropping it. A done event repeating the streamed text
+            // of the same reply is dropped instead: it arrives with
+            // new_reply false, so it never reaches this branch.
+            // (A second reply byte-identical to the first is
+            // dropped too: the two cannot be told apart by text.)
+            let joined = self.join(&text);
+            self.done_text = self.accumulated.clone();
+            return joined;
         }
         String::new()
     }
@@ -226,6 +282,81 @@ mod tests {
             "whole"
         );
         assert!(translator.finished);
+    }
+
+    /// Feed a first reply ("First") through `translator`.
+    fn feed_first_reply(translator: &mut StreamTranslator) {
+        translator.feed(&event("message.user", "n1", ""));
+        translator.feed(&event("delta.message_start", "s1", ""));
+        assert_eq!(
+            translator.feed(&event("delta.text_append", "a1", "First")),
+            "First"
+        );
+        assert_eq!(
+            translator.feed(&event("delta.message_done", "a1", "First")),
+            ""
+        );
+    }
+
+    #[test]
+    fn second_reply_joins_with_blank_line() {
+        let mut translator = StreamTranslator::new();
+        feed_first_reply(&mut translator);
+        translator.feed(&event("delta.message_start", "s2", ""));
+        assert_eq!(
+            translator.feed(&event("delta.text_append", "a2", "Second")),
+            "\n\nSecond"
+        );
+        assert_eq!(
+            translator.feed(&event("delta.message_done", "a2", "Second")),
+            ""
+        );
+        assert_eq!(translator.accumulated, "First\n\nSecond");
+        assert_eq!(translator.done_text, "First\n\nSecond");
+        assert!(translator.finished);
+    }
+
+    #[test]
+    fn second_reply_done_only_joins() {
+        let mut translator = StreamTranslator::new();
+        feed_first_reply(&mut translator);
+        assert_eq!(
+            translator.feed(&event("message.assistant", "a2", "Second")),
+            "\n\nSecond"
+        );
+        assert_eq!(translator.accumulated, "First\n\nSecond");
+        assert_eq!(translator.done_text, "First\n\nSecond");
+    }
+
+    #[test]
+    fn second_reply_start_then_done_joins() {
+        let mut translator = StreamTranslator::new();
+        feed_first_reply(&mut translator);
+        translator.feed(&event("delta.message_start", "s2", ""));
+        assert_eq!(
+            translator.feed(&event("delta.message_done", "a2", "Second")),
+            "\n\nSecond"
+        );
+        assert_eq!(translator.accumulated, "First\n\nSecond");
+    }
+
+    #[test]
+    fn duplicate_done_for_same_reply_is_dropped() {
+        let mut translator = StreamTranslator::new();
+        translator.feed(&event("message.user", "n1", ""));
+        assert_eq!(
+            translator.feed(&event("delta.text_append", "a1", "World")),
+            "World"
+        );
+        assert_eq!(
+            translator.feed(&event("delta.message_done", "a1", "World")),
+            ""
+        );
+        assert_eq!(
+            translator.feed(&event("message.assistant", "a1", "World")),
+            ""
+        );
+        assert_eq!(translator.accumulated, "World");
     }
 
     #[test]
