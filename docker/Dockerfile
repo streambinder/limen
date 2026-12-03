@@ -72,6 +72,17 @@ RUN python3 /tmp/patch_subscribe.py \
         /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
     && rm /tmp/patch_subscribe.py
 
+# Patch: carry option widgets through the wait reply, so the shim
+# can render them as plain text for API clients (the service never
+# rewrites the reply text itself).
+COPY src/limen/patch_wait.py /tmp/patch_wait.py
+RUN python3 /tmp/patch_wait.py \
+    && grep -n '_reply_widgets' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
+    && grep -n '_option_widgets' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/muse_turn.py \
+    && rm /tmp/patch_wait.py
+
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=rust-shim /build/target/release/limen-shim /usr/local/bin/limen-shim
 RUN chmod +x /usr/local/bin/entrypoint.sh

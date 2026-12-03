@@ -1,26 +1,13 @@
-"""Tests for the limen subscribe patch script.
-
-The patcher unit tests build scratch files from the needle strings
-the script itself declares. The SDK tests need the pinned upstream
-sources: set MUSEGADGET_SDK_SRC to the extracted SDK tree (the
-directory holding linux/src/musegadget) and they apply the patch to a
-scratch copy before importing the patched modules.
-"""
+"""Tests for the limen subscribe patch script."""
 
 import asyncio
 import glob
 import json
-import os
-import shutil
-import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-from limen import patch_subscribe
-
-LIMEN = Path(__file__).resolve().parent
+from limen import patch_subscribe, test_patch_helpers
 
 
 def test_patch_file_applies_every_replacement(tmp_path):
@@ -67,32 +54,17 @@ def test_main_patches_package_dir_from_glob(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("found", [[], ["one", "two"]])
 def test_main_rejects_ambiguous_package_dir(monkeypatch, found):
-    monkeypatch.setattr(sys, "argv", ["patch_subscribe.py"])
-    monkeypatch.setattr(glob, "glob", lambda pattern: found)
-    with pytest.raises(SystemExit, match="not found uniquely"):
-        patch_subscribe.main()
+    test_patch_helpers.check_main_rejects_ambiguous(
+        monkeypatch, found, "patch_subscribe.py", patch_subscribe.main
+    )
 
 
 # upstream SDK tests (moved from test_streaming.py)
 
 
-SDK_SRC = os.environ.get("MUSEGADGET_SDK_SRC")
-
-
 @pytest.fixture(scope="module")
 def patched_sdk(tmp_path_factory):
-    if not SDK_SRC:
-        pytest.skip("MUSEGADGET_SDK_SRC not set; SDK patch tests skipped")
-    root = tmp_path_factory.mktemp("sdk")
-    package = root / "musegadget"
-    shutil.copytree(Path(SDK_SRC) / "linux" / "src" / "musegadget", package)
-    subprocess.run(
-        [sys.executable, str(LIMEN / "patch_subscribe.py"), str(package)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    sys.path.insert(0, str(root))
+    test_patch_helpers.patch_sdk_tree(tmp_path_factory, "patch_subscribe.py")
     from musegadget import service
 
     return service

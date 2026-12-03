@@ -33,6 +33,7 @@ use crate::tools::{
     tool_appendix, tools_active,
 };
 use crate::translator::StreamTranslator;
+use crate::widgets::distill;
 
 /// The response body type: JSON bodies and SSE streams alike.
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -646,6 +647,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         if content.is_empty() {
             content = json_fallback(reply.get("response").unwrap_or(&Value::Null));
         }
+        let content = distill(&content, reply.get("widgets").unwrap_or(&Value::Null));
         Ok(content)
     }
 
@@ -1014,6 +1016,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 if content.is_empty() {
                     content = extract_text(reply.get("response").unwrap_or(&Value::Null));
                 }
+                let content = distill(&content, reply.get("widgets").unwrap_or(&Value::Null));
                 if !content.is_empty() {
                     translator.accumulated = content.clone();
                     sink.send_delta(&content).await;
@@ -1607,6 +1610,27 @@ mod tests {
         assert_eq!(calls[0].1, Some("bob".to_string()));
         assert!(!calls[0].0.contains("[limen]"));
         assert_eq!(calls[0].2, Some(30));
+    }
+
+    #[tokio::test]
+    async fn post_completion_distills_option_widgets_to_text() {
+        let gadget = gadget_with_reply(json!({
+            "ok": true,
+            "reply": "Pick one: [[hatch_widget:widget-1]]",
+            "widgets": [{"id": "widget-1", "kind": "option",
+                         "options": ["Yes, repair it", "Wait, talk first"]}],
+            "response": "receipt",
+        }));
+        let (status, _, raw) = completion_case(
+            gadget,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "muse"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "Pick one: 1) Yes, repair it\n2) Wait, talk first"
+        );
     }
 
     #[tokio::test]
