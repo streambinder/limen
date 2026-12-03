@@ -20,6 +20,35 @@ pinned in the Dockerfile) and adds two local patches: one raises the
 chat timeout, one streams subscription events over the local socket.
 The upstream SDK owns the protocol. The shim owns the HTTP surface.
 
+Other shims for Muse reach it another way. Some proxy the web
+session, with a token from a logged-in browser session. Others
+reuse credentials from a gadget paired elsewhere. Limen runs the
+official Muse Gadget SDK itself. The container is a registered
+Linux gadget: a companion of your Muse. Run the container, pair
+it once from the Muse app, and use it as a plain OpenAI-compatible
+API. Limen takes no token from a browser session, and copies no
+credential from another gadget.
+
+Pairing is a one-time step. The container opens a Bluetooth setup
+window. In the Muse app, turn on Developer mode under
+Settings > Devices, add a device, and pick the `MuseGadgetXXXXXX`
+device. The host needs Bluetooth LE for this step only. After
+pairing, the gadget talks to Muse over the network.
+
+The gadget credential is narrower than a web credential. It
+cannot list conversations or resolve them by name: sessions are
+UUIDs, and names come only from static configuration. See
+[Credential scopes](authentication.md#credential-scopes). That
+limit does not stop Limen from serving as the backend model of
+any OpenAI-compatible harness.
+
+The same pairing also yields a token for the web channel. The
+shim derives it from the gadget access token, so it needs no
+browser and no cookies. The token keeps the gadget scopes, which
+are narrower than a token from a web session. It stays unused
+unless a future need justifies the second transport. See
+[The web channel](authentication.md#the-web-channel).
+
 ## How it works
 
 The request path has three hops.
@@ -36,10 +65,6 @@ request messages as `role: text` lines. Conversation continuity lives
 in the Muse session named by `session_id`. The shim keeps no
 conversation state. The shim never logs message contents. It logs
 lengths, timings, and event types only.
-
-How you expose the shim (port mapping, reverse proxy, TLS) is your
-choice. This document stops at the container. It does not cover
-deployment.
 
 ## Routing between the two clients
 

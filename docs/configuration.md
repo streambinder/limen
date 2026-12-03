@@ -47,11 +47,24 @@ a 403 with `invalid_api_key`. `/healthz` stays open.
 
 Pairing is a one-time step. It registers this container as a Linux
 gadget with its own SDK token. The container entrypoint offers a
-`pair` mode for this step. The SDK token is mandatory and has no
-default. It arrives through the environment and the entrypoint stores
-it in the state directory with mode 600. Pairing data stays in the
-state volume across restarts. Re-pairing is not needed after a
-redeploy.
+`pair` mode for this step:
+
+```sh
+docker run --rm -it \
+  -v /run/dbus:/run/dbus \
+  -v limen-state:/var/lib/musegadget \
+  -e MUSEGADGET_SDK_TOKEN=mgst_… \
+  ghcr.io/streambinder/limen pair
+```
+
+The D-Bus mount gives the container the host Bluetooth stack:
+pairing happens over Bluetooth LE. If pairing fails, cap the GATT
+MTU on the host (`ExchangeMTU = 256` under `[GATT]` in
+`/etc/bluetooth/main.conf`) and restart Bluetooth, as the upstream
+installer does. The SDK token is mandatory and has no default. It
+arrives through the environment and the entrypoint stores it in the
+state directory with mode 600. Pairing data stays in the state
+volume across restarts. Re-pairing is not needed after a redeploy.
 
 For the official pairing guide, read the Linux SDK readme:
 <https://github.com/facebookincubator/muse-gadget-sdk/blob/main/linux/README.md>.
