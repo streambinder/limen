@@ -9,6 +9,7 @@ pub mod replies;
 pub mod server;
 pub mod tools;
 pub mod translator;
+pub mod widgets;
 
 #[cfg(test)]
 pub mod test_utils;

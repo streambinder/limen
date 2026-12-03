@@ -53,6 +53,19 @@ as a last resort. The goal is best-effort streaming with a
 guaranteed final text. Fake streaming (a typewriter rendering of a
 complete reply) is not used. Only real server tokens are streamed.
 
+## Widget distillation
+
+An option widget in a reply becomes a numbered list in plain text
+for API clients: each option is one line, `1) label`, in place of
+the widget token. A client answers with the number or the label, as
+a normal message. The Muse app still shows the native widget: the
+service carries the widget data alongside the reply text and never
+rewrites the text itself. Only option widgets are distilled; other
+widget kinds stay untouched. Distillation covers non-streaming
+turns, streaming turns with tools, and streaming turns whose reply
+comes from the wait path. Live deltas are never rewritten: a token
+already streamed stays as it is.
+
 ## Listen-only mode
 
 A streaming call with `"listen_only": true` opens the subscription
