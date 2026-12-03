@@ -37,13 +37,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: mv -vf .github/linters/biome.json .github/linters/commitlint.config.js ./
+      # Commitlint lints the push range; a dispatch has no range, so it
+      # fails. No env toggle: super-linter rejects mixing true/false.
+      - name: Disable commitlint on dispatch
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "VALIDATE_GIT_COMMITLINT=false" >> "$GITHUB_ENV"
       - uses: super-linter/super-linter/slim@2da136927bd4a73596db63044b504547c62cb854
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VALIDATE_ALL_CODEBASE: ${{ !contains(github.event_name, 'pull_request') }}
-          # Commitlint lints the push range; a dispatch has no range
-          # (--from and --to point at the same commit) so it fails.
-          VALIDATE_GIT_COMMITLINT: ${{ github.event_name != 'workflow_dispatch' }}
           VALIDATE_PYTHON_PYINK: false
           VALIDATE_PYTHON_BLACK: false
           VALIDATE_PYTHON_PYLINT: false
