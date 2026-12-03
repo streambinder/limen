@@ -1,5 +1,7 @@
 # Limen
 
+![demo](assets/demo.gif)
+
 Limen packages the Muse Gadget SDK as a container. The container runs
 one registered Linux gadget and one OpenAI-compatible shim in front of
 it. OpenAI clients talk to the shim. The shim talks to the gadget
