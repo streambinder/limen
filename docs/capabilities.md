@@ -45,6 +45,15 @@ write its complete reply, verbatim, to
 waits for that file. When the file never arrives, the shim falls
 back to the receipt text.
 
+When the Muse sends more than one reply in a turn, the shim joins
+them with an empty line into a single message. This holds for
+non-streaming turns and for streaming turns alike.
+
+When the client disconnects mid-stream, the shim stops waiting and
+drops the subscription instead of holding the turn until the
+timeout. The turn itself may still complete in the Muse: only the
+shim stops waiting for it.
+
 In progress: the fallback is changing. The streaming path will send
 the turn with the wait field in a worker thread while it drains the
 subscription. When deltas arrive, they stream live. When no deltas
@@ -169,6 +178,15 @@ source wins. With neither the turn goes to the main chat. A client
 that sends no model gets a 400. A client that sends no
 session source and a bare model lands on the main chat.
 
+A session source that is not a UUID is a label. It maps
+deterministically to a UUIDv5 under the fixed namespace
+`72c95acd-7e31-4346-8908-04acb3deba44`. Labels are lowercased
+first, so `Alice` and `alice` name the same conversation. The
+gateway refuses non-UUID session IDs with HTTP 400, so a label
+sent as-is would fail every turn. The mapping is what makes the
+standard `user` field usable as a session label. `main` as a
+session source means the main chat.
+
 An unknown alias gets a 404 with code `model_not_found`.
 
 ## Session aliases
@@ -192,3 +210,7 @@ startup error, and the shim refuses to start.
 
 To find a session UUID, create a conversation in the Muse app
 and ask the Muse in that conversation for its session ID.
+
+A label needs no configuration: any session source value that is
+not a UUID maps to a conversation by itself. See
+[Model addressing](#model-addressing).

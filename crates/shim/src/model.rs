@@ -4,28 +4,30 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-/// Replace every character outside `[A-Za-z0-9-]` with `-`, strip
-/// leading and trailing dashes, truncate to 64 characters, and fall
-/// back to `pi-main` when nothing is left.
-pub fn sanitize_session_id(raw: &str) -> String {
-    let replaced: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = replaced.trim_matches('-');
-    let truncated: String = trimmed.chars().take(64).collect();
-    if truncated.is_empty() {
-        "pi-main".to_string()
-    } else {
-        truncated
+/// The UUIDv5 namespace for deterministic session labels. A
+/// session source value that is not a UUID maps to
+/// `Uuid::new_v5(&LABEL_NAMESPACE, label)`, so the same label
+/// resolves to the same session across restarts. The value is
+/// fixed: changing it would move every labelled session.
+pub const LABEL_NAMESPACE: Uuid = Uuid::from_u128(0x72c9_5acd_7e31_4346_8908_04ac_b3de_ba44);
+
+/// Resolve a session source value to the session id the service
+/// gets: a UUID passes through lowercased, `main` means the main
+/// chat, and any other label maps deterministically to a UUIDv5
+/// under `LABEL_NAMESPACE`. Labels are lowercased first, so
+/// `Alice` and `alice` name the same session. A generic OpenAI
+/// client can therefore name a session with the `user` field,
+/// which the gateway would otherwise reject with HTTP 400.
+pub fn resolve_session_source(source: &str) -> Option<String> {
+    if source.eq_ignore_ascii_case("main") {
+        return None;
     }
+    if is_uuid(source) {
+        return Some(source.to_ascii_lowercase());
+    }
+    Some(Uuid::new_v5(&LABEL_NAMESPACE, source.to_ascii_lowercase().as_bytes()).to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +72,9 @@ pub(crate) fn is_uuid(text: &str) -> bool {
 /// Forms: `<alias>`, `<alias>/main`, `<alias>/<uuid>`,
 /// `<alias>/<name>`. The conversation in the model wins over the
 /// session source; a bare alias uses the session source, or the main
-/// chat when there is none. Alias matching is case-insensitive and
+/// chat when there is none. A session source that is not a UUID is a
+/// label: it maps to a UUIDv5 under `LABEL_NAMESPACE`, and `main`
+/// means the main chat. Alias matching is case-insensitive and
 /// the returned alias is the configured spelling. A `<name>` is a
 /// session alias from the configuration: it maps to a session UUID.
 /// Unknown aliases are 404 `model_not_found`; a malformed
@@ -100,7 +104,7 @@ pub fn resolve_model(
     match conversation {
         None => Ok(ModelRoute {
             alias,
-            session_id: session_source.map(sanitize_session_id),
+            session_id: session_source.and_then(resolve_session_source),
             session_alias: None,
         }),
         Some("main") => Ok(ModelRoute {
@@ -177,13 +181,45 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_session_id_cases() {
-        assert_eq!(sanitize_session_id("abc-123"), "abc-123");
-        assert_eq!(sanitize_session_id("My Session!"), "My-Session");
-        assert_eq!(sanitize_session_id("!!!"), "pi-main");
-        assert_eq!(sanitize_session_id(""), "pi-main");
-        assert_eq!(sanitize_session_id(&"x".repeat(100)), "x".repeat(64));
-        assert_eq!(sanitize_session_id("--lead-trail--"), "lead-trail");
+    fn session_source_uuid_passes_through_lowercased() {
+        assert_eq!(
+            resolve_session_source("12345678-1234-1234-1234-1234567890AB"),
+            Some("12345678-1234-1234-1234-1234567890ab".to_string())
+        );
+    }
+
+    #[test]
+    fn session_source_main_is_main_chat() {
+        assert_eq!(resolve_session_source("main"), None);
+        assert_eq!(resolve_session_source("MAIN"), None);
+    }
+
+    #[test]
+    fn session_source_label_maps_to_stable_uuidv5() {
+        assert_eq!(
+            resolve_session_source("alice"),
+            Some("a42ffa64-cdec-5369-be93-0242827856f6".to_string())
+        );
+        assert_eq!(
+            resolve_session_source("probe-label"),
+            Some("6a786da3-6341-5ac1-99aa-5c7e096d31ae".to_string())
+        );
+        assert_eq!(
+            resolve_session_source("alice"),
+            resolve_session_source("alice")
+        );
+        assert_ne!(
+            resolve_session_source("alice"),
+            resolve_session_source("bob")
+        );
+    }
+
+    #[test]
+    fn session_source_label_is_case_insensitive() {
+        assert_eq!(
+            resolve_session_source("Alice"),
+            resolve_session_source("alice")
+        );
     }
 
     #[test]
@@ -193,7 +229,7 @@ mod tests {
             resolve_model("muse", Some("sess-9"), &aliases(), &none).unwrap(),
             ModelRoute {
                 alias: "muse".to_string(),
-                session_id: Some("sess-9".to_string()),
+                session_id: Some("22322fab-9225-5897-ab91-a496539de9ba".to_string()),
                 session_alias: None,
             }
         );
@@ -302,13 +338,21 @@ mod tests {
     }
 
     #[test]
-    fn resolve_header_is_sanitized() {
+    fn resolve_label_source_maps_to_uuidv5() {
         let none: HashMap<String, String> = HashMap::new();
         assert_eq!(
-            resolve_model("muse", Some("My Session!"), &aliases(), &none).unwrap(),
+            resolve_model("muse", Some("alice"), &aliases(), &none).unwrap(),
             ModelRoute {
                 alias: "muse".to_string(),
-                session_id: Some("My-Session".to_string()),
+                session_id: Some("a42ffa64-cdec-5369-be93-0242827856f6".to_string()),
+                session_alias: None,
+            }
+        );
+        assert_eq!(
+            resolve_model("muse", Some("main"), &aliases(), &none).unwrap(),
+            ModelRoute {
+                alias: "muse".to_string(),
+                session_id: None,
                 session_alias: None,
             }
         );
