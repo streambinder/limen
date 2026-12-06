@@ -50,6 +50,13 @@ alias fails startup, as does a duplicate key-value. The scope check
 applies to the resolved session ID, so a scoped key never reaches
 the main chat and creates no session.
 
+Example: one key with full access and one key limited to a
+single session. The session name must be a configured alias:
+
+```sh
+SHIM_API_KEYS=EXAMPLE-KEY-1,EXAMPLE-KEY-2:alice
+```
+
 ## Pairing
 
 Pairing is a one-time step. It registers this container as a Linux
