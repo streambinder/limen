@@ -62,6 +62,11 @@ jobs:
           # IGNORE_GITIGNORED_FILES dropped: super-linter 8.7.0 appends an
           # unsupported --gitignore flag to the jscpd/cpd binary when it's set,
           # crashing JSCPD. Removing it keeps copy-paste detection working.
+          # The .specify/ subtrees and manifests are Spec Kit managed files:
+          # the CLI tracks them by hash, so linting them fights every refresh.
+          # .specify/memory/ stays linted: the constitution and the decision
+          # register are authored content.
+          FILTER_REGEX_EXCLUDE: "\\.specify/(commands|templates|scripts|workflows|integrations)/.*|\\.specify/[^/]+\\.json"
           SAVE_SUPER_LINTER_OUTPUT: false
           MULTI_STATUS: false
           LOG_LEVEL: WARN
