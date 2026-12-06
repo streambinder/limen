@@ -3,7 +3,7 @@
 //! Every value mirrors a module-level constant of the Python shim,
 //! same name and same default.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,7 +40,7 @@ pub struct Config {
     pub replies_dir: PathBuf,
     pub reply_wait_s: u64,
     pub reply_poll: Duration,
-    pub api_keys: Vec<String>,
+    pub api_keys: Vec<ApiKey>,
 }
 
 impl Default for Config {
@@ -158,6 +158,68 @@ pub fn parse_session_prompts(
     Ok(out)
 }
 
+/// One API key with its optional scope: `None` is full access,
+/// `Some` holds the session UUIDs the key may use. An empty set
+/// authorizes nothing.
+#[derive(Debug, Clone)]
+pub struct ApiKey {
+    pub key: String,
+    pub scope: Option<HashSet<String>>,
+}
+
+/// Parse `SHIM_API_KEYS`: comma-separated items, each a key or a
+/// key with a scope, `key:session1;session2`. Scope names are
+/// session alias names, resolved to session UUIDs here. An unknown
+/// scope name, a duplicate key value, or an empty key fails
+/// startup, so a misconfigured scope never silently opens or
+/// closes a session.
+pub fn parse_api_keys(
+    raw: &str,
+    session_aliases: &HashMap<String, String>,
+) -> Result<Vec<ApiKey>, String> {
+    let mut keys = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (key, scope_raw) = match item.split_once(':') {
+            Some((key, scope)) => (key.trim(), Some(scope)),
+            None => (item, None),
+        };
+        if key.is_empty() {
+            return Err("SHIM_API_KEYS has an empty key".to_string());
+        }
+        if keys.iter().any(|k: &ApiKey| k.key == key) {
+            return Err(format!("SHIM_API_KEYS defines {key:?} twice"));
+        }
+        let scope = match scope_raw {
+            None => None,
+            Some(scope_raw) => {
+                let mut set = HashSet::new();
+                for name in scope_raw.split(';') {
+                    let name = name.trim().to_ascii_lowercase();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let Some(uuid) = session_aliases.get(&name) else {
+                        return Err(format!(
+                            "SHIM_API_KEYS scope names an unknown session {name:?}"
+                        ));
+                    };
+                    set.insert(uuid.clone());
+                }
+                Some(set)
+            }
+        };
+        keys.push(ApiKey {
+            key: key.to_string(),
+            scope,
+        });
+    }
+    Ok(keys)
+}
+
 impl Config {
     /// Read the configuration from the environment, like the Python
     /// shim's module-level `os.environ.get` calls.
@@ -166,6 +228,10 @@ impl Config {
             parse_session_aliases(&env::var("SHIM_SESSION_ALIASES").unwrap_or_default())?;
         let session_prompts = parse_session_prompts(
             &env::var("SHIM_SESSION_PROMPTS").unwrap_or_default(),
+            &session_aliases,
+        )?;
+        let api_keys = parse_api_keys(
+            &env::var("SHIM_API_KEYS").unwrap_or_default(),
             &session_aliases,
         )?;
         Ok(Config {
@@ -187,7 +253,7 @@ impl Config {
             ),
             reply_wait_s: env_u64("SHIM_REPLY_WAIT_S", DEFAULT_REPLY_WAIT_S)?,
             reply_poll: DEFAULT_REPLY_POLL,
-            api_keys: env_list("SHIM_API_KEYS"),
+            api_keys,
         })
     }
 
@@ -301,5 +367,56 @@ mod tests {
                 .contains("is empty")
         );
         assert!(parse_session_prompts("not json", &aliases).is_err());
+    }
+
+    #[test]
+    fn parse_api_keys_cases() {
+        let aliases = parse_session_aliases(
+            r#"{"alice": "12345678-1234-1234-1234-1234567890ab", "bob": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}"#,
+        )
+        .unwrap();
+        assert!(parse_api_keys("", &aliases).unwrap().is_empty());
+        assert!(parse_api_keys("  ", &aliases).unwrap().is_empty());
+        let one = parse_api_keys("k1", &aliases).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].key, "k1");
+        assert!(one[0].scope.is_none());
+        let one = parse_api_keys("k1:alice", &aliases).unwrap();
+        assert_eq!(
+            one[0].scope,
+            Some(HashSet::from([
+                "12345678-1234-1234-1234-1234567890ab".to_string()
+            ]))
+        );
+        let one = parse_api_keys("k1:Alice;BOB", &aliases).unwrap();
+        assert_eq!(
+            one[0].scope,
+            Some(HashSet::from([
+                "12345678-1234-1234-1234-1234567890ab".to_string(),
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
+            ]))
+        );
+        let one = parse_api_keys("k1:", &aliases).unwrap();
+        assert_eq!(one[0].scope, Some(HashSet::new()));
+        let two = parse_api_keys(" k1 , k2:alice ", &aliases).unwrap();
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].key, "k1");
+        assert!(two[0].scope.is_none());
+        assert_eq!(two[1].key, "k2");
+        assert!(
+            parse_api_keys("k1:mallory", &aliases)
+                .unwrap_err()
+                .contains("unknown session")
+        );
+        assert!(
+            parse_api_keys("k1,k1:alice", &aliases)
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(
+            parse_api_keys(":alice", &aliases)
+                .unwrap_err()
+                .contains("empty key")
+        );
     }
 }
