@@ -13,6 +13,7 @@ use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::config::{Config, MAX_WAIT_S, log};
+use crate::config::{ApiKey, Config, MAX_WAIT_S, log};
 use crate::gadget::{Gadget, GadgetError, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::json::{is_truthy, py_str, python_dumps};
@@ -51,21 +52,49 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// The request is authorized when no keys are configured, or the
-/// `Authorization: Bearer <key>` header matches a configured key.
-pub fn authorized(api_keys: &[String], authorization: Option<&str>) -> bool {
+/// The outcome of the key check: open when no keys are
+/// configured, allowed with the matched key's scope, or denied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthOutcome {
+    Open,
+    Allowed(Option<HashSet<String>>),
+    Denied,
+}
+
+/// Check the `Authorization: Bearer <key>` header against the
+/// configured keys, in constant time. A matching key carries its
+/// scope: `None` is full access, `Some` holds the session UUIDs
+/// the key may use.
+pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcome {
     if api_keys.is_empty() {
-        return true;
+        return AuthOutcome::Open;
     }
     let Some(header) = authorization else {
-        return false;
+        return AuthOutcome::Denied;
     };
     let Some(token) = header.strip_prefix("Bearer ") else {
-        return false;
+        return AuthOutcome::Denied;
     };
-    api_keys
+    match api_keys
         .iter()
-        .any(|key| constant_time_eq(token.as_bytes(), key.as_bytes()))
+        .find(|key| constant_time_eq(token.as_bytes(), key.key.as_bytes()))
+    {
+        Some(matched) => AuthOutcome::Allowed(matched.scope.clone()),
+        None => AuthOutcome::Denied,
+    }
+}
+
+/// A resolved session is in scope when the key has no scope, or
+/// the session ID is one of the scope UUIDs. The main chat has no
+/// session ID, so it sits outside every scope.
+fn session_allowed(scope: &Option<HashSet<String>>, session_id: &Option<String>) -> bool {
+    match scope {
+        None => true,
+        Some(allowed) => match session_id {
+            Some(id) => allowed.contains(id),
+            None => false,
+        },
+    }
 }
 
 fn json_response(status: StatusCode, obj: &Value) -> HttpResponse {
@@ -352,17 +381,19 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     }
 
     fn get_models(&self, req: &Request<Incoming>) -> HttpResponse {
-        if !authorized(
+        let scope = match authorize(
             &self.config.api_keys,
             req.headers()
                 .get(header::AUTHORIZATION)
                 .and_then(|h| h.to_str().ok()),
         ) {
-            return deny();
-        }
+            AuthOutcome::Denied => return deny(),
+            AuthOutcome::Open => None,
+            AuthOutcome::Allowed(scope) => scope,
+        };
         json_response(
             StatusCode::OK,
-            &json!({"object": "list", "data": model_list(&self.config.model_aliases, self.config.context_window, &self.config.session_aliases)}),
+            &json!({"object": "list", "data": model_list(&self.config.model_aliases, self.config.context_window, &self.config.session_aliases, scope.as_ref())}),
         )
     }
 
@@ -380,14 +411,16 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
 
     async fn post_completions(&self, req: Request<Incoming>) -> HttpResponse {
         let started = Instant::now();
-        if !authorized(
+        let scope = match authorize(
             &self.config.api_keys,
             req.headers()
                 .get(header::AUTHORIZATION)
                 .and_then(|h| h.to_str().ok()),
         ) {
-            return deny();
-        }
+            AuthOutcome::Denied => return deny(),
+            AuthOutcome::Open => None,
+            AuthOutcome::Allowed(scope) => scope,
+        };
         let session_header = req
             .headers()
             .get("X-Session-Id")
@@ -509,6 +542,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 );
             }
         };
+        // A scoped key reaches only its sessions: the check applies
+        // to the resolved session ID, so every spelling of a
+        // session (name, UUID, label, session source) passes the
+        // same check, and the main chat is denied.
+        if !session_allowed(&scope, &route.session_id) {
+            return deny();
+        }
         let session_id = route.session_id;
         // A named session may carry its own prompt: it goes first,
         // as a system line, ahead of the request's own messages and
@@ -1414,19 +1454,86 @@ mod tests {
         http_request(port, "POST", "/v1/chat/completions", Some(body), headers).await
     }
 
-    #[test]
-    fn authorized_without_keys_is_open() {
-        assert!(authorized(&[], None));
-        assert!(authorized(&[], Some("Bearer whatever")));
+    fn api_key(key: &str) -> ApiKey {
+        ApiKey {
+            key: key.to_string(),
+            scope: None,
+        }
+    }
+
+    fn scoped_key(key: &str, sessions: &[&str]) -> ApiKey {
+        ApiKey {
+            key: key.to_string(),
+            scope: Some(sessions.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    /// One full-access key, one key scoped to the `alice` session.
+    fn config_scoped() -> Config {
+        Config {
+            api_keys: vec![scoped_key(
+                "scoped",
+                &["12345678-1234-1234-1234-1234567890ab"],
+            )],
+            session_aliases: std::collections::HashMap::from([
+                (
+                    "alice".to_string(),
+                    "12345678-1234-1234-1234-1234567890ab".to_string(),
+                ),
+                (
+                    "bob".to_string(),
+                    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
+                ),
+            ]),
+            ..config_open()
+        }
+    }
+
+    /// Serve a fake gadget with the scoped config and post a completion.
+    async fn scoped_post(body: &str, headers: &[(&str, &str)]) -> (u16, Vec<u8>) {
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_with(config_scoped(), gadget, Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post(server.port, body, headers).await;
+        (status, raw)
+    }
+
+    fn assert_denied(raw: &[u8]) {
+        assert_eq!(json_body(raw)["error"]["code"], "invalid_api_key");
     }
 
     #[test]
-    fn authorized_with_keys() {
-        let keys = vec!["k1".to_string(), "k2".to_string()];
-        assert!(!authorized(&keys, None));
-        assert!(!authorized(&keys, Some("Token k1")));
-        assert!(!authorized(&keys, Some("Bearer wrong")));
-        assert!(authorized(&keys, Some("Bearer k2")));
+    fn authorize_outcomes() {
+        assert_eq!(authorize(&[], None), AuthOutcome::Open);
+        assert_eq!(authorize(&[], Some("Bearer whatever")), AuthOutcome::Open);
+        let keys = vec![api_key("k1"), api_key("k2")];
+        assert_eq!(authorize(&keys, None), AuthOutcome::Denied);
+        assert_eq!(authorize(&keys, Some("Token k1")), AuthOutcome::Denied);
+        assert_eq!(authorize(&keys, Some("Bearer wrong")), AuthOutcome::Denied);
+        assert_eq!(
+            authorize(&keys, Some("Bearer k2")),
+            AuthOutcome::Allowed(None)
+        );
+        let scoped = vec![scoped_key("s1", &["12345678-1234-1234-1234-1234567890ab"])];
+        assert_eq!(
+            authorize(&scoped, Some("Bearer s1")),
+            AuthOutcome::Allowed(Some(HashSet::from([
+                "12345678-1234-1234-1234-1234567890ab".to_string()
+            ])))
+        );
+    }
+
+    #[test]
+    fn session_allowed_cases() {
+        assert!(session_allowed(&None, &None));
+        assert!(session_allowed(&None, &Some("x".to_string())));
+        let scope = Some(HashSet::from(["a".to_string()]));
+        assert!(!session_allowed(&scope, &None));
+        assert!(session_allowed(&scope, &Some("a".to_string())));
+        assert!(!session_allowed(&scope, &Some("b".to_string())));
+        assert!(!session_allowed(
+            &Some(HashSet::new()),
+            &Some("a".to_string())
+        ));
     }
 
     #[test]
@@ -1505,7 +1612,7 @@ mod tests {
     #[tokio::test]
     async fn get_models_auth() {
         let config = Config {
-            api_keys: vec!["k1".to_string(), "k2".to_string()],
+            api_keys: vec![api_key("k1"), api_key("k2")],
             ..config_open()
         };
         let gadget = Arc::new(FakeGadget::new());
@@ -1531,6 +1638,29 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn get_models_scoped_lists_only_its_session() {
+        let gadget = Arc::new(FakeGadget::new());
+        let server = serve_with(config_scoped(), gadget, Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = http_request(
+            server.port,
+            "GET",
+            "/v1/models",
+            None,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = json_body(&raw);
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["muse", "muse/alice"]);
     }
 
     #[tokio::test]
@@ -1601,13 +1731,142 @@ mod tests {
     #[tokio::test]
     async fn post_denied_without_key() {
         let config = Config {
-            api_keys: vec!["k1".to_string()],
+            api_keys: vec![api_key("k1")],
             ..config_open()
         };
         let gadget = Arc::new(FakeGadget::new());
         let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
         let (status, _, _) = post(server.port, r#"{"messages": [{"content": "hi"}]}"#, &[]).await;
         assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_to_its_session_succeeds() {
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_with(
+            config_scoped(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/alice"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "plain answer"
+        );
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1,
+            Some("12345678-1234-1234-1234-1234567890ab".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_to_its_uuid_succeeds() {
+        let (status, _) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/12345678-1234-1234-1234-1234567890ab"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_to_other_session_is_403() {
+        let (status, raw) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/bob"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_to_other_uuid_is_403() {
+        let (status, raw) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_bare_alias_is_403() {
+        let (status, raw) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_main_is_403() {
+        let (status, raw) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/main"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_label_source_is_403() {
+        // A session source naming the scoped session maps to the
+        // label UUID, not to the alias UUID, so the resolved
+        // session is outside the scope.
+        let (status, raw) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
+            &[
+                ("Authorization", "Bearer scoped"),
+                ("X-Session-Id", "alice"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+    }
+
+    #[tokio::test]
+    async fn post_scoped_key_model_wins_over_source() {
+        let (status, _) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/alice"}"#,
+            &[
+                ("Authorization", "Bearer scoped"),
+                ("X-Session-Id", "bob"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn post_full_key_reaches_any_session() {
+        let config = Config {
+            api_keys: vec![api_key("full")],
+            ..config_scoped()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/bob"}"#,
+            &[("Authorization", "Bearer full")],
+        )
+        .await;
+        assert_eq!(status, 200);
     }
 
     fn gadget_with_reply(reply: Value) -> Arc<FakeGadget> {
