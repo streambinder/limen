@@ -33,7 +33,7 @@ container health check tests for the gadget socket.
 | `SHIM_DISCOVERY_WAIT_S` | `60`                              | Seconds to wait for the service at startup while learning the Muse name                                         |
 | `SHIM_REPLIES_DIR`      | `/workspace/replies`              | Reply drop directory                                                                                            |
 | `SHIM_REPLY_WAIT_S`     | `600`                             | Seconds to wait for a reply                                                                                     |
-| `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys                                                                                        |
+| `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys, each optionally scoped                                                                |
 | `MUSEGADGET_SDK_TOKEN`  | (none)                            | SDK token, written to the state directory at start                                                              |
 | `MUSEGADGET_STATE_DIR`  | `/var/lib/musegadget`             | State directory                                                                                                 |
 | `MUSEGADGET_RUN_AS`     | `gadget`                          | Account that runs gadget commands                                                                               |
@@ -42,6 +42,13 @@ With no `SHIM_API_KEYS` set, the shim is open. Use that mode on
 trusted networks only. With keys set, every `/v1/*` request needs a
 matching `Authorization: Bearer` header. A missing or wrong key gets
 a 403 with `invalid_api_key`. `/healthz` stays open.
+
+A key may carry a scope: `key:session1;session2` limits the key to
+the named sessions, and `key:` authorizes nothing. Scope names are
+session alias names. A scope name that is not a configured session
+alias fails startup, as does a duplicate key-value. The scope check
+applies to the resolved session ID, so a scoped key never reaches
+the main chat and creates no session.
 
 ## Pairing
 
