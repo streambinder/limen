@@ -4,9 +4,11 @@
   "ignore": [
     "**/__snapshots__/**",
     "**/node_modules/**",
-    "**/*_test.go",
-    "**/.github/workflows/**",
-    "**/patch_*.py"
+    "**/.specify/commands/**",
+    "**/.specify/integrations/**",
+    "**/.specify/scripts/**",
+    "**/.specify/templates/**",
+    "**/.specify/workflows/**"
   ],
   "absolute": true
 }
