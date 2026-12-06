@@ -1,7 +1,7 @@
 //! Model addressing: session id sanitizing, `resolve_model` and the
 //! `/v1/models` listing. Direct port of the Python helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -139,10 +139,14 @@ pub fn resolve_model(
 
 /// The `/v1/models` entries for the configured aliases, plus one
 /// `<alias>/<name>` entry per session alias, under the first alias.
+/// `allowed` holds the session UUIDs a scoped key may use: with a
+/// scope, only the in-scope session entries appear. `None` lists
+/// everything, as today.
 pub fn model_list(
     aliases: &[String],
     context_window: u64,
     session_aliases: &HashMap<String, String>,
+    allowed: Option<&HashSet<String>>,
 ) -> Value {
     let mut entries: Vec<Value> = aliases
         .iter()
@@ -160,6 +164,11 @@ pub fn model_list(
         let mut names: Vec<&String> = session_aliases.keys().collect();
         names.sort();
         for name in names {
+            if let Some(allowed) = allowed
+                && !allowed.contains(&session_aliases[name])
+            {
+                continue;
+            }
             entries.push(json!({
                 "id": format!("{first}/{name}"),
                 "object": "model",
@@ -371,7 +380,7 @@ mod tests {
     fn model_list_lists_configured_aliases() {
         let two = vec!["muse".to_string(), "other".to_string()];
         let none: HashMap<String, String> = HashMap::new();
-        let list = model_list(&two, 1_000_000, &none);
+        let list = model_list(&two, 1_000_000, &none, None);
         let ids: Vec<&str> = list
             .as_array()
             .unwrap()
@@ -385,7 +394,7 @@ mod tests {
                 .iter()
                 .all(|m| m["context_window"].as_u64() == Some(1_000_000))
         );
-        let one = model_list(&aliases()[..], 1_000_000, &none);
+        let one = model_list(&aliases()[..], 1_000_000, &none, None);
         assert_eq!(one.as_array().unwrap().len(), 1);
     }
 
@@ -420,7 +429,7 @@ mod tests {
                 "12345678-1234-1234-1234-1234567890ab".to_string(),
             ),
         ]);
-        let list = model_list(&aliases()[..], 1_000_000, &sessions);
+        let list = model_list(&aliases()[..], 1_000_000, &sessions, None);
         let ids: Vec<&str> = list
             .as_array()
             .unwrap()
@@ -428,5 +437,36 @@ mod tests {
             .map(|m| m["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["muse", "muse/alice", "muse/bob"]);
+    }
+
+    #[test]
+    fn model_list_scope_hides_out_of_scope_sessions() {
+        let sessions: HashMap<String, String> = HashMap::from([
+            (
+                "bob".to_string(),
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
+            ),
+            (
+                "alice".to_string(),
+                "12345678-1234-1234-1234-1234567890ab".to_string(),
+            ),
+        ]);
+        let allowed = HashSet::from(["12345678-1234-1234-1234-1234567890ab".to_string()]);
+        let list = model_list(&aliases()[..], 1_000_000, &sessions, Some(&allowed));
+        let ids: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["muse", "muse/alice"]);
+        let list = model_list(&aliases()[..], 1_000_000, &sessions, Some(&HashSet::new()));
+        let ids: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["muse"]);
     }
 }
