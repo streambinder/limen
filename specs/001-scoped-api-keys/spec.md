@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-06
 
-**Status**: Draft
+**Status**: Complete
 
 **Input**: User description: "Give the shim per-token permissions on
 model and session choice, and limit a new key to a single named
