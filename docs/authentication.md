@@ -9,7 +9,9 @@ identifiers appear in logs.
 OpenAI clients authenticate to the shim with a Bearer key. The key
 comes from `SHIM_API_KEYS`. The shim compares it in constant time.
 The key guards the shim. It has no relation to the Muse account.
-Rotate it by changing the environment and restarting the container.
+A key may carry a scope of named sessions, and a scoped key never
+reaches the main chat. Rotate it by changing the environment and
+restarting the container.
 
 ## The gadget channel
 
