@@ -4,6 +4,7 @@ pub mod http;
 pub mod image;
 pub mod json;
 pub mod model;
+pub mod noise;
 pub mod prompt;
 pub mod replies;
 pub mod server;
