@@ -4,11 +4,13 @@ pub mod http;
 pub mod image;
 pub mod json;
 pub mod model;
+pub mod noise;
 pub mod prompt;
 pub mod replies;
 pub mod server;
 pub mod tools;
 pub mod translator;
+pub mod web;
 pub mod widgets;
 
 #[cfg(test)]
