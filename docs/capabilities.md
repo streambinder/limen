@@ -88,7 +88,10 @@ After a completed turn in a non-main session, the shim marks that
 conversation seen on the Muse (`chat.mark_seen`), so the app stops
 showing it as unread. The mark is best-effort: the shim sends it
 on its own task, logs a failure, and never lets it delay or fail
-the response. A credential without the scope (the gadget
+the response. The log line names the cause: the HTTP status when
+the service answers with a gateway reply (for example `status 403`),
+otherwise the error string the service reports. A credential without
+the scope (the gadget
 credential returns 403) simply has no effect; a credential with the
 scope (for example a web credential) marks the session seen. The
 main chat is never marked: it is the user's direct chat with the
