@@ -4,6 +4,7 @@
   "ignore": [
     "**/__snapshots__/**",
     "**/node_modules/**",
+    "**/patch_*.py",
     "**/.specify/commands/**",
     "**/.specify/integrations/**",
     "**/.specify/scripts/**",

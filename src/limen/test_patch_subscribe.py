@@ -11,10 +11,7 @@ from limen import patch_subscribe, test_patch_helpers
 
 
 def test_patch_file_applies_every_replacement(tmp_path):
-    target = tmp_path / "mod.py"
-    target.write_text("alpha\nbeta\n", encoding="utf-8")
-    patch_subscribe.patch_file(str(target), [("alpha", "gamma"), ("beta", "delta")])
-    assert target.read_text(encoding="utf-8") == "gamma\ndelta\n"
+    test_patch_helpers.check_patch_file_applies(patch_subscribe.patch_file, tmp_path)
 
 
 def test_patch_file_missing_needle_exits(tmp_path):
