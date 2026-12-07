@@ -668,10 +668,21 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             {
                 Ok(value) if is_truthy(&value["ok"]) => {}
                 Ok(value) => {
+                    // The service answers in two shapes: validation
+                    // and transport failures carry an "error" string,
+                    // while a gateway reply carries "status" and
+                    // "response" instead.
                     let cause = value
                         .get("error")
                         .and_then(Value::as_str)
-                        .unwrap_or("unexpected reply");
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            value
+                                .get("status")
+                                .and_then(Value::as_u64)
+                                .map(|status| format!("status {status}"))
+                        })
+                        .unwrap_or_else(|| "unexpected reply".to_owned());
                     log(&format!(
                         "mark_seen failed session={thread_id} error={cause}"
                     ));
@@ -2095,6 +2106,23 @@ mod tests {
         .await
     }
 
+    /// A plain turn whose mark_seen reply is `reply`: the turn
+    /// still goes out with 200 and the mark_seen op is sent. The
+    /// log line goes to stderr, so this proves the path is taken,
+    /// not the text of the line.
+    async fn post_turn_with_mark_seen_reply(reply: Value) {
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let mut gadget = FakeGadget::new().with_ask_replies(vec![Ok(json!({
+            "ok": true,
+            "response": "plain answer"
+        }))]);
+        gadget.raw_replies = std::sync::Mutex::new(vec![Ok(reply)].into());
+        let gadget = Arc::new(gadget);
+        let (status, _, _) = post_plain_turn(gadget.clone(), thread).await;
+        assert_eq!(status, 200);
+        assert!(wait_for_mark_seen(&gadget, thread).await);
+    }
+
     /// A gadget whose turn replies "World" in two live deltas
     /// ("Wor", "ld") with a finished wait text: the hybrid
     /// streaming shape.
@@ -2170,19 +2198,22 @@ mod tests {
     async fn post_completion_mark_seen_ok_false_is_ignored() {
         // The service answers ok false (for example a 403 from the
         // gateway): the turn still goes out, and the failure is only
-        // logged. The log line goes to stderr, so this test proves
-        // the path is taken, not the text of the line.
-        let thread = "12345678-1234-1234-1234-1234567890ab";
-        let mut gadget = FakeGadget::new().with_ask_replies(vec![Ok(json!({
-            "ok": true,
-            "response": "plain answer"
-        }))]);
-        gadget.raw_replies =
-            std::sync::Mutex::new(vec![Ok(json!({"ok": false, "error": "scope denied"}))].into());
-        let gadget = Arc::new(gadget);
-        let (status, _, _) = post_plain_turn(gadget.clone(), thread).await;
-        assert_eq!(status, 200);
-        assert!(wait_for_mark_seen(&gadget, thread).await);
+        // logged.
+        post_turn_with_mark_seen_reply(json!({"ok": false, "error": "scope denied"})).await;
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_gateway_reply_is_ignored() {
+        // The service answers with the gateway reply shape
+        // (ok, status, response) instead of an "error" string:
+        // the turn still goes out, and the failure is only logged.
+        post_turn_with_mark_seen_reply(
+            json!({"ok": false, "status": 403, "response": "scope denied"}),
+        )
+        .await;
+        // Let the detached mark_seen task run the reply through
+        // the cause extraction before the test ends.
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     #[tokio::test]
