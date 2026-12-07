@@ -48,6 +48,10 @@ pub struct Config {
     pub web_token: Option<String>,
     /// The plain-HTTPS gateway base for the web channel.
     pub web_api_base: String,
+    /// The personal VM id for the Noise tunnel, `None` when unset
+    /// or empty. The operator provisions it with the web token.
+    /// When absent, the Noise client resolves it with `fetch_vms`.
+    pub vm_id: Option<String>,
 }
 
 impl Default for Config {
@@ -68,6 +72,7 @@ impl Default for Config {
             api_keys: Vec::new(),
             web_token: None,
             web_api_base: DEFAULT_WEB_API_BASE.to_string(),
+            vm_id: None,
         }
     }
 }
@@ -251,6 +256,17 @@ pub fn parse_web_api_base(raw: &str) -> String {
     }
 }
 
+/// Parse `SHIM_VM_ID`: trim the value; an empty value means no
+/// configured VM id. The value itself is never logged.
+pub fn parse_vm_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 impl Config {
     /// Read the configuration from the environment, like the Python
     /// shim's module-level `os.environ.get` calls.
@@ -287,6 +303,7 @@ impl Config {
             api_keys,
             web_token: parse_web_token(&env::var("SHIM_WEB_TOKEN").unwrap_or_default()),
             web_api_base: parse_web_api_base(&env::var("SHIM_WEB_API_BASE").unwrap_or_default()),
+            vm_id: parse_vm_id(&env::var("SHIM_VM_ID").unwrap_or_default()),
         })
     }
 
@@ -344,6 +361,7 @@ mod tests {
         assert!(config.session_prompts.is_empty());
         assert!(config.web_token.is_none());
         assert_eq!(config.web_api_base, "https://api.muse.ai");
+        assert!(config.vm_id.is_none());
     }
 
     #[test]
@@ -370,6 +388,14 @@ mod tests {
             parse_web_api_base("  https://example.test///  "),
             "https://example.test"
         );
+    }
+
+    #[test]
+    fn parse_vm_id_cases() {
+        assert_eq!(parse_vm_id("vm-1"), Some("vm-1".to_string()));
+        assert_eq!(parse_vm_id("  vm-1  "), Some("vm-1".to_string()));
+        assert_eq!(parse_vm_id(""), None);
+        assert_eq!(parse_vm_id("   "), None);
     }
 
     #[test]
