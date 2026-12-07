@@ -27,6 +27,7 @@ use crate::gadget::{Gadget, GadgetError, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, resolve_model};
+use crate::noise::NoiseClient;
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::tools::{
@@ -948,6 +949,35 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         sink.finish(translator).await;
     }
 
+    /// Cancel an aborted turn through the web channel. The
+    /// cancel is best-effort and fire-and-forget: the spawned
+    /// task builds the Noise client from the configuration and
+    /// calls `cancel_turn` for the turn thread id, and every
+    /// failure is ignored, so the disconnect handling never
+    /// waits on it. The main session has no thread id the
+    /// shim can address, so only thread sessions cancel.
+    /// Without a web token there is nothing to cancel.
+    fn cancel_aborted_turn(&self, session_id: Option<&str>) {
+        let Some(thread_id) = session_id.map(str::to_string) else {
+            return;
+        };
+        if self.config.web_token.is_none() {
+            return;
+        }
+        let config = self.config.clone();
+        tokio::spawn(async move {
+            match NoiseClient::from_config(&config).await {
+                Ok(Some(client)) => {
+                    if let Err(err) = client.cancel_turn(&thread_id).await {
+                        log(&format!("web cancel failed: {err}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => log(&format!("web cancel failed: {err}")),
+            }
+        });
+    }
+
     /// The streaming flow: listen-only, hybrid, or legacy, then the
     /// reply-drop fallback. Emits SSE frames (or one failure) on `tx`.
     /// `abort` fires when the client goes away: the flow then stops
@@ -989,6 +1019,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             let (result, error, was_aborted) =
                 drain(rx, &mut translator, &mut sink, started, abort.clone()).await;
             if was_aborted {
+                self.cancel_aborted_turn(session_id.as_deref());
                 return;
             }
             if drain_outcome(&result, error, &sink, &tx).await {
@@ -1019,7 +1050,10 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     return;
                 }
                 HybridOutcome::Answered => return,
-                HybridOutcome::Aborted => return,
+                HybridOutcome::Aborted => {
+                    self.cancel_aborted_turn(session_id.as_deref());
+                    return;
+                }
                 HybridOutcome::Fallback => {
                     translator = StreamTranslator::new();
                     sink.appends = 0;
@@ -1032,6 +1066,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let (result, error, was_aborted) =
             drain(rx, &mut translator, &mut sink, started, abort).await;
         if was_aborted {
+            self.cancel_aborted_turn(session_id.as_deref());
             return;
         }
         if drain_outcome(&result, error, &sink, &tx).await {
@@ -1335,9 +1370,12 @@ mod tests {
     use crate::replies::fake::FakeReplyWait;
     use crate::server::bind_and_serve;
     use crate::test_utils::event;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    /// A fake thread id: the session UUID the cancel names.
+    const THREAD_ID: &str = "12345678-1234-1234-1234-1234567890ab";
 
     fn ev(item: Value) -> Result<SocketItem, GadgetError> {
         Ok(SocketItem::Event(item))
@@ -3594,6 +3632,218 @@ mod tests {
             .await;
         assert!(matches!(outcome, HybridOutcome::Aborted));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// One recorded request to the fake web gateway: method,
+    /// path, and `Authorization` header.
+    #[derive(Debug)]
+    struct FakeWebRequest {
+        method: String,
+        path: String,
+        authorization: Option<String>,
+    }
+
+    /// A minimal fake web gateway: it records every request and
+    /// answers each with the canned status and body. Raw TCP,
+    /// not hyper: the shim is the only HTTP client here.
+    async fn start_fake_web_gateway(
+        status: u16,
+        body: Vec<u8>,
+    ) -> (String, Arc<Mutex<Vec<FakeWebRequest>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests: Arc<Mutex<Vec<FakeWebRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut head = Vec::new();
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if find_subslice(&head, b"\r\n\r\n").is_some() {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).to_string();
+                    let mut lines = text.lines();
+                    let (method, path) = lines
+                        .next()
+                        .and_then(|line| {
+                            let mut parts = line.split_whitespace();
+                            Some((parts.next()?, parts.next()?))
+                        })
+                        .unwrap_or(("", ""));
+                    let authorization = text.lines().find_map(|line| {
+                        line.split_once(':').and_then(|(key, value)| {
+                            if key.trim().eq_ignore_ascii_case("authorization") {
+                                Some(value.trim().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    recorded.lock().unwrap().push(FakeWebRequest {
+                        method: method.to_string(),
+                        path: path.to_string(),
+                        authorization,
+                    });
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), requests)
+    }
+
+    /// A fake `fetch_vms` answer with one default VM.
+    fn vm_list_body() -> Vec<u8> {
+        serde_json::to_vec(&json!({"vm_list": [{"vm_id": "vm-1", "default": true}]})).unwrap()
+    }
+
+    /// A config with a web token pointed at the fake gateway.
+    fn config_with_web(base: &str) -> Config {
+        Config {
+            api_keys: vec![],
+            web_token: Some("test-web-token".to_string()),
+            web_api_base: base.to_string(),
+            ..config_open()
+        }
+    }
+
+    /// A config with the web base pointed at the fake gateway
+    /// but no web token: the token gate, not the base, decides.
+    fn config_with_web_base(base: &str) -> Config {
+        Config {
+            api_keys: vec![],
+            web_api_base: base.to_string(),
+            ..config_open()
+        }
+    }
+
+    /// Run the streaming flow with a hanging gadget wait and an
+    /// abort after 50ms, through the hybrid path: returns the
+    /// elapsed time. The flow ends promptly when the abort stops
+    /// the wait; the cancel, if any, runs in a spawned task.
+    async fn aborted_flow_elapsed(config: Config, session_id: Option<String>) -> Duration {
+        let mut gadget = FakeGadget::new();
+        gadget.listen_hold = true;
+        *gadget.ask_sleep.lock().unwrap() = Duration::from_secs(30);
+        gadget.listen_items =
+            std::sync::Mutex::new(vec![ev(event("message.user", "n1", ""))].into());
+        let gadget = Arc::new(gadget);
+        let shim = Shim::new(config, gadget, Arc::new(FakeReplyWait::new()));
+        let (tx, _rx) = mpsc::unbounded_channel::<StreamMsg>();
+        let started = Instant::now();
+        shim.run_stream_flow(
+            StreamRequest {
+                prompt: "hi".to_string(),
+                forwarded: "hi".to_string(),
+                session_id,
+                model: "muse".to_string(),
+                cid: "cid".to_string(),
+                wait: true,
+                listen: false,
+                image: None,
+                started,
+            },
+            tx,
+            abort_after_50ms(),
+        )
+        .await;
+        started.elapsed()
+    }
+
+    /// Wait up to `timeout` for the fake gateway to record at
+    /// least `count` requests; false when the wait runs out.
+    async fn wait_for_recorded(
+        requests: &Arc<Mutex<Vec<FakeWebRequest>>>,
+        count: usize,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if requests.lock().unwrap().len() >= count {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_with_web_token_attempts_web_cancel() {
+        // The cancel path builds the Noise client first, and the
+        // build resolves the vm id with `GET /fetch_vms` on the
+        // web base: the fake gateway records that call, which
+        // proves the abort path ran the cancel. The tunnel
+        // exchange itself is covered by the `cancel_turn` tests
+        // in `noise.rs`; the live probe confirms the real gateway.
+        let (base, requests) = start_fake_web_gateway(200, vm_list_body()).await;
+        let elapsed =
+            aborted_flow_elapsed(config_with_web(&base), Some(THREAD_ID.to_string())).await;
+        assert!(elapsed < Duration::from_secs(5));
+        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(recorded[0].path, "/fetch_vms");
+        assert_eq!(
+            recorded[0].authorization.as_deref(),
+            Some("Bearer test-web-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_without_web_token_attempts_no_web_cancel() {
+        let (base, requests) = start_fake_web_gateway(200, vm_list_body()).await;
+        let elapsed =
+            aborted_flow_elapsed(config_with_web_base(&base), Some(THREAD_ID.to_string())).await;
+        assert!(elapsed < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn abort_with_web_token_ignores_cancel_failure() {
+        // The fake gateway denies `fetch_vms`, so the client
+        // build fails: the cancel is ignored, and the flow
+        // still ends promptly instead of hanging on the
+        // disconnect.
+        let (base, requests) = start_fake_web_gateway(403, b"{}".to_vec()).await;
+        let elapsed =
+            aborted_flow_elapsed(config_with_web(&base), Some(THREAD_ID.to_string())).await;
+        assert!(elapsed < Duration::from_secs(5));
+        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn abort_main_session_attempts_no_web_cancel() {
+        // The main session has no thread id the shim can
+        // address, so an abort there cancels nothing even with
+        // a web token configured.
+        let (base, requests) = start_fake_web_gateway(200, vm_list_body()).await;
+        let elapsed = aborted_flow_elapsed(config_with_web(&base), None).await;
+        assert!(elapsed < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
