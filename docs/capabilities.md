@@ -51,8 +51,12 @@ non-streaming turns and for streaming turns alike.
 
 When the client disconnects mid-stream, the shim stops waiting and
 drops the subscription instead of holding the turn until the
-timeout. The turn itself may still complete in the Muse: only the
-shim stops waiting for it.
+timeout. In a thread session with a web credential configured, the
+shim also cancels the turn through the web channel, so the turn
+does not keep running in the Muse. Without a web credential, or
+in the main session, the turn itself may still complete in the
+Muse: only the shim stops waiting for it. See
+[Routing](#routing).
 
 In progress: the fallback is changing. The streaming path will send
 the turn with the wait field in a worker thread while it drains the
@@ -61,6 +65,37 @@ arrive, the wait text becomes the reply. The reply drop stays only
 as a last resort. The goal is best-effort streaming with a
 guaranteed final text. Fake streaming (a typewriter rendering of a
 complete reply) is not used. Only real server tokens are streamed.
+
+## Routing
+
+Each operation names the credential that applies best to it. A
+missing credential degrades only the operations that need it: the
+rest keep working. The table states what this build does; rows
+marked "not wired" are not working yet.
+
+| Operation            | Gadget only                     | Web only                                              | Both                                          |
+| -------------------- | ------------------------------- | ----------------------------------------------------- | --------------------------------------------- |
+| Chat turn            | Gadget socket (wait, subscribe) | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
+| Mark seen            | Not wired in this build         | Not wired in this build                               | Not wired in this build                       |
+| Cancel on disconnect | Stop wait, drop subscription    | Web Noise `chat.cancel`, thread sessions only         | Web Noise `chat.cancel`, thread sessions only |
+| Session list         | Unavailable                     | Method exists, not wired into any endpoint            | Method exists, not wired into any endpoint    |
+| Image turn           | Gadget socket (with image)      | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
+
+Without a web credential the shim behaves as before: chat works
+through the gadget channel, and a disconnect only stops the wait
+and drops the subscription. Without a gadget credential the shim
+starts when a web token is configured, but completions have no
+channel. With neither credential the shim refuses to start.
+
+The main session has no thread id the shim can address, so a
+disconnect in the main session never cancels the turn, even with
+a web credential configured. The cancel is best-effort and
+fire-and-forget: a failure never delays the disconnect handling.
+
+Open confirmations: the `chat.cancel` body, the `fetch_vms`
+call with the web credential, the image item of `chat.stream`,
+and the TLS fingerprint of the Noise tunnel are not proven
+live. The live probe confirms or corrects them.
 
 ## Widget distillation
 

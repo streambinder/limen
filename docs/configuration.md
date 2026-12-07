@@ -34,6 +34,9 @@ container health check tests for the gadget socket.
 | `SHIM_REPLIES_DIR`      | `/workspace/replies`              | Reply drop directory                                                                                            |
 | `SHIM_REPLY_WAIT_S`     | `600`                             | Seconds to wait for a reply                                                                                     |
 | `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys, each optionally scoped                                                                |
+| `SHIM_WEB_TOKEN`        | (none)                            | Web credential (hatch token) for the web channel; empty means absent                                            |
+| `SHIM_WEB_API_BASE`     | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                    |
+| `SHIM_VM_ID`            | (none)                            | Personal VM id for the Noise tunnel; resolved with `fetch_vms` when unset                                       |
 | `MUSEGADGET_SDK_TOKEN`  | (none)                            | SDK token, written to the state directory at start                                                              |
 | `MUSEGADGET_STATE_DIR`  | `/var/lib/musegadget`             | State directory                                                                                                 |
 | `MUSEGADGET_RUN_AS`     | `gadget`                          | Account that runs gadget commands                                                                               |
@@ -56,6 +59,25 @@ single session. The session name must be a configured alias:
 ```sh
 SHIM_API_KEYS=EXAMPLE-KEY-1,EXAMPLE-KEY-2:alice
 ```
+
+### Web channel
+
+`SHIM_WEB_TOKEN` configures the web credential (hatch token).
+With it set, the shim cancels aborted turns in thread sessions
+through the web channel. A web token alone also lets the shim
+start; without it, a disconnect only stops the wait and drops
+the subscription, as before. Chat through the web channel is
+not wired yet: a deployment with only a web token starts but
+cannot serve completions. See
+[Routing](capabilities.md#routing).
+
+`SHIM_WEB_API_BASE` overrides the plain-HTTPS gateway base; the
+default is `https://api.muse.ai`. `SHIM_VM_ID` overrides the VM
+id for the Noise tunnel; when unset the shim resolves it with
+`GET /fetch_vms` on the web base. The shim never logs a
+credential value, and it never refreshes the web token: the
+operator re-provisions it when it expires. See
+[Authentication](authentication.md#the-web-channel).
 
 ## Pairing
 
