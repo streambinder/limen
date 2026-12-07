@@ -36,7 +36,7 @@ container health check tests for the gadget socket.
 | `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys, each optionally scoped                                                                |
 | `SHIM_WEB_TOKEN`        | (none)                            | Web credential (hatch token) for the web channel; empty means absent                                            |
 | `SHIM_WEB_API_BASE`     | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                    |
-| `SHIM_VM_ID`            | (none)                            | Personal VM id for the Noise tunnel; resolved with `fetch_vms` when unset                                       |
+| `SHIM_VM_ID`            | (none)                            | Personal VM ID for the Noise tunnel; resolved with `fetch_vms` when unset                                       |
 | `MUSEGADGET_SDK_TOKEN`  | (none)                            | SDK token, written to the state directory at start                                                              |
 | `MUSEGADGET_STATE_DIR`  | `/var/lib/musegadget`             | State directory                                                                                                 |
 | `MUSEGADGET_RUN_AS`     | `gadget`                          | Account that runs gadget commands                                                                               |
@@ -73,7 +73,7 @@ cannot serve completions. See
 
 `SHIM_WEB_API_BASE` overrides the plain-HTTPS gateway base; the
 default is `https://api.muse.ai`. `SHIM_VM_ID` overrides the VM
-id for the Noise tunnel; when unset the shim resolves it with
+ID for the Noise tunnel; when unset the shim resolves it with
 `GET /fetch_vms` on the web base. The shim never logs a
 credential value, and it never refreshes the web token: the
 operator re-provisions it when it expires. See

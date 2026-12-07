@@ -76,7 +76,7 @@ marked "not wired" are not working yet.
 | Operation            | Gadget only                     | Web only                                              | Both                                          |
 | -------------------- | ------------------------------- | ----------------------------------------------------- | --------------------------------------------- |
 | Chat turn            | Gadget socket (wait, subscribe) | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
-| Mark seen            | Not wired in this build         | Not wired in this build                               | Not wired in this build                       |
+| Mark seen            | Gadget socket op (403, ignored) | Web `POST /api/chat/{id}/seen`                        | Web `POST /api/chat/{id}/seen`                |
 | Cancel on disconnect | Stop wait, drop subscription    | Web Noise `chat.cancel`, thread sessions only         | Web Noise `chat.cancel`, thread sessions only |
 | Session list         | Unavailable                     | Method exists, not wired into any endpoint            | Method exists, not wired into any endpoint    |
 | Image turn           | Gadget socket (with image)      | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
@@ -87,7 +87,7 @@ and drops the subscription. Without a gadget credential the shim
 starts when a web token is configured, but completions have no
 channel. With neither credential the shim refuses to start.
 
-The main session has no thread id the shim can address, so a
+The main session has no thread ID the shim can address, so a
 disconnect in the main session never cancels the turn, even with
 a web credential configured. The cancel is best-effort and
 fire-and-forget: a failure never delays the disconnect handling.
