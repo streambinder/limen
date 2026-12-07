@@ -83,6 +83,15 @@ RUN python3 /tmp/patch_wait.py \
         /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/muse_turn.py \
     && rm /tmp/patch_wait.py
 
+# Patch: mark a thread seen on the local socket, so the shim can
+# clear the unread state after a turn (best-effort; a 403 when the
+# credential lacks the scope is ignored).
+COPY src/limen/patch_mark_seen.py /tmp/patch_mark_seen.py
+RUN python3 /tmp/patch_mark_seen.py \
+    && grep -n '_local_mark_seen' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
+    && rm /tmp/patch_mark_seen.py
+
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=rust-shim /build/target/release/limen-shim /usr/local/bin/limen-shim
 RUN chmod +x /usr/local/bin/entrypoint.sh

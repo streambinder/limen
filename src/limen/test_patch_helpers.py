@@ -1,9 +1,9 @@
 """Shared scaffolding for the patch-script tests.
 
-Both patch scripts are tested the same way: a fake package built from
+The patch scripts are tested the same way: a fake package built from
 the patch needles, and the real upstream SDK tree copied to a scratch
 directory with the patch applied. The helpers live here once so the
-two test files do not duplicate them.
+test files do not duplicate them.
 
 The SDK tests need the pinned upstream sources: set MUSEGADGET_SDK_SRC
 to the extracted SDK tree (the directory holding linux/src/musegadget)
@@ -46,6 +46,26 @@ def patch_sdk_tree(tmp_path_factory: pytest.TempPathFactory, script_name: str) -
     )
     sys.path.insert(0, str(root))
     evict_musegadget()
+
+
+def check_patch_file_applies(
+    patch_file: Callable[[str, list[tuple[str, str]]], None], tmp_path: Path
+) -> None:
+    """Run a patch_file with two replacements and expect both applied."""
+    target = tmp_path / "mod.py"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+    patch_file(str(target), [("alpha", "gamma"), ("beta", "delta")])
+    assert target.read_text(encoding="utf-8") == "gamma\ndelta\n"
+
+
+def check_patch_file_rejects_needle_not_exactly_once(
+    patch_file: Callable[[str, list[tuple[str, str]]], None], tmp_path: Path, text: str
+) -> None:
+    """Run a patch_file with a missing or doubled needle and expect it to exit."""
+    target = tmp_path / "mod.py"
+    target.write_text(text, encoding="utf-8")
+    with pytest.raises(SystemExit, match="expected line exactly once"):
+        patch_file(str(target), [("alpha", "x")])
 
 
 def check_main_rejects_ambiguous(

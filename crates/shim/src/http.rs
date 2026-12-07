@@ -550,6 +550,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             return deny();
         }
         let session_id = route.session_id;
+        // The session for the mark_seen call: cloned before the
+        // turn moves the resolved id away.
+        let mark_session = session_id.clone();
         // A named session may carry its own prompt: it goes first,
         // as a system line, ahead of the request's own messages and
         // of the tools appendix.
@@ -624,6 +627,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             let (calls, content) = self
                 .tool_calls_with_retry(content, retry_session, &tools, started)
                 .await;
+            self.mark_seen(&mark_session);
             if let Some(calls) = calls {
                 log(&format!(
                     "chat ok in {elapsed:.1}s tool_calls={}",
@@ -637,11 +641,46 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             ));
             return json_response(StatusCode::OK, &completion_object(&model, &content));
         }
+        self.mark_seen(&mark_session);
         log(&format!(
             "chat ok in {elapsed:.1}s response_chars={}",
             content.chars().count()
         ));
         json_response(StatusCode::OK, &completion_object(&model, &content))
+    }
+
+    /// Mark a non-main session seen, best-effort and fire-and-forget.
+    /// A detached task sends `{"op": "mark_seen"}`: a failure
+    /// (notably a 403 when the credential lacks the scope) is logged
+    /// and never fails the turn. The main chat is never marked: it is
+    /// the user's direct chat with the Muse, and marking it seen
+    /// would clear unread messages they have not seen in the app.
+    /// The call never blocks the response: it runs on its own task.
+    fn mark_seen(&self, session_id: &Option<String>) {
+        let Some(thread_id) = session_id.clone() else {
+            return;
+        };
+        let gadget = self.gadget.clone();
+        tokio::spawn(async move {
+            match gadget
+                .raw(json!({"op": "mark_seen", "thread_id": thread_id}))
+                .await
+            {
+                Ok(value) if is_truthy(&value["ok"]) => {}
+                Ok(value) => {
+                    let cause = value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unexpected reply");
+                    log(&format!(
+                        "mark_seen failed session={thread_id} error={cause}"
+                    ));
+                }
+                Err(err) => {
+                    log(&format!("mark_seen failed session={thread_id} error={err}"));
+                }
+            }
+        });
     }
 
     /// One gadget turn and its reply text: the wait path when
@@ -782,6 +821,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         image: Option<ImageInput>,
     ) -> HttpResponse {
         let retry_session = session_id.clone();
+        let mark_session = session_id.clone();
         let content = match self
             .ask_turn_content(
                 prompt,
@@ -803,6 +843,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let (calls, content) = self
             .tool_calls_with_retry(content, retry_session, tools, started)
             .await;
+        self.mark_seen(&mark_session);
         let (delta, finish) = match calls {
             Some(calls) => {
                 log(&format!(
@@ -883,6 +924,19 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         }
     }
 
+    /// Finish a stream: mark the session seen (best-effort) and send
+    /// the closing chunk plus [DONE]. Listen-only flows use the plain
+    /// finish: no turn was sent, so nothing is marked.
+    async fn finish_stream(
+        &self,
+        sink: &mut SseSink,
+        translator: &StreamTranslator,
+        session_id: &Option<String>,
+    ) {
+        self.mark_seen(session_id);
+        sink.finish(translator).await;
+    }
+
     /// The streaming flow: listen-only, hybrid, or legacy, then the
     /// reply-drop fallback. Emits SSE frames (or one failure) on `tx`.
     /// `abort` fires when the client goes away: the flow then stops
@@ -949,7 +1003,8 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 .await
             {
                 HybridOutcome::Done => {
-                    sink.finish(&translator).await;
+                    self.finish_stream(&mut sink, &translator, &session_id)
+                        .await;
                     return;
                 }
                 HybridOutcome::Answered => return,
@@ -995,7 +1050,8 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 sink.send_delta(&content).await;
             }
         }
-        sink.finish(&translator).await;
+        self.finish_stream(&mut sink, &translator, &session_id)
+            .await;
     }
 
     /// The hybrid path: send the turn with `wait` on a worker while
@@ -1994,6 +2050,205 @@ mod tests {
         );
     }
 
+    /// Wait until the fake gadget records a mark_seen op for the
+    /// thread, or give up after a second. The shim sends it on a
+    /// detached task, so the test polls instead of assuming order.
+    async fn wait_for_mark_seen(gadget: &FakeGadget, thread_id: &str) -> bool {
+        for _ in 0..100 {
+            let found = {
+                let sent = gadget.raw_sent.lock().unwrap();
+                sent.iter().any(|v| {
+                    v.get("op").and_then(Value::as_str) == Some("mark_seen")
+                        && v.get("thread_id").and_then(Value::as_str) == Some(thread_id)
+                })
+            };
+            if found {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// No mark_seen op at all reached the fake gadget.
+    fn no_mark_seen(gadget: &FakeGadget) -> bool {
+        !gadget
+            .raw_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v.get("op").and_then(Value::as_str) == Some("mark_seen"))
+    }
+
+    /// Post a plain non-streaming turn for the thread; returns what
+    /// `completion_case` returns.
+    async fn post_plain_turn(
+        gadget: Arc<FakeGadget>,
+        thread: &str,
+    ) -> (u16, Option<String>, Vec<u8>) {
+        completion_case(
+            gadget,
+            &format!(
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "wait_reply": false, "model": "muse/{thread}"}}"#
+            ),
+        )
+        .await
+    }
+
+    /// A gadget whose turn replies "World" in two live deltas
+    /// ("Wor", "ld") with a finished wait text: the hybrid
+    /// streaming shape.
+    fn hybrid_world_gadget() -> Arc<FakeGadget> {
+        Arc::new(
+            FakeGadget::new()
+                .with_ask_replies(vec![Ok(json!({
+                    "ok": true,
+                    "reply": "World",
+                    "response": "receipt"
+                }))])
+                .with_listen_items(vec![
+                    ev(event("message.user", "n1", "")),
+                    ev(event("delta.text_append", "a1", "Wor")),
+                    ev(event("delta.text_append", "a1", "ld")),
+                    ev(event("delta.message_done", "a1", "World")),
+                ]),
+        )
+    }
+
+    /// Serve a fake gadget, post a streaming completion with the
+    /// given body, and expect a 200 SSE response.
+    async fn stream_post_ok(gadget: Arc<FakeGadget>, replies: Arc<FakeReplyWait>, body: &str) {
+        let server = serve_with(config_open(), gadget, replies).await;
+        let (status, content_type, _) = post(server.port, body, &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("text/event-stream"));
+    }
+
+    #[tokio::test]
+    async fn post_completion_marks_non_main_session_seen() {
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, raw) = post_plain_turn(gadget.clone(), thread).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "plain answer"
+        );
+        assert!(wait_for_mark_seen(&gadget, thread).await);
+    }
+
+    #[tokio::test]
+    async fn post_completion_skips_mark_seen_for_main() {
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, _) = completion_case(
+            gadget.clone(),
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(no_mark_seen(&gadget), "main chat must not be marked seen");
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_failure_is_ignored() {
+        // A failing mark_seen (the service answers 403, or the socket
+        // fails) never fails the turn: the response still goes out.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let mut gadget = FakeGadget::new().with_ask_replies(vec![Ok(json!({
+            "ok": true,
+            "response": "plain answer"
+        }))]);
+        gadget.raw_replies = std::sync::Mutex::new(vec![Err(io_error("socket down"))].into());
+        let gadget = Arc::new(gadget);
+        let (status, _, _) = post_plain_turn(gadget.clone(), thread).await;
+        assert_eq!(status, 200);
+        assert!(wait_for_mark_seen(&gadget, thread).await);
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_ok_false_is_ignored() {
+        // The service answers ok false (for example a 403 from the
+        // gateway): the turn still goes out, and the failure is only
+        // logged. The log line goes to stderr, so this test proves
+        // the path is taken, not the text of the line.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let mut gadget = FakeGadget::new().with_ask_replies(vec![Ok(json!({
+            "ok": true,
+            "response": "plain answer"
+        }))]);
+        gadget.raw_replies =
+            std::sync::Mutex::new(vec![Ok(json!({"ok": false, "error": "scope denied"}))].into());
+        let gadget = Arc::new(gadget);
+        let (status, _, _) = post_plain_turn(gadget.clone(), thread).await;
+        assert_eq!(status, 200);
+        assert!(wait_for_mark_seen(&gadget, thread).await);
+    }
+
+    #[tokio::test]
+    async fn stream_completion_marks_session_seen() {
+        // Hybrid: deltas stream live, the finished wait text closes
+        // the stream, and the session is marked seen at the finish.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = hybrid_world_gadget();
+        stream_post_ok(
+            gadget.clone(),
+            Arc::new(FakeReplyWait::panicking()),
+            &format!(
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{thread}"}}"#
+            ),
+        )
+        .await;
+        assert!(wait_for_mark_seen(&gadget, thread).await);
+    }
+
+    #[tokio::test]
+    async fn stream_tools_marks_session_seen() {
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = gadget_with_reply(json!({
+            "ok": true,
+            "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17, "b": 23}}]}"#,
+            "response": "receipt",
+        }));
+        let (status, _, raw) = post(
+            serve_with(config_open(), gadget.clone(), Arc::new(FakeReplyWait::new()))
+                .await
+                .port,
+            &format!(
+                r#"{{"messages": [{{"role": "user", "content": "what is 17 times 23?"}}], "model": "muse/{thread}", "stream": true,
+                    "tools": [{{"type": "function", "function": {{"name": "multiply", "description": "Multiply"}}}}]}}"#
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = String::from_utf8(raw).unwrap();
+        assert!(body.contains("\"tool_calls\""));
+        assert!(wait_for_mark_seen(&gadget, thread).await);
+    }
+
+    #[tokio::test]
+    async fn stream_listen_only_skips_mark_seen() {
+        // Listen-only observes a turn started elsewhere: no turn
+        // was sent, so nothing is marked.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = Arc::new(FakeGadget::new().with_listen_items(vec![ev(event(
+            "message.user",
+            "n1",
+            "",
+        ))]));
+        stream_post_ok(
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+            &format!(
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{thread}", "listen_only": true}}"#
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(no_mark_seen(&gadget), "listen-only must not mark seen");
+    }
+
     const TOOLS_BODY: &str = r#"{"messages": [{"role": "user", "content": "what is 17 times 23?"}], "model": "muse",
         "tools": [{"type": "function", "function": {"name": "multiply", "description": "Multiply two numbers",
         "parameters": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}}}}]}"#;
@@ -2766,18 +3021,7 @@ mod tests {
         // Hybrid: deltas stream live from the subscription and the
         // finished wait text is the closing confirmation only, never
         // re-emitted.
-        let gadget = Arc::new(
-            FakeGadget::new()
-                .with_ask_replies(vec![Ok(
-                    json!({"ok": true, "reply": "World", "response": "receipt"}),
-                )])
-                .with_listen_items(vec![
-                    ev(event("message.user", "n1", "")),
-                    ev(event("delta.text_append", "a1", "Wor")),
-                    ev(event("delta.text_append", "a1", "ld")),
-                    ev(event("delta.message_done", "a1", "World")),
-                ]),
-        );
+        let gadget = hybrid_world_gadget();
         let replies = Arc::new(FakeReplyWait::panicking());
         let server = serve_with(config_open(), gadget.clone(), replies).await;
         let (status, content_type, raw) = post(server.port, &stream_body(""), &[]).await;

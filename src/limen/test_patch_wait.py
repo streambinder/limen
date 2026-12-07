@@ -10,18 +10,14 @@ from limen import patch_wait, test_patch_helpers
 
 
 def test_patch_file_applies_every_replacement(tmp_path):
-    target = tmp_path / "mod.py"
-    target.write_text("alpha\nbeta\n", encoding="utf-8")
-    patch_wait.patch_file(str(target), [("alpha", "gamma"), ("beta", "delta")])
-    assert target.read_text(encoding="utf-8") == "gamma\ndelta\n"
+    test_patch_helpers.check_patch_file_applies(patch_wait.patch_file, tmp_path)
 
 
 @pytest.mark.parametrize("text", ["beta\n", "alpha\nalpha\n"])
 def test_patch_file_rejects_needle_not_exactly_once(tmp_path, text):
-    target = tmp_path / "mod.py"
-    target.write_text(text, encoding="utf-8")
-    with pytest.raises(SystemExit, match="expected line exactly once"):
-        patch_wait.patch_file(str(target), [("alpha", "x")])
+    test_patch_helpers.check_patch_file_rejects_needle_not_exactly_once(
+        patch_wait.patch_file, tmp_path, text
+    )
 
 
 def _fake_package(tmp_path):
