@@ -1,6 +1,6 @@
 # Limen Constitution
 
-**Status**: Ratified by the repository owner on 2026-12-06.
+**Status**: Ratified by the repository owner on 2026-12-07.
 
 The canonical standard for this repository is the unciae golden standard
 (`streambinder/unciae`, file `AGENTS.md`). This constitution restates the
@@ -102,10 +102,18 @@ The model acts only inside a turn that the local agent started. The
 shim never initiates work on its own. The shim holds no conversation
 state: each turn carries only the new tail of the conversation.
 
-### No Web Credentials
+### Dual Credentials
 
-The shim takes no web credentials. Its scope comes only from the
-gadget credentials that pairing creates.
+The shim accepts a gadget credential, a web credential, or
+both. For each operation the shim uses the credential that
+applies best to that operation. Chat turns use the gadget
+credential: the gadget channel owns the wait path and the
+subscription. Operations outside the gadget scope use the web
+credential when the operator configures one. When a credential
+is absent, only the operations that need it degrade. Every
+other operation keeps working. This constraint replaces the
+former "No Web Credentials" rule; the replacement is recorded
+in decision 0003.
 
 ### Specification Cycle
 
@@ -161,4 +169,4 @@ review checks compliance with this constitution. A rule that proves
 wrong is amended through a recorded decision; the rule is never
 silently ignored.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-06 | **Last Amended**: 2026-12-06
+**Version**: 2.0.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
