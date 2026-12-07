@@ -23,6 +23,8 @@ pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
 /// The upstream service never waits longer than this per turn.
 pub const MAX_WAIT_S: u64 = 600;
 pub const DEFAULT_REPLY_POLL: Duration = Duration::from_secs(2);
+/// The plain-HTTPS gateway base for the web channel.
+pub const DEFAULT_WEB_API_BASE: &str = "https://api.muse.ai";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -41,6 +43,11 @@ pub struct Config {
     pub reply_wait_s: u64,
     pub reply_poll: Duration,
     pub api_keys: Vec<ApiKey>,
+    /// The web credential (hatch token), `None` when unset or empty.
+    /// Never logged.
+    pub web_token: Option<String>,
+    /// The plain-HTTPS gateway base for the web channel.
+    pub web_api_base: String,
 }
 
 impl Default for Config {
@@ -59,6 +66,8 @@ impl Default for Config {
             reply_wait_s: DEFAULT_REPLY_WAIT_S,
             reply_poll: DEFAULT_REPLY_POLL,
             api_keys: Vec::new(),
+            web_token: None,
+            web_api_base: DEFAULT_WEB_API_BASE.to_string(),
         }
     }
 }
@@ -220,6 +229,28 @@ pub fn parse_api_keys(
     Ok(keys)
 }
 
+/// Parse `SHIM_WEB_TOKEN`: trim the value; an empty value means no
+/// web credential. The value itself is never logged.
+pub fn parse_web_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Parse `SHIM_WEB_API_BASE`: trim the value and a trailing slash;
+/// an empty value means the default base.
+pub fn parse_web_api_base(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_WEB_API_BASE.to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
+}
+
 impl Config {
     /// Read the configuration from the environment, like the Python
     /// shim's module-level `os.environ.get` calls.
@@ -254,6 +285,8 @@ impl Config {
             reply_wait_s: env_u64("SHIM_REPLY_WAIT_S", DEFAULT_REPLY_WAIT_S)?,
             reply_poll: DEFAULT_REPLY_POLL,
             api_keys,
+            web_token: parse_web_token(&env::var("SHIM_WEB_TOKEN").unwrap_or_default()),
+            web_api_base: parse_web_api_base(&env::var("SHIM_WEB_API_BASE").unwrap_or_default()),
         })
     }
 
@@ -309,6 +342,34 @@ mod tests {
         assert_eq!(MAX_WAIT_S, 600);
         assert!(config.session_aliases.is_empty());
         assert!(config.session_prompts.is_empty());
+        assert!(config.web_token.is_none());
+        assert_eq!(config.web_api_base, "https://api.muse.ai");
+    }
+
+    #[test]
+    fn parse_web_token_cases() {
+        assert_eq!(parse_web_token("tok"), Some("tok".to_string()));
+        assert_eq!(parse_web_token("  tok  "), Some("tok".to_string()));
+        assert_eq!(parse_web_token(""), None);
+        assert_eq!(parse_web_token("   "), None);
+    }
+
+    #[test]
+    fn parse_web_api_base_cases() {
+        assert_eq!(parse_web_api_base(""), "https://api.muse.ai");
+        assert_eq!(parse_web_api_base("   "), "https://api.muse.ai");
+        assert_eq!(
+            parse_web_api_base("https://example.test"),
+            "https://example.test"
+        );
+        assert_eq!(
+            parse_web_api_base("https://example.test/"),
+            "https://example.test"
+        );
+        assert_eq!(
+            parse_web_api_base("  https://example.test///  "),
+            "https://example.test"
+        );
     }
 
     #[test]
