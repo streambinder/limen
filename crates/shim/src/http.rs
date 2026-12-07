@@ -35,6 +35,7 @@ use crate::tools::{
     tool_appendix, tools_active,
 };
 use crate::translator::StreamTranslator;
+use crate::web::WebClient;
 use crate::widgets::distill;
 
 /// The response body type: JSON bodies and SSE streams alike.
@@ -651,7 +652,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     }
 
     /// Mark a non-main session seen, best-effort and fire-and-forget.
-    /// A detached task sends `{"op": "mark_seen"}`: a failure
+    /// With a web token configured, a detached task calls the web
+    /// channel (`POST /api/chat/{id}/seen`); without one, it sends
+    /// `{"op": "mark_seen"}` on the gadget socket. A failure
     /// (notably a 403 when the credential lacks the scope) is logged
     /// and never fails the turn. The main chat is never marked: it is
     /// the user's direct chat with the Muse, and marking it seen
@@ -661,6 +664,24 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let Some(thread_id) = session_id.clone() else {
             return;
         };
+        if self.config.web_token.is_some() {
+            let config = self.config.clone();
+            tokio::spawn(async move {
+                match WebClient::from_config(&config) {
+                    Some(client) => {
+                        if let Err(err) = client.mark_seen(&thread_id).await {
+                            log(&format!("mark_seen failed session={thread_id} error={err}"));
+                        }
+                    }
+                    None => {
+                        log(&format!(
+                            "mark_seen failed session={thread_id} error=web client unavailable"
+                        ));
+                    }
+                }
+            });
+            return;
+        }
         let gadget = self.gadget.clone();
         tokio::spawn(async move {
             match gadget
@@ -2124,8 +2145,19 @@ mod tests {
         gadget: Arc<FakeGadget>,
         thread: &str,
     ) -> (u16, Option<String>, Vec<u8>) {
-        completion_case(
+        post_plain_turn_with_config(gadget, config_open(), thread).await
+    }
+
+    /// Post a plain non-streaming turn for the thread with a given
+    /// config; returns what `completion_case` returns.
+    async fn post_plain_turn_with_config(
+        gadget: Arc<FakeGadget>,
+        config: Config,
+        thread: &str,
+    ) -> (u16, Option<String>, Vec<u8>) {
+        completion_case_with_config(
             gadget,
+            config,
             &format!(
                 r#"{{"messages": [{{"role": "user", "content": "hi"}}], "wait_reply": false, "model": "muse/{thread}"}}"#
             ),
@@ -2186,6 +2218,111 @@ mod tests {
         assert_eq!(status, 200);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(no_mark_seen(&gadget), "main chat must not be marked seen");
+    }
+
+    #[tokio::test]
+    async fn post_completion_marks_session_seen_via_web() {
+        // With a web token, the mark goes through the web channel:
+        // the fake web gateway records the call, and no mark_seen
+        // op reaches the fake gadget.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, raw) =
+            post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "plain answer"
+        );
+        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].path, format!("/api/chat/{thread}/seen"));
+        assert_eq!(
+            recorded[0].authorization.as_deref(),
+            Some("Bearer test-web-token")
+        );
+        assert!(
+            no_mark_seen(&gadget),
+            "web mark_seen must not reach the gadget"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_web_failure_is_ignored() {
+        // A failing web mark_seen never fails the turn, and no
+        // mark_seen op falls back to the gadget.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let (base, requests) = start_fake_web_gateway(500, b"{\"error\": \"boom\"}".to_vec()).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, _) =
+            post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
+        assert_eq!(status, 200);
+        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
+        assert!(
+            no_mark_seen(&gadget),
+            "web mark_seen must not reach the gadget"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_web_miss_is_ignored() {
+        // A 403 from the web channel is a best-effort miss: the
+        // turn still goes out, and no mark_seen op falls back to
+        // the gadget.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let (base, requests) =
+            start_fake_web_gateway(403, b"{\"error\": \"no scope\"}".to_vec()).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, _) =
+            post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
+        assert_eq!(status, 200);
+        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
+        assert!(
+            no_mark_seen(&gadget),
+            "web mark_seen must not reach the gadget"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_completion_skips_mark_seen_for_main_via_web() {
+        // The main chat is never marked, even with a web token:
+        // no web call is made and no gadget op is sent.
+        let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, _) = completion_case_with_config(
+            gadget.clone(),
+            config_with_web(&base),
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(no_mark_seen(&gadget), "main chat must not be marked seen");
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_web_client_build_failure_is_ignored() {
+        // A web token with an unusable base never fails the turn,
+        // and no mark_seen op falls back to the gadget.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let config = Config {
+            api_keys: vec![],
+            web_token: Some("test-web-token".to_string()),
+            web_api_base: "http://[::1".to_string(),
+            ..config_open()
+        };
+        let (status, _, _) = post_plain_turn_with_config(gadget.clone(), config, thread).await;
+        assert_eq!(status, 200);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            no_mark_seen(&gadget),
+            "web mark_seen must not reach the gadget"
+        );
     }
 
     #[tokio::test]
