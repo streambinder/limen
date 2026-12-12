@@ -132,7 +132,10 @@ fn deny() -> HttpResponse {
 
 /// The non-streaming completion object.
 /// A chat completion envelope around one message and finish reason.
-fn completion_envelope(model: &str, message: Value, finish_reason: &str) -> Value {
+/// `latency_ms` is the wall time of the turn measured by the handler;
+/// `usage` carries no real token counts (the gadget reports none),
+/// and `cost` is 0 by decision: local compute bills nothing per call.
+fn completion_envelope(model: &str, message: Value, finish_reason: &str, latency_ms: u64) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -147,21 +150,23 @@ fn completion_envelope(model: &str, message: Value, finish_reason: &str) -> Valu
             "message": message,
             "finish_reason": finish_reason,
         }],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost": 0},
+        "latency_ms": latency_ms,
     })
 }
 
-pub fn completion_object(model: &str, content: &str) -> Value {
+pub fn completion_object(model: &str, content: &str, latency_ms: u64) -> Value {
     completion_envelope(
         model,
         json!({"role": "assistant", "content": content}),
         "stop",
+        latency_ms,
     )
 }
 
 /// A chat completion whose message carries tool calls instead of
 /// text: content is null, `finish_reason` is `tool_calls`.
-pub fn tool_calls_object(model: &str, calls: &[ToolCall]) -> Value {
+pub fn tool_calls_object(model: &str, calls: &[ToolCall], latency_ms: u64) -> Value {
     completion_envelope(
         model,
         json!({
@@ -170,6 +175,7 @@ pub fn tool_calls_object(model: &str, calls: &[ToolCall]) -> Value {
             "tool_calls": calls.iter().map(ToolCall::to_openai).collect::<Vec<Value>>(),
         }),
         "tool_calls",
+        latency_ms,
     )
 }
 
@@ -623,6 +629,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             }
         };
         let elapsed = started.elapsed().as_secs_f32();
+        // The same elapsed the log line reports, in whole
+        // milliseconds, exposed on the response.
+        let latency_ms = (elapsed * 1000.0) as u64;
         if tools_on {
             let (calls, content) = self
                 .tool_calls_with_retry(content, retry_session, &tools, started)
@@ -633,20 +642,29 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     "chat ok in {elapsed:.1}s tool_calls={}",
                     calls.len()
                 ));
-                return json_response(StatusCode::OK, &tool_calls_object(&model, &calls));
+                return json_response(
+                    StatusCode::OK,
+                    &tool_calls_object(&model, &calls, latency_ms),
+                );
             }
             log(&format!(
                 "chat ok in {elapsed:.1}s response_chars={}",
                 content.chars().count()
             ));
-            return json_response(StatusCode::OK, &completion_object(&model, &content));
+            return json_response(
+                StatusCode::OK,
+                &completion_object(&model, &content, latency_ms),
+            );
         }
         self.mark_seen(&mark_session);
         log(&format!(
             "chat ok in {elapsed:.1}s response_chars={}",
             content.chars().count()
         ));
-        json_response(StatusCode::OK, &completion_object(&model, &content))
+        json_response(
+            StatusCode::OK,
+            &completion_object(&model, &content, latency_ms),
+        )
     }
 
     /// Mark a non-main session seen, best-effort and fire-and-forget.
@@ -1605,7 +1623,7 @@ mod tests {
 
     #[test]
     fn completion_object_shape() {
-        let obj = completion_object("model-x", "body");
+        let obj = completion_object("model-x", "body", 42);
         assert_eq!(obj["object"], "chat.completion");
         assert_eq!(obj["model"], "model-x");
         assert_eq!(
@@ -1614,6 +1632,18 @@ mod tests {
         );
         assert_eq!(obj["choices"][0]["finish_reason"], "stop");
         assert_eq!(obj["usage"]["total_tokens"], 0);
+        assert_eq!(obj["usage"]["cost"], 0);
+        assert_eq!(obj["latency_ms"], 42);
+    }
+
+    #[test]
+    fn tool_calls_object_shape() {
+        let obj = tool_calls_object("model-x", &[], 7);
+        assert_eq!(obj["object"], "chat.completion");
+        assert_eq!(obj["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(obj["usage"]["total_tokens"], 0);
+        assert_eq!(obj["usage"]["cost"], 0);
+        assert_eq!(obj["latency_ms"], 7);
     }
 
     #[tokio::test]
@@ -1959,6 +1989,9 @@ mod tests {
         let body = json_body(&raw);
         assert_eq!(body["model"], "muse");
         assert_eq!(body["choices"][0]["message"]["content"], "plain answer");
+        assert!(body["latency_ms"].is_u64());
+        assert_eq!(body["usage"]["cost"], 0);
+        assert_eq!(body["usage"]["total_tokens"], 0);
         let calls = gadget.ask_calls.lock().unwrap();
         assert_eq!(
             *calls,
