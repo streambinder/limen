@@ -16,7 +16,8 @@ use crate::replies::ReplyWait;
 
 /// Resolve the model aliases at startup: identity discovery first
 /// (the discovered name goes first), the configured aliases as the
-/// fallback. Refuses to start with no alias at all.
+/// fallback. Refuses to start with no alias at all and no web token:
+/// a web token alone lets the shim start in a web-only configuration.
 pub async fn startup<G: Gadget>(config: &mut Config, gadget: &G) -> Result<(), String> {
     let discovered = discover_muse_name(gadget, config.discovery_wait, config.discovery_poll).await;
     if let Some(name) = discovered {
@@ -25,9 +26,9 @@ pub async fn startup<G: Gadget>(config: &mut Config, gadget: &G) -> Result<(), S
         }
         log(&format!("discovered Muse model `{name}`"));
     }
-    if config.model_aliases.is_empty() {
+    if config.model_aliases.is_empty() && config.web_token.is_none() {
         return Err(
-            "no Muse model found: identity discovery failed and SHIM_MODEL_ALIASES is not set"
+            "no Muse model found: identity discovery failed, SHIM_MODEL_ALIASES is not set, and SHIM_WEB_TOKEN is not set"
                 .to_string(),
         );
     }
@@ -154,6 +155,20 @@ mod tests {
         let gadget = fake_with_identity(None);
         let err = startup(&mut config, &gadget).await.unwrap_err();
         assert!(err.contains("SHIM_MODEL_ALIASES"));
+        assert!(err.contains("SHIM_WEB_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn startup_starts_with_web_token_only() {
+        let mut config = Config {
+            model_aliases: vec![],
+            web_token: Some("test-web-token".to_string()),
+            discovery_wait: Duration::from_secs(0),
+            ..Config::test_default()
+        };
+        let gadget = fake_with_identity(None);
+        startup(&mut config, &gadget).await.unwrap();
+        assert!(config.model_aliases.is_empty());
     }
 
     #[tokio::test]
