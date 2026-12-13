@@ -45,13 +45,23 @@ client sends the token as an `auth_token` query parameter. The
 gadget SDK sends it as an `Authorization: Bearer` header. Both
 forms are accepted by the gateway edge.
 
+The operator may also configure a web credential directly, as
+`SHIM_WEB_TOKEN`: a hatch token from a web session, provisioned
+outside this repository. The shim never refreshes it: the
+operator re-provisions it when it expires. An expired token
+degrades the web channel: web operations fail, and chat keeps
+working through the gadget channel when one is configured.
+
 On the web channel, `chat.history` and `chat.stream` work with the
 device credential. `sessions.list` and `session.start` do not. The
 service layer refuses them with 403, "route not allowed for this
 credential's scopes". A fresh session UUID works instead. The
-gateway auto-creates the session on first use. The web channel is
-not wired into the shim today. See
-[Routing between the two clients](overview.md#routing-between-the-two-clients).
+gateway auto-creates the session on first use. The shim uses the
+web channel today only to cancel an aborted turn: when a client
+disconnects mid-stream in a thread session and a web token is
+configured, the shim cancels the turn through `chat.cancel` over
+the Noise tunnel. Chat turns still go through the gadget channel.
+See [Routing](capabilities.md#routing).
 
 ## Credential scopes
 
@@ -67,6 +77,13 @@ client uses a user credential, so it lists sessions by name. The shim
 cannot list sessions by name. A configured alias resolves from static
 configuration; any other label maps deterministically to a session
 UUID. See [Model addressing](capabilities.md#model-addressing).
+
+The gadget credential keeps its scope: it reaches the chat routes
+only, and a configured web credential does not widen it. The
+derived web-channel token (`vm_auth_token`) keeps the gadget
+scope too: it unlocks nothing new. Only a configured web
+credential reaches the session management routes, and only for
+the operations the shim wires to the web channel.
 
 Live deltas are not a scope difference. The server sends live deltas
 only for main-chat turns, for both credentials.
