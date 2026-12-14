@@ -14,8 +14,21 @@ permissions:
 
 jobs:
   docker:
-    runs-on: ubuntu-24.04-arm
+    # One native build per arch, no QEMU; each leg pushes a per-arch tag
+    # and docker-manifest joins them under :release, :<ref> and :<sha>.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+    runs-on: ${{ matrix.runner }}
     permissions:
+      contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -31,18 +44,41 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          platforms: linux/arm64
+          platforms: ${{ matrix.platform }}
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:release
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-  release:
+          # Per-arch cache scope: the two legs must not share layer cache.
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+  docker-manifest:
     needs: [docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch manifest
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          docker buildx imagetools create \
+            -t "ghcr.io/$REPO:release" \
+            -t "ghcr.io/$REPO:$REF_NAME" \
+            -t "ghcr.io/$REPO:$SHA" \
+            "ghcr.io/$REPO:$SHA-arm64" \
+            "ghcr.io/$REPO:$SHA-amd64"
+  release:
+    needs: [docker-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -135,7 +135,21 @@ jobs:
       - name: Run tests
         run: cargo test
   docker:
-    runs-on: ubuntu-24.04-arm
+    # One native build per arch, no QEMU: the image ships for arm64 and
+    # amd64, so x86_64 users can pull it instead of building from source.
+    # Each leg pushes a per-arch tag; docker-manifest joins them under
+    # :latest and :<sha> on master only.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+    runs-on: ${{ matrix.runner }}
     needs: [super-linter, mypy, pytest, rust]
     if: success()
     permissions:
@@ -156,18 +170,41 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          platforms: linux/arm64
+          platforms: ${{ matrix.platform }}
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-          tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Per-arch cache scope: the two legs must not share layer cache.
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+  docker-manifest:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch manifest
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          docker buildx imagetools create \
+            -t "ghcr.io/$REPO:latest" \
+            -t "ghcr.io/$REPO:$SHA" \
+            "ghcr.io/$REPO:$SHA-arm64" \
+            "ghcr.io/$REPO:$SHA-amd64"
   deploy:
     name: deploy
-    needs: [docker]
+    needs: [docker-manifest]
     if: github.ref == 'refs/heads/master'
     runs-on: [self-hosted, scorpion]
     environment: production
@@ -197,7 +234,7 @@ jobs:
               exit 1
             '
   notify:
-    needs: [docker]
+    needs: [docker-manifest]
     if: >-
       success() &&
       github.event_name == 'push' &&
