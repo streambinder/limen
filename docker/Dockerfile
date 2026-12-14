@@ -92,6 +92,15 @@ RUN python3 /tmp/patch_mark_seen.py \
         /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
     && rm /tmp/patch_mark_seen.py
 
+# Patch: let the phone bond during BLE setup (limen#42). Upstream sets
+# the adapter Pairable to False and registers no pairing agent, so the
+# iPhone's SMP bonding request dies with "Pairing not supported".
+COPY src/limen/patch_ble_pairing.py /tmp/patch_ble_pairing.py
+RUN python3 /tmp/patch_ble_pairing.py \
+    && grep -n 'class PairingAgent\|"Pairable", dbus.Boolean(True)' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/ble_server.py \
+    && rm /tmp/patch_ble_pairing.py
+
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=rust-shim /build/target/release/limen-shim /usr/local/bin/limen-shim
 RUN chmod +x /usr/local/bin/entrypoint.sh

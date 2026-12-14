@@ -97,7 +97,14 @@ The D-Bus mount gives the container the host Bluetooth stack:
 pairing happens over Bluetooth LE. If pairing fails, cap the GATT
 MTU on the host (`ExchangeMTU = 256` under `[GATT]` in
 `/etc/bluetooth/main.conf`) and restart Bluetooth, as the upstream
-installer does. The SDK token is mandatory and has no default. It
+installer does. On iPhone, pairing needs one more thing the stock
+SDK does not provide: the phone reads the Battery Level
+characteristic and iOS then requires SMP bonding, which the stock
+SDK refuses. The image patches the SDK for the setup window only
+(limen#42): the adapter stays pairable and a NoInputNoOutput agent
+answers the bond, both removed when setup closes. No separate
+`bluetoothctl` agent is needed. Tap "Use current connection" on
+the Wi-Fi picker promptly: it times out in about 20 seconds. The SDK token is mandatory and has no default. It
 arrives through the environment and the entrypoint stores it in the
 state directory with mode 600. Pairing data stays in the state
 volume across restarts. Re-pairing is not needed after a redeploy.
