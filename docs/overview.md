@@ -37,6 +37,13 @@ Settings > Devices, add a device, and pick the `MuseGadgetXXXXXX`
 device. The host needs Bluetooth LE for this step only. After
 pairing, the gadget talks to Muse over the network.
 
+A pairing made before the 2026-12-14 release (Muse Gadget SDK
+6a1630e) does not survive that upgrade: pair again once. The SDK
+now identifies each gadget by a node ID, and older pairings carry
+none, so the service never connects and the shim cannot discover
+the Muse. Pairings made after the upgrade keep working across
+redeploys.
+
 The gadget credential is narrower than a web credential. It
 cannot list conversations or resolve them by name: sessions are
 UUIDs, and names come only from static configuration. See
