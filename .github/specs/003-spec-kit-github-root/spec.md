@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-14
 
-**Status**: Ratified on 2026-12-14 by the repository owner.
+**Status**: Complete
 
 **Input**: User description: «Spec in bozza + PR di spec per lo
 spostamento Spec Kit in .github. NON implementare, NON mergiare.»
