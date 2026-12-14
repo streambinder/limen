@@ -122,9 +122,27 @@ clarification, plan, tasks, analysis, implementation, convergence.
 The specification describes the next change, never the whole system
 retroactively. Completed feature directories stay as immutable
 historical records. A significant decision goes to the decision
-register under `.specify/memory/decisions/`, in MADR format, one file
+register under `.github/.specify/memory/decisions/`, in MADR format, one file
 per decision. An accepted decision is reused; a replaced decision
 stays in the register and names its successor.
+
+The Spec Kit project root is `.github/`: the decision register
+lives in `.github/.specify/memory/decisions/`, the constitution
+in `.github/.specify/memory/constitution.md`, and the feature
+artifacts in `.github/specs/NNN-<short-name>/`. The repository
+root is the code root, not the Spec Kit root. The agent
+bootstraps a session from inside `.github/` or with
+`SPECIFY_INIT_DIR=.github`; it runs the scripts as
+`.github/.specify/scripts/bash/...` from the repository root;
+`SPECIFY_FEATURE_DIRECTORY` takes a project-root-relative value
+such as `specs/003-x`, or an absolute path, never a
+repository-root-relative value. The scripts return `.github` as
+`REPO_ROOT`; the code, the tests, and the Git operations use
+the repository root, so no `cargo` or Git command runs with
+`.github` as its working directory on the strength of
+`REPO_ROOT` alone. A scaffolding refresh runs only from inside
+`.github/`: `specify init --here` from the repository root is
+prohibited, because it recreates a blank root `.specify/`.
 
 ## Working Agreements
 
@@ -169,4 +187,4 @@ review checks compliance with this constitution. A rule that proves
 wrong is amended through a recorded decision; the rule is never
 silently ignored.
 
-**Version**: 2.0.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-07
+**Version**: 2.1.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-14
