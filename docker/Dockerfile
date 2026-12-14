@@ -12,7 +12,7 @@
 # /.trivyignore).
 # checkov:skip=CKV_DOCKER_3: Must run as root; privileges are dropped to the gadget account per command via --run-as.
 
-# Build stage: compile the Rust shim (native on the arm64 builder).
+# Build stage: compile the Rust shim (native on each arch's builder).
 FROM docker.io/library/rust:1-bookworm AS rust-shim
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
