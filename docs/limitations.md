@@ -38,3 +38,15 @@
   bundle. It can break silently when the bundle changes.
   Tool and function calling are unmapped. Only text chat is
   covered.
+- **Docker Desktop on Windows cannot pair.** Its Linux VM has no
+  system D-Bus socket and no Bluetooth radio passed through, so the
+  BLE server never starts. Starting a D-Bus daemon inside the
+  container creates the socket but changes nothing: there is still
+  no adapter behind it. Run Docker Engine natively inside WSL2
+  instead, with the Bluetooth adapter attached through usbipd-win
+  and BlueZ running in the WSL distro, and mount the D-Bus socket
+  as in [Pairing](configuration.md#pairing). Verified on real
+  hardware in issue
+  [#42](https://github.com/streambinder/limen/issues/42). After
+  pairing, the state volume can move to the Docker Desktop daemon
+  for normal use: the gadget re-registers and keeps working.
