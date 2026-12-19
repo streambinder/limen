@@ -41,6 +41,16 @@
       burst and independence, opt-out, main chat
 - [x] T010 Formatters, linters, coverage at or above
       90 percent
-- [ ] T011 Branch CI green on the exact head, pull
+- [x] T011 Branch CI green on the exact head, pull
       request, merge, deploy
-- [ ] T012 Record the live journal verdict (FR-013)
+- [x] T012 Record the live journal verdict (FR-013)
+
+## Live verdict (FR-013)
+
+Deployed 2026-12-19 10:49 CET as the probe. The journal
+shows `noise mark_seen status=200` at 10:49:51, 10:50:01,
+and 10:50:11 CET: one mark per 10-second window under
+integration-test cadence, the trailing mark landing after
+the last turn, zero failures and no further 404 lines
+after the restart. The rustls tunnel handshake works live.
+Chat stayed intact throughout; healthz green.
