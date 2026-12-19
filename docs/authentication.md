@@ -46,11 +46,15 @@ gadget SDK sends it as an `Authorization: Bearer` header. Both
 forms are accepted by the gateway edge.
 
 The operator may also configure a web credential directly, as
-`SHIM_WEB_TOKEN`: a hatch token from a web session, provisioned
-outside this repository. The shim never refreshes it: the
-operator re-provisions it when it expires. An expired token
-degrades the web channel: web operations fail, and chat keeps
-working through the gadget channel when one is configured.
+`SHIM_WEB_COOKIE`: the session cookie of a signed-in web
+session, seeded once through the environment. The shim derives
+the hatch token from the cookie, renews the cookie before it
+expires, and re-derives the token every 12 hours; the rotated
+cookie persists in the state directory. A dead cookie degrades
+the web channel: web operations fail, and chat keeps working
+through the gadget channel when one is configured. See
+[Configuration](configuration.md#web-channel) for the
+extraction steps.
 
 On the web channel, `chat.history` and `chat.stream` work with the
 device credential. `sessions.list` and `session.start` do not. The
@@ -58,7 +62,7 @@ service layer refuses them with 403, "route not allowed for this
 credential's scopes". A fresh session UUID works instead. The
 gateway auto-creates the session on first use. The shim uses the
 web channel today only to cancel an aborted turn: when a client
-disconnects mid-stream in a thread session and a web token is
+disconnects mid-stream in a thread session and a web cookie is
 configured, the shim cancels the turn through `chat.cancel` over
 the Noise tunnel. Chat turns still go through the gadget channel.
 See [Routing](capabilities.md#routing).
