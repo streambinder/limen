@@ -132,6 +132,12 @@ scope (for example a web credential) marks the session seen. The
 main chat is never marked: it is the user's direct chat with the
 Muse.
 
+Marking is on by default. `SHIM_AUTO_MARK_READ=false` disables
+it entirely: no seen call on the web channel and no `mark_seen`
+op on the gadget socket, so shim conversations stay unread
+until read in the app. See
+[Configuration](configuration.md#web-channel).
+
 ## Models and health
 
 `GET /v1/models` lists the discovered Muse name first, then the configured aliases.
