@@ -75,10 +75,10 @@ the session alive with no operator action. A changed seed
 resets the persisted state, which is the re-seed path when a
 cookie dies.
 
-With a cookie set, the shim cancels aborted turns in thread
-sessions through the web channel and marks sessions seen
-through its Noise tunnel (the seen route is VM-local; plain
-HTTPS answers 404 for it). Marking is on by default
+With a cookie set, the web adapter streams thread sessions
+live, cancels aborted turns in thread sessions, and marks
+sessions seen through its Noise tunnel (the seen route is
+VM-local; plain HTTPS answers 404 for it). Marking is on by default
 (`SHIM_AUTO_MARK_READ=true`): after each completed turn in
 a non-main session, the conversation stops showing as
 unread in the app. Set `SHIM_AUTO_MARK_READ=false` to
@@ -88,11 +88,10 @@ read in the app. The value is strict: `true` or `false`,
 empty means `true`, anything else fails startup naming the
 variable. The main chat is never marked, for any value.
 
-A cookie alone also lets the shim start; without it, a
-disconnect only stops the wait and drops the
-subscription, as before. Chat through the web channel is
-not wired yet: a deployment with only a web cookie starts
-but cannot serve completions. See
+A cookie alone also lets the shim start and serve
+completions through the web adapter. Without it, chat works
+through the gadget adapter and a disconnect only stops the
+wait and drops the subscription, as before. See
 [Routing](capabilities.md#routing).
 
 `SHIM_WEB_API_BASE` overrides the plain-HTTPS gateway base;

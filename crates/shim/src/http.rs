@@ -13,21 +13,21 @@ use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
+use crate::client::{Adapter, Client, Operation, candidates, log_failure};
 use crate::config::{ApiKey, Config, MAX_WAIT_S, log};
-use crate::gadget::{Gadget, GadgetError, SocketItem};
+use crate::gadget::{Gadget, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, resolve_model};
-use crate::noise::{GATEWAY_NOISE_URL, NoiseClient};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::tools::{
@@ -35,7 +35,6 @@ use crate::tools::{
     tool_appendix, tools_active,
 };
 use crate::translator::StreamTranslator;
-use crate::webcred::WebChannel;
 use crate::widgets::distill;
 
 /// The response body type: JSON bodies and SSE streams alike.
@@ -285,6 +284,27 @@ impl SseSink {
         self.send_chunk(delta, None).await;
     }
 
+    /// End the stream with an error frame plus [DONE]: a
+    /// mid-stream failure after chunks reached the client
+    /// never switches adapter (FR-005).
+    async fn send_error(&mut self, message: &str) {
+        let frame = format!(
+            "data: {}\n\n",
+            python_dumps(&json!({"error": {"message": message}}))
+        );
+        self.frames += 1;
+        let _ = self.tx.send(StreamMsg::Frame(Bytes::from(frame)));
+        self.frames += 1;
+        let _ = self
+            .tx
+            .send(StreamMsg::Frame(Bytes::from("data: [DONE]\n\n")));
+        log(&format!(
+            "stream error after {:.1}s appends={}",
+            self.started.elapsed().as_secs_f32(),
+            self.appends
+        ));
+    }
+
     async fn finish(&mut self, translator: &StreamTranslator) {
         if !translator.done_text.is_empty() && translator.done_text != translator.accumulated {
             log(&format!(
@@ -323,44 +343,34 @@ struct StreamRequest {
 
 /// The turn the hybrid sender task sends: its text, its session,
 /// and its image, if any.
+#[derive(Clone)]
 struct SendTurn {
     prompt: String,
     session_id: Option<String>,
     image: Option<ImageInput>,
+    /// The events adapter of one hybrid attempt.
+    adapter: Adapter,
 }
 
 enum HybridOutcome {
     Done,
     Answered,
     Fallback,
+    /// The events candidate failed before the send and
+    /// before any byte reached the client: the next
+    /// candidate may serve.
+    EventsFailed(String),
     /// The client went away mid-stream: the flow ends silently.
     Aborted,
 }
 
-/// The coalescing window for tunnel marks: at most one
-/// tunnel connect per session per window, plus one trailing
-/// mark when turns complete inside the window.
-const MARK_WINDOW: Duration = Duration::from_secs(10);
-
-/// Per-session mark state: when the last mark sent, and
-/// whether a trailing mark is already scheduled.
-struct MarkWindow {
-    last: Instant,
-    trailing: bool,
-}
-
-/// The shim: configuration, gadget client, reply drop, and
-/// the web credential owner when a cookie is configured.
+/// The shim: configuration, the generic client over the
+/// web and gadget adapters, and the reply drop. Handlers
+/// call client operations; no handler touches an adapter.
 pub struct Shim<G: Gadget, R: ReplyWait> {
     pub config: Arc<Config>,
-    pub gadget: Arc<G>,
+    pub client: Client<G>,
     pub replies: Arc<R>,
-    pub web: Option<Arc<WebChannel>>,
-    /// The Noise gateway base; tests point it at a local fake.
-    pub noise_gateway_url: String,
-    /// The mark coalescing window; tests shorten it.
-    pub mark_window: Duration,
-    marks: Arc<Mutex<HashMap<String, MarkWindow>>>,
 }
 
 // Manual Clone: the derived one would demand G: Clone and R: Clone,
@@ -369,36 +379,20 @@ impl<G: Gadget, R: ReplyWait> Clone for Shim<G, R> {
     fn clone(&self) -> Self {
         Shim {
             config: self.config.clone(),
-            gadget: self.gadget.clone(),
+            client: self.client.clone(),
             replies: self.replies.clone(),
-            web: self.web.clone(),
-            noise_gateway_url: self.noise_gateway_url.clone(),
-            mark_window: self.mark_window,
-            marks: self.marks.clone(),
         }
     }
 }
 
 impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     pub fn new(config: Config, gadget: Arc<G>, replies: Arc<R>) -> Self {
-        // The credential owner derives at startup and refreshes
-        // every 12 hours on its own task. Without a runtime
-        // (unit tests of pure paths) the loop simply does not
-        // spawn; web operations derive on demand instead.
-        let web = WebChannel::from_config(&config);
-        if let Some(channel) = &web
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            channel.spawn_refresh_loop();
-        }
+        let config = Arc::new(config);
+        let client = Client::new(config.clone(), gadget);
         Shim {
-            config: Arc::new(config),
-            gadget,
+            config,
+            client,
             replies,
-            web,
-            noise_gateway_url: GATEWAY_NOISE_URL.to_string(),
-            mark_window: MARK_WINDOW,
-            marks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -675,7 +669,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             let (calls, content) = self
                 .tool_calls_with_retry(content, retry_session, &tools, started)
                 .await;
-            self.mark_seen(&mark_session);
+            self.client.mark_seen(&mark_session);
             if let Some(calls) = calls {
                 log(&format!(
                     "chat ok in {elapsed:.1}s tool_calls={}",
@@ -695,7 +689,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 &completion_object(&model, &content, latency_ms),
             );
         }
-        self.mark_seen(&mark_session);
+        self.client.mark_seen(&mark_session);
         log(&format!(
             "chat ok in {elapsed:.1}s response_chars={}",
             content.chars().count()
@@ -706,134 +700,11 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         )
     }
 
-    /// Mark a non-main session seen, best-effort and fire-and-forget.
-    /// With a web cookie configured, a detached task marks through
-    /// the Noise tunnel (`POST /api/chat/{id}/seen`; the route is
-    /// VM-local and plain HTTPS answers 404, cycle 006); without
-    /// one, it sends `{"op": "mark_seen"}` on the gadget socket.
-    /// Tunnel marks coalesce per session: the first mark of a
-    /// window sends at once, marks inside the window collapse
-    /// into one trailing mark, so connects stay bounded at
-    /// integration-test cadence. A failure (notably a 403 when
-    /// the credential lacks the scope) is logged and never fails
-    /// the turn. The main chat is never marked: it is the user's
-    /// direct chat with the Muse, and marking it seen would
-    /// clear unread messages they have not seen in the app. The
-    /// call never blocks the response: it runs on its own task.
-    /// `SHIM_AUTO_MARK_READ=false` disables marking entirely: the
-    /// gate sits here, before the channel choice, so the opt-out
-    /// covers both channels and every completion path inherits it.
-    fn mark_seen(&self, session_id: &Option<String>) {
-        if !self.config.auto_mark_read {
-            return;
-        }
-        let Some(thread_id) = session_id.clone() else {
-            return;
-        };
-        if let Some(channel) = self.web.clone() {
-            let now = Instant::now();
-            let trailing_delay = {
-                let mut marks = self.marks.lock().unwrap();
-                match marks.get_mut(&thread_id) {
-                    None => {
-                        marks.insert(
-                            thread_id.clone(),
-                            MarkWindow {
-                                last: now,
-                                trailing: false,
-                            },
-                        );
-                        None
-                    }
-                    Some(window) if now.duration_since(window.last) >= self.mark_window => {
-                        window.last = now;
-                        window.trailing = false;
-                        None
-                    }
-                    Some(window) if !window.trailing => {
-                        window.trailing = true;
-                        Some(window.last + self.mark_window - now)
-                    }
-                    Some(_) => return,
-                }
-            };
-            match trailing_delay {
-                None => self.spawn_mark(channel, thread_id),
-                Some(delay) => {
-                    let shim = self.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if let Some(window) = shim.marks.lock().unwrap().get_mut(&thread_id) {
-                            window.last = Instant::now();
-                            window.trailing = false;
-                        }
-                        shim.spawn_mark(channel, thread_id);
-                    });
-                }
-            }
-            return;
-        }
-        let gadget = self.gadget.clone();
-        tokio::spawn(async move {
-            match gadget
-                .raw(json!({"op": "mark_seen", "thread_id": thread_id}))
-                .await
-            {
-                Ok(value) if is_truthy(&value["ok"]) => {}
-                Ok(value) => {
-                    // The service answers in two shapes: validation
-                    // and transport failures carry an "error" string,
-                    // while a gateway reply carries "status" and
-                    // "response" instead.
-                    let cause = value
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            value
-                                .get("status")
-                                .and_then(Value::as_u64)
-                                .map(|status| format!("status {status}"))
-                        })
-                        .unwrap_or_else(|| "unexpected reply".to_owned());
-                    log(&format!(
-                        "mark_seen failed session={thread_id} error={cause}"
-                    ));
-                }
-                Err(err) => {
-                    log(&format!("mark_seen failed session={thread_id} error={err}"));
-                }
-            }
-        });
-    }
-
-    /// Send one tunnel mark on a detached task. Every failure
-    /// is logged and ignored: the mark never fails the turn and
-    /// never falls back to the gadget op.
-    fn spawn_mark(&self, channel: Arc<WebChannel>, thread_id: String) {
-        let config = self.config.clone();
-        let gateway_url = self.noise_gateway_url.clone();
-        tokio::spawn(async move {
-            match NoiseClient::from_config(&config, channel) {
-                Some(client) => {
-                    let client = client.with_gateway_url(&gateway_url);
-                    if let Err(err) = client.mark_seen(&thread_id).await {
-                        log(&format!("mark_seen failed session={thread_id} error={err}"));
-                    }
-                }
-                None => {
-                    log(&format!(
-                        "mark_seen failed session={thread_id} error=web client unavailable"
-                    ));
-                }
-            }
-        });
-    }
-
-    /// One gadget turn and its reply text: the wait path when
-    /// `wait_s` is set, the plain ask otherwise. Errors become the
-    /// 502 response the non-streaming handler returns (boxed: the
-    /// response is large for a `Result` error variant).
+    /// One turn and its reply text through the client send
+    /// operation: the wait path when `wait_s` is set, the
+    /// plain send otherwise. Errors become the 502 response
+    /// the non-streaming handler returns (boxed: the response
+    /// is large for a `Result` error variant).
     async fn ask_turn_content(
         &self,
         prompt: String,
@@ -842,7 +713,10 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         started: Instant,
         image: Option<ImageInput>,
     ) -> Result<String, Box<HttpResponse>> {
-        let reply = self.gadget.ask(prompt, session_id, wait_s, image).await;
+        let reply = self
+            .client
+            .send_turn(prompt, session_id, wait_s, image)
+            .await;
         let elapsed = started.elapsed().as_secs_f32();
         let reply = match reply {
             Ok(reply) => reply,
@@ -990,7 +864,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let (calls, content) = self
             .tool_calls_with_retry(content, retry_session, tools, started)
             .await;
-        self.mark_seen(&mark_session);
+        self.client.mark_seen(&mark_session);
         let (delta, finish) = match calls {
             Some(calls) => {
                 log(&format!(
@@ -1080,37 +954,8 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         translator: &StreamTranslator,
         session_id: &Option<String>,
     ) {
-        self.mark_seen(session_id);
+        self.client.mark_seen(session_id);
         sink.finish(translator).await;
-    }
-
-    /// Cancel an aborted turn through the web channel. The
-    /// cancel is best-effort and fire-and-forget: the spawned
-    /// task builds the Noise client from the configuration and
-    /// calls `cancel_turn` for the turn thread id, and every
-    /// failure is ignored, so the disconnect handling never
-    /// waits on it. The main session has no thread id the
-    /// shim can address, so only thread sessions cancel.
-    /// Without a web cookie there is nothing to cancel.
-    fn cancel_aborted_turn(&self, session_id: Option<&str>) {
-        let Some(thread_id) = session_id.map(str::to_string) else {
-            return;
-        };
-        let Some(channel) = self.web.clone() else {
-            return;
-        };
-        let config = self.config.clone();
-        let gateway_url = self.noise_gateway_url.clone();
-        tokio::spawn(async move {
-            if let Some(client) = NoiseClient::from_config(&config, channel)
-                && let Err(err) = client
-                    .with_gateway_url(&gateway_url)
-                    .cancel_turn(&thread_id)
-                    .await
-            {
-                log(&format!("web cancel failed: {err}"));
-            }
-        });
     }
 
     /// The streaming flow: listen-only, hybrid, or legacy, then the
@@ -1150,26 +995,69 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         };
         let mut translator = StreamTranslator::with_follow(listen);
         if listen {
-            let rx = self.gadget.listen(session_id.as_deref(), None, None);
-            let (result, error, was_aborted) =
-                drain(rx, &mut translator, &mut sink, started, abort.clone()).await;
-            if was_aborted {
-                self.cancel_aborted_turn(session_id.as_deref());
+            // Turn events in registry order: a candidate that
+            // fails before the first byte logs and the next
+            // candidate serves.
+            let mut last_error: Option<String> = None;
+            for candidate in candidates(Operation::TurnEvents, session_id.is_none()) {
+                if candidate.adapter == Adapter::Web && !self.client.web_configured() {
+                    continue;
+                }
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let Some(rx) = self.client.events(
+                    candidate.adapter,
+                    session_id.as_deref(),
+                    None,
+                    Some(stop_rx),
+                ) else {
+                    log_failure(
+                        Operation::TurnEvents,
+                        candidate.adapter,
+                        "client unavailable",
+                    );
+                    continue;
+                };
+                let (result, error, was_aborted) = drain(
+                    rx,
+                    &mut translator,
+                    &mut sink,
+                    started,
+                    abort.clone(),
+                    candidate.adapter == Adapter::Web,
+                )
+                .await;
+                let _ = stop_tx.send(true);
+                if was_aborted {
+                    self.client.cancel(session_id.as_deref());
+                    return;
+                }
+                if let Some(error) = &error
+                    && !sink.headers_sent()
+                {
+                    log_failure(Operation::TurnEvents, candidate.adapter, error);
+                    last_error = Some(error.clone());
+                    translator = StreamTranslator::with_follow(listen);
+                    sink.appends = 0;
+                    continue;
+                }
+                if drain_outcome(&result, error, &mut sink, &tx).await {
+                    return;
+                }
+                sink.finish(&translator).await;
                 return;
             }
-            if drain_outcome(&result, error, &sink, &tx).await {
-                return;
-            }
-            sink.finish(&translator).await;
+            let detail = last_error.unwrap_or_else(|| "no events candidate".to_string());
+            let _ = tx.send(StreamMsg::Fail(format!("musegadget unreachable: {detail}")));
             return;
         }
         if wait {
             match self
                 .stream_hybrid(
                     SendTurn {
-                        prompt,
+                        prompt: prompt.clone(),
                         session_id: session_id.clone(),
                         image: image.clone(),
+                        adapter: Adapter::Gadget,
                     },
                     &mut translator,
                     &mut sink,
@@ -1186,25 +1074,70 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
                 HybridOutcome::Answered => return,
                 HybridOutcome::Aborted => {
-                    self.cancel_aborted_turn(session_id.as_deref());
+                    self.client.cancel(session_id.as_deref());
                     return;
                 }
-                HybridOutcome::Fallback => {
+                HybridOutcome::Fallback | HybridOutcome::EventsFailed(_) => {
                     translator = StreamTranslator::new();
                     sink.appends = 0;
                 }
             }
         }
         let rx = self
-            .gadget
-            .stream(&forwarded, session_id.as_deref(), image.as_ref());
-        let (result, error, was_aborted) =
-            drain(rx, &mut translator, &mut sink, started, abort).await;
+            .client
+            .legacy_stream(&forwarded, session_id.as_deref(), image.as_ref());
+        let (result, error, was_aborted) = drain(
+            rx,
+            &mut translator,
+            &mut sink,
+            started,
+            abort.clone(),
+            false,
+        )
+        .await;
         if was_aborted {
-            self.cancel_aborted_turn(session_id.as_deref());
+            self.client.cancel(session_id.as_deref());
             return;
         }
-        if drain_outcome(&result, error, &sink, &tx).await {
+        if let Some(error) = &error
+            && !sink.headers_sent()
+            && !wait
+            && self.client.web_configured()
+        {
+            // The gadget candidate is down before the first
+            // byte: degrade to the hybrid flow, whose send
+            // falls back to the web adapter.
+            log_failure(Operation::TurnSend, Adapter::Gadget, error);
+            translator = StreamTranslator::new();
+            sink.appends = 0;
+            match self
+                .stream_hybrid(
+                    SendTurn {
+                        prompt,
+                        session_id: session_id.clone(),
+                        image: image.clone(),
+                        adapter: Adapter::Gadget,
+                    },
+                    &mut translator,
+                    &mut sink,
+                    started,
+                    &tx,
+                    abort,
+                )
+                .await
+            {
+                HybridOutcome::Done => {
+                    self.finish_stream(&mut sink, &translator, &session_id)
+                        .await;
+                }
+                HybridOutcome::Aborted => {
+                    self.client.cancel(session_id.as_deref());
+                }
+                _ => {}
+            }
+            return;
+        }
+        if drain_outcome(&result, error, &mut sink, &tx).await {
             return;
         }
         if translator.accumulated.is_empty() {
@@ -1235,12 +1168,58 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             .await;
     }
 
-    /// The hybrid path: send the turn with `wait` on a worker while
-    /// draining the listen subscription. Returns `Done` when the
-    /// stream is complete, `Answered` when the 502 was already sent,
-    /// `Fallback` when the wait send was rejected and the legacy
-    /// path (send without wait, subscription, drop) must run.
+    /// The hybrid path: drain the turn events subscription
+    /// while a worker sends the turn with `wait`. Events
+    /// candidates run in registry order; a candidate that
+    /// fails before the send and before the first byte logs
+    /// and the next candidate serves. Returns `Done` when
+    /// the stream is complete, `Answered` when the 502 was
+    /// already sent, `Fallback` when the wait send was
+    /// rejected and the legacy path must run.
     async fn stream_hybrid(
+        &self,
+        turn: SendTurn,
+        translator: &mut StreamTranslator,
+        sink: &mut SseSink,
+        started: Instant,
+        tx: &mpsc::UnboundedSender<StreamMsg>,
+        abort: watch::Receiver<bool>,
+    ) -> HybridOutcome {
+        let mut last_error: Option<String> = None;
+        for candidate in candidates(Operation::TurnEvents, turn.session_id.is_none()) {
+            if candidate.adapter == Adapter::Web && !self.client.web_configured() {
+                continue;
+            }
+            let outcome = self
+                .stream_hybrid_on(
+                    SendTurn {
+                        adapter: candidate.adapter,
+                        ..turn.clone()
+                    },
+                    translator,
+                    sink,
+                    started,
+                    tx,
+                    abort.clone(),
+                )
+                .await;
+            match outcome {
+                HybridOutcome::EventsFailed(error) => {
+                    log_failure(Operation::TurnEvents, candidate.adapter, &error);
+                    last_error = Some(error);
+                    *translator = StreamTranslator::new();
+                    sink.appends = 0;
+                }
+                other => return other,
+            }
+        }
+        let detail = last_error.unwrap_or_else(|| "no events candidate".to_string());
+        let _ = tx.send(StreamMsg::Fail(format!("musegadget unreachable: {detail}")));
+        HybridOutcome::Answered
+    }
+
+    /// One hybrid attempt on one events adapter.
+    async fn stream_hybrid_on(
         &self,
         turn: SendTurn,
         translator: &mut StreamTranslator,
@@ -1253,15 +1232,14 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             prompt,
             session_id,
             image,
+            adapter,
         } = turn;
         let (ready_tx, ready_rx) = watch::channel(false);
         let (stop_tx, stop_rx) = watch::channel(false);
         let slot: Arc<std::sync::Mutex<HybridSlot>> =
             Arc::new(std::sync::Mutex::new(HybridSlot::default()));
-        let gadget = self.gadget.clone();
-        let prompt_owned = prompt;
-        let session_owned = session_id.clone();
-        let sender_session = session_owned.clone();
+        let client = self.client.clone();
+        let sender_session = session_id.clone();
         let wait_s = std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S);
         let slot_sender = slot.clone();
         let ready_rx_sender = ready_rx;
@@ -1280,12 +1258,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            // The wait send ends with the client: on abort the ask
-            // future is dropped, which closes its socket, instead
-            // of holding the turn until the timeout.
+            slot_sender.lock().unwrap().sent = true;
+            // The wait send ends with the client: on abort the send
+            // future is dropped instead of holding the turn until
+            // the timeout.
             let outcome = tokio::select! {
-                outcome = gadget
-                    .ask(prompt_owned, sender_session, Some(wait_s), image)
+                outcome = client.send_turn(prompt, sender_session, Some(wait_s), image)
                     => Some(outcome),
                 _ = abort_sender.changed() => None,
             };
@@ -1295,23 +1273,37 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             let mut slot = slot_sender.lock().unwrap();
             match outcome {
                 Ok(reply) => slot.reply = Some(reply),
-                Err(e) => slot.error = Some(e.to_string()),
+                Err(e) => slot.error = Some(e),
             }
             let _ = stop_tx_sender.send(true);
         });
-        let rx = self
-            .gadget
-            .listen(session_id.as_deref(), Some(ready_tx), Some(stop_rx));
-        let (_result, error, was_aborted) = drain(rx, translator, sink, started, abort).await;
+        let Some(rx) = self.client.events(
+            adapter,
+            session_id.as_deref(),
+            Some(ready_tx),
+            Some(stop_rx),
+        ) else {
+            let _ = stop_tx.send(true);
+            let _ = sender.await;
+            return HybridOutcome::EventsFailed("client unavailable".to_string());
+        };
+        let (_result, error, was_aborted) =
+            drain(rx, translator, sink, started, abort, false).await;
         let _ = stop_tx.send(true);
         let _ = sender.await;
         if was_aborted {
             return HybridOutcome::Aborted;
         }
-        let (reply, slot_error) = {
+        let (reply, slot_error, sent) = {
             let slot = slot.lock().unwrap();
-            (slot.reply.clone(), slot.error.clone())
+            (slot.reply.clone(), slot.error.clone(), slot.sent)
         };
+        if let Some(error) = &error
+            && !sent
+            && !sink.headers_sent()
+        {
+            return HybridOutcome::EventsFailed(error.clone());
+        }
         if let Some(reply) = reply {
             if is_truthy(reply.get("ok").unwrap_or(&Value::Null)) {
                 if !translator.accumulated.is_empty() {
@@ -1356,6 +1348,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             let _ = tx.send(StreamMsg::Fail(format!("musegadget unreachable: {detail}")));
             return HybridOutcome::Answered;
         }
+        if let Some(error) = slot_error {
+            // Chunks reached the client and the send then
+            // failed: end with an error, no adapter switch.
+            sink.send_error(&format!("musegadget unreachable: {error}"))
+                .await;
+            return HybridOutcome::Answered;
+        }
         HybridOutcome::Done
     }
 }
@@ -1364,6 +1363,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
 struct HybridSlot {
     reply: Option<Value>,
     error: Option<String>,
+    /// The sender started the send: an events failure after
+    /// this point never falls back to another candidate.
+    sent: bool,
 }
 
 fn error_400_invalid_json() -> HttpResponse {
@@ -1373,18 +1375,23 @@ fn error_400_invalid_json() -> HttpResponse {
     )
 }
 
-/// Drain one socket line stream into the translator, forwarding live
-/// deltas. Returns the final result line, if any, the socket error,
-/// if the stream failed, and whether the client went away: on abort
-/// the drain stops at once, so the subscription socket closes with
-/// the receiver instead of being drained until the timeout.
+/// Drain one events stream into the translator, forwarding
+/// live deltas. Returns the final result line, if any, the
+/// stream error, if the stream failed, and whether the
+/// client went away: on abort the drain stops at once, so
+/// the subscription closes with the receiver instead of
+/// being drained until the timeout. `stop_on_finish` ends
+/// the drain when a reply finished: a web subscription
+/// stays open after the reply, a gadget subscription
+/// closes itself.
 async fn drain(
-    mut rx: mpsc::UnboundedReceiver<Result<SocketItem, GadgetError>>,
+    mut rx: mpsc::UnboundedReceiver<Result<SocketItem, String>>,
     translator: &mut StreamTranslator,
     sink: &mut SseSink,
     started: Instant,
     mut abort: watch::Receiver<bool>,
-) -> (Option<Value>, Option<GadgetError>, bool) {
+    stop_on_finish: bool,
+) -> (Option<Value>, Option<String>, bool) {
     let mut result = None;
     loop {
         tokio::select! {
@@ -1413,6 +1420,12 @@ async fn drain(
                         if !delta.is_empty() {
                             sink.send_delta(&delta).await;
                         }
+                        if stop_on_finish
+                            && translator.finished
+                            && !translator.accumulated.is_empty()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -1424,20 +1437,25 @@ async fn drain(
     (result, None, false)
 }
 
-/// Handle a drained stream's outcome: a socket error before any
-/// chunk is a 502, and a failed turn is a 502 before any chunk (or a
-/// finish once chunks went out). Returns true when the caller must
-/// stop; the result stays with the caller for the receipt fallback.
+/// Handle a drained stream's outcome: a stream error before
+/// any chunk is a 502; after chunks it ends the stream with
+/// an error frame and no adapter switch. A failed turn is a
+/// 502 before any chunk (or a finish once chunks went out).
+/// Returns true when the caller must stop; the result stays
+/// with the caller for the receipt fallback.
 async fn drain_outcome(
     result: &Option<Value>,
-    error: Option<GadgetError>,
-    sink: &SseSink,
+    error: Option<String>,
+    sink: &mut SseSink,
     tx: &mpsc::UnboundedSender<StreamMsg>,
 ) -> bool {
-    if let Some(error) = error
-        && !sink.headers_sent()
-    {
-        let _ = tx.send(StreamMsg::Fail(format!("musegadget unreachable: {error}")));
+    if let Some(error) = error {
+        if sink.headers_sent() {
+            sink.send_error(&format!("musegadget unreachable: {error}"))
+                .await;
+        } else {
+            let _ = tx.send(StreamMsg::Fail(format!("musegadget unreachable: {error}")));
+        }
         return true;
     }
     if let Some(result) = result
@@ -1500,13 +1518,16 @@ impl Stream for FrameStream {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::gadget::SocketItem;
     use crate::gadget::fake::{FakeGadget, io_error};
-    use crate::noise::tests::{RecordedNoiseRequest, json_responder, start_fake_noise};
+    use crate::gadget::{GadgetError, SocketItem};
+    use crate::noise::tests::{
+        FakeFrame, NoiseResponder, RecordedNoiseRequest, json_responder, start_fake_noise,
+    };
     use crate::replies::fake::FakeReplyWait;
     use crate::server::bind_and_serve;
     use crate::test_utils::event;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -1551,8 +1572,8 @@ mod tests {
         gateway_url: &str,
     ) -> Shim<FakeGadget, FakeReplyWait> {
         let mut shim = Shim::new(config, gadget, Arc::new(FakeReplyWait::new()));
-        shim.noise_gateway_url = gateway_url.to_string();
-        shim.mark_window = Duration::from_millis(300);
+        shim.client.noise_gateway_url = gateway_url.to_string();
+        shim.client.mark_window = Duration::from_millis(300);
         shim
     }
 
@@ -4084,17 +4105,30 @@ mod tests {
             tx: sink_tx,
             started: Instant::now(),
         };
-        let (item_tx, item_rx) = mpsc::unbounded_channel();
-        item_tx.send(ev(event("message.user", "n1", ""))).unwrap();
+        let (item_tx, item_rx) = mpsc::unbounded_channel::<Result<SocketItem, String>>();
         item_tx
-            .send(ev(event("delta.text_append", "a1", "Hi")))
+            .send(Ok(SocketItem::Event(event("message.user", "n1", ""))))
+            .unwrap();
+        item_tx
+            .send(Ok(SocketItem::Event(event(
+                "delta.text_append",
+                "a1",
+                "Hi",
+            ))))
             .unwrap();
         // No more items: without the abort the drain would block.
         let abort_rx = abort_after_50ms();
         let mut translator = StreamTranslator::new();
         let started = Instant::now();
-        let (result, error, was_aborted) =
-            drain(item_rx, &mut translator, &mut sink, started, abort_rx).await;
+        let (result, error, was_aborted) = drain(
+            item_rx,
+            &mut translator,
+            &mut sink,
+            started,
+            abort_rx,
+            false,
+        )
+        .await;
         assert!(was_aborted);
         assert!(result.is_none());
         assert!(error.is_none());
@@ -4147,6 +4181,7 @@ mod tests {
                     prompt: "hi".to_string(),
                     session_id: None,
                     image: None,
+                    adapter: Adapter::Gadget,
                 },
                 &mut translator,
                 &mut sink,
@@ -4378,5 +4413,218 @@ mod tests {
         let (status, _, raw) = post(server.port, r#"{"listen_only": true}"#, &[]).await;
         assert_eq!(status, 400);
         assert!(String::from_utf8_lossy(&raw).contains("listen_only requires stream"));
+    }
+
+    // -- cycle 007: generic client routing --------------------------------
+
+    /// A tunnel responder for one web turn with live deltas:
+    /// subscribe answers delta rows, history answers the
+    /// baseline then the reply, every other path answers ok.
+    fn web_turn_responder(subscribe_status: u16) -> NoiseResponder {
+        let rows = [
+            json!({"event_name": "delta.message_start", "session_id": THREAD_ID,
+                   "payload": {}}),
+            json!({"event_name": "delta.text_append", "session_id": THREAD_ID,
+                   "payload": {"text": "Hello "}}),
+            json!({"event_name": "delta.text_append", "session_id": THREAD_ID,
+                   "payload": {"text": "world"}}),
+            json!({"event_name": "delta.message_done", "session_id": THREAD_ID,
+                   "payload": {"display_text": "Hello world"}}),
+        ]
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>()
+        .into_bytes();
+        let histories = [
+            json!({"chat_events": [
+                {"event_name": "message.user", "seq": 5,
+                 "payload": {"display_text": "hi", "status": "completed"}},
+            ]}),
+            json!({"chat_events": [
+                {"event_name": "message.user", "seq": 5,
+                 "payload": {"display_text": "hi", "status": "completed"}},
+                {"event_name": "message.assistant", "seq": 6,
+                 "payload": {"display_text": "Hello world", "status": "completed"}},
+            ]}),
+        ];
+        let count = Arc::new(Mutex::new(0usize));
+        Arc::new(move |_, path, _| {
+            if path == "/chat/subscribe" {
+                if subscribe_status == 200 {
+                    vec![FakeFrame::Response(200, rows.clone(), true)]
+                } else {
+                    vec![FakeFrame::Response(
+                        subscribe_status,
+                        b"{\"error\": \"not_found\"}".to_vec(),
+                        true,
+                    )]
+                }
+            } else if path.starts_with("/chat/history") {
+                let mut n = count.lock().unwrap();
+                let index = (*n).min(histories.len() - 1);
+                *n += 1;
+                vec![FakeFrame::Response(
+                    200,
+                    serde_json::to_vec(&histories[index]).unwrap(),
+                    true,
+                )]
+            } else {
+                vec![FakeFrame::Response(200, b"{\"ok\": true}".to_vec(), true)]
+            }
+        })
+    }
+
+    fn thread_stream_body() -> String {
+        format!(
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{THREAD_ID}"}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn stream_thread_deltas_arrive_via_web_subscription() {
+        // Both credentials: the gadget sends, the web
+        // subscription streams the side session live.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) = start_fake_noise(web_turn_responder(200)).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "Hello world"}));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget.clone(),
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, raw) = post(server.port, &thread_stream_body(), &[]).await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains(r#""content": "Hello ""#), "{text}");
+        assert!(text.contains(r#""content": "world""#), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 1);
+        let requests = recorded.lock().unwrap().clone();
+        let subscribe = requests
+            .iter()
+            .find(|request| request.path == "/chat/subscribe")
+            .expect("web subscription opened");
+        assert_eq!(subscribe.body["session_id"], json!(THREAD_ID));
+    }
+
+    #[tokio::test]
+    async fn stream_thread_events_failure_falls_back_to_wait_text() {
+        // The web subscription refuses the session before the
+        // send: the gadget events candidate serves and the
+        // wait text becomes the reply.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, _) = start_fake_noise(web_turn_responder(404)).await;
+        let mut gadget = FakeGadget::new();
+        gadget.ask_replies = Mutex::new(vec![Ok(json!({"ok": true, "reply": "wait text"}))].into());
+        gadget.listen_items = Mutex::new(vec![ev(event("message.user", "n1", ""))].into());
+        let gadget = Arc::new(gadget);
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget.clone(),
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, raw) = post(server.port, &thread_stream_body(), &[]).await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains(r#""content": "wait text""#), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn web_only_streaming_turn_streams_deltas() {
+        // No gadget: the send falls back to the web adapter
+        // and the subscription streams the deltas.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) = start_fake_noise(web_turn_responder(200)).await;
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![Err(io_error("no socket"))]));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget,
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, raw) = post(server.port, &thread_stream_body(), &[]).await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains(r#""content": "Hello ""#), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+        let requests = recorded.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path == "/chat/stream"),
+            "web send ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_only_non_streaming_turn_collects_reply() {
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, _) = start_fake_noise(web_turn_responder(200)).await;
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![Err(io_error("no socket"))]));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget,
+            &gateway_url,
+        ))
+        .await;
+        let body = format!(
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "model": "muse/{THREAD_ID}"}}"#
+        );
+        let (status, _, raw) = post(server.port, &body, &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "Hello world"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_turn_never_falls_back_to_web() {
+        // A gadget reply with ok false may already be
+        // delivered: no second send goes to the web adapter.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) = start_fake_noise(web_turn_responder(200)).await;
+        let gadget = gadget_with_reply(json!({"ok": false, "error": "bad turn"}));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget,
+            &gateway_url,
+        ))
+        .await;
+        let body = format!(
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "model": "muse/{THREAD_ID}"}}"#
+        );
+        let (status, _, _) = post(server.port, &body, &[]).await;
+        assert_eq!(status, 502);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.path != "/chat/stream"),
+            "no web send after a rejected turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_mid_stream_failure_ends_with_error_frame() {
+        // Chunks reached the client, then the events stream
+        // fails: the stream ends with an error frame and no
+        // adapter switch.
+        let gadget = Arc::new(FakeGadget::new().with_stream_items(vec![
+            ev(event("message.user", "n1", "")),
+            ev(event("delta.text_append", "a1", "Hi")),
+            Err(io_error("down")),
+        ]));
+        let (status, _, raw) = stream_case(gadget, r#", "wait_reply": false"#).await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains(r#""content": "Hi""#), "{text}");
+        assert!(text.contains(r#""error""#), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
     }
 }

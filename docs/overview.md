@@ -75,23 +75,22 @@ in the Muse session named by `session_id`. The shim keeps no
 conversation state. The shim never logs message contents. It logs
 lengths, timings, and event types only.
 
-## Routing between the two clients
+## Routing between the two adapters
 
-Limen has two possible transports. They share one token.
+One generic client routes every operation over two adapters.
 
-- The gadget channel. The shim uses it today. It sends turns with
-  `send_chat`, subscribes with `subscribe_chat`, and waits with the
-  `wait` field. It speaks to the gadget service over the local Unix
-  socket. The SDK owns this path. Upstream supports it by design.
-- The web channel. It speaks the muse.ai gateway protocol directly
-  over WebSocket and Noise. It is available as a second transport.
-  It is not wired into the shim. It stays open for future use if a
-  distinction is found that justifies it.
+- The gadget adapter. It speaks to the gadget service over the
+  local Unix socket. The SDK owns this path. It sends turns,
+  waits for replies, distills widgets, and streams the main
+  session live.
+- The web adapter. It speaks the muse.ai gateway protocol
+  directly over WebSocket and Noise, with a credential derived
+  from a configured web session cookie. It streams thread
+  sessions live through a per-session subscription, reads
+  history, cancels turns, and marks sessions seen.
 
-The evidence sets the routing rule. Live deltas are emitted only
-for turns in the primary session. That rule holds on both channels.
-A thread turn never streams, whether a human types it or an API
-sends it. A thread turn always goes through the wait path. The
-channel choice does not change streaming for thread sessions. The
-web channel would only matter if it offered a capability the gadget
-channel lacks. No such capability is known today.
+Each operation declares its adapters in order of power for that
+operation. The client degrades to the weaker adapter and fails
+only when every configured adapter fails. A deployment with
+either credential alone keeps working; both together give the
+best combination. See [Routing](capabilities.md#routing).

@@ -60,12 +60,11 @@ On the web channel, `chat.history` and `chat.stream` work with the
 device credential. `sessions.list` and `session.start` do not. The
 service layer refuses them with 403, "route not allowed for this
 credential's scopes". A fresh session UUID works instead. The
-gateway auto-creates the session on first use. The shim uses the
-web channel today only to cancel an aborted turn: when a client
-disconnects mid-stream in a thread session and a web cookie is
-configured, the shim cancels the turn through `chat.cancel` over
-the Noise tunnel. Chat turns still go through the gadget channel.
-See [Routing](capabilities.md#routing).
+gateway auto-creates the session on first use. One generic
+client routes operations over the web adapter and the gadget
+adapter in order of power per operation: send prefers the gadget
+adapter, thread events, history, cancel, and mark seen prefer
+the web adapter. See [Routing](capabilities.md#routing).
 
 ## Credential scopes
 
@@ -89,5 +88,7 @@ scope too: it unlocks nothing new. Only a configured web
 credential reaches the session management routes, and only for
 the operations the shim wires to the web channel.
 
-Live deltas are not a scope difference. The server sends live deltas
-only for main-chat turns, for both credentials.
+Live deltas are a subscription-shape difference. The gadget
+subscription sends live deltas only for main-chat turns; a
+per-session web subscription sends live deltas for thread
+sessions too.

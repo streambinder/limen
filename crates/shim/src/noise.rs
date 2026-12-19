@@ -16,10 +16,15 @@
 //! live in cycle 006, so `mark_seen` rides the tunnel too.
 //!
 //! The reply to a turn is collected by polling `chat.history`
-//! through the plain-HTTPS client (`WebClient::history`), the
-//! same loop muse-cli uses: read the newest history `seq`
-//! before the send, then poll until a completed assistant event
-//! past that baseline appears.
+//! over the tunnel, the same loop muse-cli uses: read the
+//! newest history `seq` before the send, then poll until a
+//! completed assistant event past that baseline appears. The
+//! history route answers over the tunnel and 404s on plain
+//! HTTPS, proven live in cycle 007 probes. A per-session
+//! `chat.subscribe` over the tunnel delivers live deltas for
+//! side chats, proven live in the same probes: the body is
+//! NDJSON rows, filtered by session, with global rows mixed
+//! in.
 //!
 //! `vm_id` resolution: the cookie derivation resolves it from
 //! `GET /api/session` (see `webcred`); the configured
@@ -29,17 +34,13 @@
 //! cell at connect time, so a refresh swaps them without a
 //! restart.
 //!
-//! Two shapes in this module are inferred, not proven live:
+//! One shape in this module is inferred, not proven live:
 //! the image item of `chat.stream` (muse-cli never sends an
 //! image: `cli.py`, `chat.py` and `bridge.py` send text items
-//! only) and the body of `chat.cancel` (muse-cli never calls
-//! it; the body mirrors the `session_id` scope the sibling chat
-//! routes use). The Phase 6 probe must confirm or correct both.
-//!
-//! The TLS fingerprint is a third open point: muse-cli connects
-//! with a Chrome fingerprint (`curl_cffi` `impersonate`), while
-//! this client uses rustls through `tokio-tungstenite`. Whether
-//! the edge accepts a rustls handshake is NOT proven live.
+//! only). The `chat.cancel` body, the per-session subscribe,
+//! and the tunnel history are proven live (cycle 007 probes).
+//! The rustls tunnel handshake is proven live too (cycle 006
+//! deployment verdict).
 //!
 //! Degradation: the credential owner refreshes the token
 //! every 12 hours; a dead cookie degrades the web channel
@@ -64,12 +65,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite};
 use uuid::Uuid;
 
 use crate::config::{Config, log};
+use crate::gadget::SocketItem;
 use crate::image::ImageInput;
-use crate::web::WebClient;
 use crate::webcred::WebChannel;
 
 /// The gateway Noise endpoint. The `vm_id` and the hatch token
@@ -275,11 +277,10 @@ pub struct Reset {
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// The outcome of one exchange: the status, or a timeout
-/// while waiting for the response. The body is drained until
-/// `end_body` but not kept: the callers need the status only.
+/// The outcome of one exchange: the status with the response
+/// body, or a timeout while waiting for the response.
 enum ExchangeOutcome {
-    Completed(u16),
+    Completed(u16, Vec<u8>),
     TimedOut,
 }
 
@@ -490,6 +491,46 @@ impl NoiseTunnel {
             .map_err(|err| format!("noise frame is not protobuf: {err}"))
     }
 
+    /// Send one request frame and return its stream id,
+    /// without reading the response: the subscription path
+    /// reads the frames itself.
+    async fn open_stream(
+        &mut self,
+        verb: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<i64, String> {
+        let stream_id = self.next_stream;
+        self.next_stream += 1;
+        let raw = match &body {
+            Some(body) => serde_json::to_vec(body)
+                .map_err(|err| format!("noise request body is not JSON: {err}"))?,
+            None => Vec::new(),
+        };
+        let mut headers = vec![Header {
+            key: "x-request-id".to_string(),
+            value: Uuid::new_v4().to_string(),
+        }];
+        if !raw.is_empty() {
+            headers.push(Header {
+                key: "content-type".to_string(),
+                value: "application/json".to_string(),
+            });
+        }
+        let frame = ServiceFrame {
+            stream_id,
+            kind: Some(service_frame::Kind::Request(ApplicationRequest {
+                verb: verb.to_string(),
+                path: path.to_string(),
+                headers,
+                body: raw,
+                end_body: true,
+            })),
+        };
+        self.send_service_frame(&frame).await?;
+        Ok(stream_id)
+    }
+
     /// Send one request and collect its response: the response
     /// head plus body chunks until `end_body`, skipping frames
     /// of other streams. A reset fails the exchange. The
@@ -533,6 +574,7 @@ impl NoiseTunnel {
         self.send_service_frame(&frame).await?;
         let deadline = Instant::now() + timeout;
         let mut status: Option<i32> = None;
+        let mut body: Vec<u8> = Vec::new();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -549,6 +591,7 @@ impl NoiseTunnel {
             match frame.kind {
                 Some(service_frame::Kind::Response(response)) => {
                     status = Some(response.status);
+                    body.extend_from_slice(&response.body);
                     if response.end_body {
                         break;
                     }
@@ -557,6 +600,7 @@ impl NoiseTunnel {
                     if status.is_none() {
                         continue;
                     }
+                    body.extend_from_slice(&chunk.data);
                     if chunk.end_body {
                         break;
                     }
@@ -574,7 +618,7 @@ impl NoiseTunnel {
             return Err("noise exchange ended without a response".to_string());
         };
         let status = u16::try_from(status).unwrap_or(0);
-        Ok(ExchangeOutcome::Completed(status))
+        Ok(ExchangeOutcome::Completed(status, body))
     }
 }
 
@@ -659,12 +703,87 @@ fn find_reply(history: &Value, baseline: u64) -> Option<String> {
     None
 }
 
-/// The Noise client: the plain-HTTPS client for the history
-/// poll, the shared web credential for the tunnel URL token
-/// and `vm_id`, and the gateway base.
+/// Normalize one subscription row to the event shape the
+/// stream translator consumes, or `None` for a row of
+/// another session or a global row with no event name. The
+/// event name lives under `event_name`, `event`, or `type`;
+/// the text under `payload.text`, `payload.display_text`,
+/// `payload.content`, or the row `text`. A row that names
+/// its session is filtered against the subscription target;
+/// a row with no session passes only for the main chat.
+fn normalize_row(row: &Value, target: Option<&str>) -> Option<Value> {
+    let name = ["event_name", "event", "type"]
+        .into_iter()
+        .find_map(|key| row.get(key).and_then(Value::as_str))?;
+    let payload = row.get("payload");
+    let row_session = row.get("session_id").and_then(Value::as_str).or_else(|| {
+        payload
+            .and_then(|p| p.get("session_id"))
+            .and_then(Value::as_str)
+    });
+    match (target, row_session) {
+        (Some(target), Some(session)) if session != target => return None,
+        (Some(_), None) if name.starts_with("sessions.") => return None,
+        _ => {}
+    }
+    let text = [
+        payload.and_then(|p| p.get("text")),
+        payload.and_then(|p| p.get("display_text")),
+        payload.and_then(|p| p.get("content")),
+        row.get("text"),
+    ]
+    .into_iter()
+    .find_map(|value| value.and_then(Value::as_str))
+    .unwrap_or("");
+    Some(json!({"event": name, "text": text}))
+}
+
+/// Forward every complete NDJSON row in `buffer` as a
+/// normalized event. Returns false when the receiver is
+/// gone. The translator emits nothing before the turn user
+/// event; a web subscription may not carry one, so the
+/// first delta start synthesizes it. The subscription opens
+/// before the send, so the first delta start is the turn
+/// the caller sent.
+fn forward_rows(
+    buffer: &mut Vec<u8>,
+    target: Option<&str>,
+    user_sent: &mut bool,
+    tx: &mpsc::UnboundedSender<Result<SocketItem, String>>,
+) -> bool {
+    while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = buffer.drain(..=pos).collect();
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Some(event) = normalize_row(&row, target) else {
+            continue;
+        };
+        let name = event.get("event").and_then(Value::as_str).unwrap_or("");
+        if name == "message.user" {
+            *user_sent = true;
+        } else if name == "delta.message_start" && !*user_sent {
+            *user_sent = true;
+            if tx
+                .send(Ok(SocketItem::Event(
+                    json!({"event": "message.user", "text": ""}),
+                )))
+                .is_err()
+            {
+                return false;
+            }
+        }
+        if tx.send(Ok(SocketItem::Event(event))).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The Noise client: the shared web credential for the
+/// tunnel URL token and `vm_id`, and the gateway base.
 #[derive(Clone)]
 pub struct NoiseClient {
-    web: WebClient,
     channel: Arc<WebChannel>,
     gateway_url: String,
     node_id: String,
@@ -685,10 +804,9 @@ impl NoiseClient {
     /// Build a client on the shared credential. The gateway
     /// base is the shared `hatch.metaaivm.com` endpoint; tests
     /// point it at a local fake.
-    pub fn new(web: WebClient, channel: Arc<WebChannel>) -> NoiseClient {
+    pub fn new(channel: Arc<WebChannel>) -> NoiseClient {
         let node_id = Uuid::new_v4().as_simple().to_string();
         NoiseClient {
-            web,
             channel,
             gateway_url: GATEWAY_NOISE_URL.to_string(),
             node_id: node_id[..16].to_string(),
@@ -718,11 +836,20 @@ impl NoiseClient {
     }
 
     /// Build a client from the configuration and the shared
-    /// credential, `None` when the plain-HTTPS client cannot
-    /// be built.
+    /// credential, `None` when the configured web base is
+    /// not a URL: a misconfigured web adapter degrades
+    /// visibly instead of failing every operation later.
     pub fn from_config(config: &Config, channel: Arc<WebChannel>) -> Option<NoiseClient> {
-        let web = WebClient::from_config(config, channel.clone())?;
-        Some(NoiseClient::new(web, channel))
+        if config
+            .web_api_base
+            .trim_end_matches('/')
+            .parse::<hyper::Uri>()
+            .is_err()
+        {
+            log("web client disabled: web base is not a URL");
+            return None;
+        }
+        Some(NoiseClient::new(channel))
     }
 
     /// Open the tunnel for one call. The token and the VM id
@@ -742,12 +869,54 @@ impl NoiseClient {
         NoiseTunnel::connect(&self.gateway_url, &vm_id, &token).await
     }
 
+    /// Read `chat.history` over the tunnel: the history
+    /// operation of the web adapter. The session scope is
+    /// the proven probe shape; no session reads the main
+    /// chat. A 401 or 403 is a best-effort miss (`Ok(None)`);
+    /// any other failure is an error.
+    pub async fn history(&self, thread_id: Option<&str>) -> Result<Option<Value>, String> {
+        let mut tunnel = match self.connect().await {
+            Ok(tunnel) => tunnel,
+            Err(TunnelFailure::Denied) => return Ok(None),
+            Err(TunnelFailure::Failed(err)) => return Err(err),
+        };
+        let path = match thread_id {
+            Some(thread_id) => {
+                format!(
+                    "/chat/history?session_id={}&limit=50",
+                    url_encode(thread_id)
+                )
+            }
+            None => "/chat/history?limit=50".to_string(),
+        };
+        let outcome = tunnel
+            .exchange("GET", &path, None, self.exchange_timeout)
+            .await;
+        tunnel.close().await;
+        match outcome {
+            Ok(ExchangeOutcome::Completed(status, body)) => {
+                log(&format!("noise history status={status}"));
+                if is_scope_denied(status) {
+                    return Ok(None);
+                }
+                if !(200..300).contains(&status) {
+                    return Err(format!("web chat.history failed with status {status}"));
+                }
+                let parsed = serde_json::from_slice(&body)
+                    .map_err(|err| format!("web chat.history body is not JSON: {err}"))?;
+                Ok(Some(parsed))
+            }
+            Ok(ExchangeOutcome::TimedOut) => Err("web chat.history timed out".to_string()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// The newest history `seq` of a thread: the baseline the
     /// reply must pass. A denied history fails fast: a
     /// baseline of 0 would return an old reply as the new
     /// answer, so the turn is never sent on a failed read.
-    async fn baseline_seq(&self, thread_id: &str) -> Result<u64, String> {
-        match self.web.history(thread_id).await {
+    async fn baseline_seq(&self, thread_id: Option<&str>) -> Result<u64, String> {
+        match self.history(thread_id).await {
             Ok(Some(body)) => Ok(max_seq(&body)),
             Ok(None) => Err(
                 "web channel degraded: chat.history denied (status 401 or 403); \
@@ -763,10 +932,10 @@ impl NoiseClient {
     /// history fails fast with a clear error; a failed poll is
     /// transient and retries on the next poll. The wait is
     /// bounded: it never hangs.
-    async fn wait_reply(&self, thread_id: &str, baseline: u64) -> Result<String, String> {
+    async fn wait_reply(&self, thread_id: Option<&str>, baseline: u64) -> Result<String, String> {
         let deadline = Instant::now() + self.reply_timeout;
         loop {
-            match self.web.history(thread_id).await {
+            match self.history(thread_id).await {
                 Ok(Some(body)) => {
                     if let Some(text) = find_reply(&body, baseline) {
                         return Ok(text);
@@ -792,19 +961,18 @@ impl NoiseClient {
     }
 
     /// Send one turn through `chat.stream` over the tunnel,
-    /// then collect the reply by polling `chat.history`,
-    /// mirroring the muse-cli collection loop. The tunnel
-    /// opens for the send only and closes before the poll.
-    /// The image item shape is inferred, not proven live
-    /// (see the module docs). A denied tunnel or a denied
-    /// send fails fast with a clear error, never a hang.
-    pub async fn stream_turn(
+    /// without collecting the reply. No session sends to the
+    /// main chat. The image item shape is inferred, not
+    /// proven live (see the module docs). A denied tunnel or
+    /// a denied send fails fast with a clear error, never a
+    /// hang. A slow send echo does not fail the turn: the
+    /// history poll is the source of truth for wait turns.
+    pub async fn send_turn(
         &self,
-        thread_id: &str,
+        thread_id: Option<&str>,
         text: &str,
         image: Option<&ImageInput>,
-    ) -> Result<String, String> {
-        let baseline = self.baseline_seq(thread_id).await?;
+    ) -> Result<(), String> {
         let mut items = vec![json!({"type": "text", "text": text})];
         if let Some(image) = image {
             items.push(json!({
@@ -813,12 +981,14 @@ impl NoiseClient {
                 "data_base64": image.data_base64,
             }));
         }
-        let body = json!({
+        let mut body = json!({
             "items": items,
             "node_id": self.node_id,
             "capabilities": {},
-            "session_id": thread_id,
         });
+        if let Some(thread_id) = thread_id {
+            body["session_id"] = json!(thread_id);
+        }
         let mut tunnel = self.connect().await.map_err(|failure| match failure {
             TunnelFailure::Denied => {
                 "web channel degraded: the gateway refused the tunnel (status 401 or 403); \
@@ -832,7 +1002,7 @@ impl NoiseClient {
             .await;
         tunnel.close().await;
         match outcome {
-            Ok(ExchangeOutcome::Completed(status)) => {
+            Ok(ExchangeOutcome::Completed(status, _)) => {
                 if is_scope_denied(status) {
                     return Err(
                         "web channel degraded: chat.stream denied (status 401 or 403); \
@@ -843,21 +1013,175 @@ impl NoiseClient {
                 if !(200..300).contains(&status) {
                     return Err(format!("web chat.stream refused with status {status}"));
                 }
+                Ok(())
             }
             Ok(ExchangeOutcome::TimedOut) => {
                 log("noise chat.stream echo timed out; polling history");
+                Ok(())
             }
-            Err(err) => return Err(err),
+            Err(err) => Err(err),
         }
+    }
+
+    /// Send one turn through the web adapter and collect the
+    /// reply by polling `chat.history`, mirroring the
+    /// muse-cli collection loop.
+    pub async fn stream_turn(
+        &self,
+        thread_id: Option<&str>,
+        text: &str,
+        image: Option<&ImageInput>,
+    ) -> Result<String, String> {
+        let baseline = self.baseline_seq(thread_id).await?;
+        self.send_turn(thread_id, text, image).await?;
         self.wait_reply(thread_id, baseline).await
+    }
+
+    /// Open the per-session event subscription of the web
+    /// adapter on a background task. `ready` is set once the
+    /// subscription head answers success; a denied or
+    /// unknown session delivers one error item instead, so
+    /// the caller falls back before any byte reaches the
+    /// client. Rows arrive as normalized events; `stop` ends
+    /// the subscription and closes the tunnel.
+    pub fn subscribe(
+        &self,
+        thread_id: Option<&str>,
+        ready: Option<watch::Sender<bool>>,
+        stop: Option<watch::Receiver<bool>>,
+    ) -> mpsc::UnboundedReceiver<Result<SocketItem, String>> {
+        let client = self.clone();
+        let thread_id = thread_id.map(str::to_string);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            client
+                .subscribe_task(thread_id.as_deref(), ready, stop, tx)
+                .await;
+        });
+        rx
+    }
+
+    async fn subscribe_task(
+        &self,
+        thread_id: Option<&str>,
+        ready: Option<watch::Sender<bool>>,
+        stop: Option<watch::Receiver<bool>>,
+        tx: mpsc::UnboundedSender<Result<SocketItem, String>>,
+    ) {
+        let mut tunnel = match self.connect().await {
+            Ok(tunnel) => tunnel,
+            Err(TunnelFailure::Denied) => {
+                let _ = tx.send(Err(
+                    "web channel degraded: the gateway refused the tunnel (status 401 or 403)"
+                        .to_string(),
+                ));
+                return;
+            }
+            Err(TunnelFailure::Failed(err)) => {
+                let _ = tx.send(Err(err));
+                return;
+            }
+        };
+        let mut body = json!({"capabilities": ["delta_stream", "chat_cancel"]});
+        if let Some(thread_id) = thread_id {
+            body["session_id"] = json!(thread_id);
+        }
+        let stream_id = match tunnel
+            .open_stream("POST", "/chat/subscribe", Some(body))
+            .await
+        {
+            Ok(stream_id) => stream_id,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                tunnel.close().await;
+                return;
+            }
+        };
+        let mut head_seen = false;
+        let head_deadline = Instant::now() + self.exchange_timeout;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut user_sent = false;
+        loop {
+            if !head_seen && Instant::now() >= head_deadline {
+                let _ = tx.send(Err("web chat.subscribe timed out".to_string()));
+                break;
+            }
+            if let Some(stop) = &stop
+                && *stop.borrow()
+            {
+                break;
+            }
+            let frame =
+                match tokio::time::timeout(Duration::from_millis(500), tunnel.read_service_frame())
+                    .await
+                {
+                    Ok(Ok(frame)) => frame,
+                    Ok(Err(err)) => {
+                        if !head_seen {
+                            let _ = tx.send(Err(err));
+                        } else {
+                            log(&format!("noise subscribe stream ended: {err}"));
+                        }
+                        break;
+                    }
+                    Err(_) => continue,
+                };
+            if frame.stream_id != stream_id {
+                continue;
+            }
+            match frame.kind {
+                Some(service_frame::Kind::Response(response)) => {
+                    let status = u16::try_from(response.status).unwrap_or(0);
+                    log(&format!("noise subscribe status={status}"));
+                    if !(200..300).contains(&status) {
+                        let _ = tx.send(Err(format!(
+                            "web chat.subscribe refused with status {status}"
+                        )));
+                        break;
+                    }
+                    head_seen = true;
+                    if let Some(ready) = &ready {
+                        let _ = ready.send(true);
+                    }
+                    buffer.extend_from_slice(&response.body);
+                    if !forward_rows(&mut buffer, thread_id, &mut user_sent, &tx) {
+                        break;
+                    }
+                    if response.end_body {
+                        break;
+                    }
+                }
+                Some(service_frame::Kind::BodyChunk(chunk)) => {
+                    if !head_seen {
+                        continue;
+                    }
+                    buffer.extend_from_slice(&chunk.data);
+                    if !forward_rows(&mut buffer, thread_id, &mut user_sent, &tx) {
+                        break;
+                    }
+                    if chunk.end_body {
+                        break;
+                    }
+                }
+                Some(service_frame::Kind::Reset(reset)) => {
+                    let err = format!("noise subscribe reset {}: {}", reset.code, reset.reason);
+                    if !head_seen {
+                        let _ = tx.send(Err(err));
+                    } else {
+                        log(&err);
+                    }
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        tunnel.close().await;
     }
 
     /// Cancel a turn through `chat.cancel` over the tunnel.
     /// A 401 or 403 is a best-effort miss and returns `false`,
     /// never an error. Any other failure is an error. The
-    /// cancel body mirrors the `session_id` scope the sibling
-    /// chat routes use; the shape is inferred, not proven
-    /// live (see the module docs).
+    /// cancel body is the proven probe shape (cycle 007).
     pub async fn cancel_turn(&self, thread_id: &str) -> Result<bool, String> {
         let mut tunnel = match self.connect().await {
             Ok(tunnel) => tunnel,
@@ -874,7 +1198,7 @@ impl NoiseClient {
             .await;
         tunnel.close().await;
         match outcome {
-            Ok(ExchangeOutcome::Completed(status)) => {
+            Ok(ExchangeOutcome::Completed(status, _body)) => {
                 if is_scope_denied(status) {
                     return Ok(false);
                 }
@@ -915,7 +1239,7 @@ impl NoiseClient {
             .await;
         tunnel.close().await;
         match outcome {
-            Ok(ExchangeOutcome::Completed(status)) => {
+            Ok(ExchangeOutcome::Completed(status, _body)) => {
                 log(&format!("noise mark_seen status={status}"));
                 if is_scope_denied(status) {
                     return Ok(false);
@@ -1138,8 +1462,7 @@ pub(crate) mod tests {
     #[test]
     fn debug_never_carries_credential() {
         let channel = WebChannel::for_test("https://example.test", TEST_TOKEN, Some(VM_ID));
-        let web = WebClient::new("https://example.test", channel.clone()).unwrap();
-        let client = NoiseClient::new(web, channel);
+        let client = NoiseClient::new(channel);
         let rendered = format!("{client:?}");
         assert!(!rendered.contains(TEST_TOKEN));
         assert!(!rendered.contains(VM_ID));
@@ -1410,12 +1733,42 @@ pub(crate) mod tests {
         Arc::new(|_, _, _| vec![])
     }
 
-    fn noise_client_for(web_base: &str, gateway_url: &str) -> NoiseClient {
-        let channel = WebChannel::for_test(web_base, TEST_TOKEN, Some(VM_ID));
-        let web = WebClient::new(web_base, channel.clone()).unwrap();
-        NoiseClient::new(web, channel)
+    fn noise_client_for(gateway_url: &str) -> NoiseClient {
+        let channel = WebChannel::for_test("https://example.test", TEST_TOKEN, Some(VM_ID));
+        NoiseClient::new(channel)
             .with_gateway_url(gateway_url)
             .with_exchange_timeout(Duration::from_secs(5))
+    }
+
+    /// A tunnel responder for one web turn: `chat.history`
+    /// answers the scripted bodies in order (the last one
+    /// repeats), every other path answers the stream status.
+    fn turn_responder(histories: Vec<(u16, Value)>, stream_status: u16) -> NoiseResponder {
+        let count = Arc::new(Mutex::new(0usize));
+        Arc::new(move |_, path, _| {
+            if path.starts_with("/chat/history") {
+                let mut n = count.lock().unwrap();
+                let index = (*n).min(histories.len() - 1);
+                *n += 1;
+                let (status, body) = &histories[index];
+                vec![FakeFrame::Response(
+                    *status,
+                    serde_json::to_vec(body).unwrap(),
+                    true,
+                )]
+            } else {
+                vec![FakeFrame::Response(
+                    stream_status,
+                    b"{\"ok\": true}".to_vec(),
+                    true,
+                )]
+            }
+        })
+    }
+
+    /// The standard turn: baseline history, then the reply.
+    fn reply_turn_responder() -> NoiseResponder {
+        turn_responder(vec![(200, baseline_history()), (200, reply_history())], 200)
     }
 
     fn baseline_history() -> Value {
@@ -1434,27 +1787,13 @@ pub(crate) mod tests {
         ]})
     }
 
-    /// The history fake: the first call returns the baseline,
-    /// later calls return the reply.
-    fn history_responder() -> HttpResponder {
-        let baseline = serde_json::to_vec(&baseline_history()).unwrap();
-        let reply = serde_json::to_vec(&reply_history()).unwrap();
-        Arc::new(move |call, _| {
-            if call == 1 {
-                (StatusCode::OK, baseline.clone())
-            } else {
-                (StatusCode::OK, reply.clone())
-            }
-        })
-    }
-
     // -- cancel_turn ---------------------------------------------------------
 
     #[tokio::test]
     async fn cancel_turn_sends_post_with_session_id() {
         let (gateway_url, recorded) =
             start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(client.cancel_turn(THREAD_ID).await.unwrap());
         let request = recorded.lock().unwrap().first().unwrap().clone();
         assert_eq!(request.verb, "POST");
@@ -1466,7 +1805,7 @@ pub(crate) mod tests {
     async fn cancel_turn_forbidden_is_a_miss_not_an_error() {
         let (gateway_url, _) =
             start_fake_noise(json_responder(403, json!({"error": "no scope"}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(!client.cancel_turn(THREAD_ID).await.unwrap());
     }
 
@@ -1474,7 +1813,7 @@ pub(crate) mod tests {
     async fn cancel_turn_unauthorized_is_a_miss_not_an_error() {
         let (gateway_url, _) =
             start_fake_noise(json_responder(401, json!({"error": "no scope"}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(!client.cancel_turn(THREAD_ID).await.unwrap());
     }
 
@@ -1482,7 +1821,7 @@ pub(crate) mod tests {
     async fn cancel_turn_other_status_is_an_error() {
         let (gateway_url, _) =
             start_fake_noise(json_responder(500, json!({"error": "boom"}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(client.cancel_turn(THREAD_ID).await.is_err());
     }
 
@@ -1493,16 +1832,16 @@ pub(crate) mod tests {
             json!({"error": "no scope"}),
         ))
         .await;
-        let client = noise_client_for(
-            "http://127.0.0.1:9",
-            &format!("{}/v1/noise", base.replacen("http://", "ws://", 1)),
-        );
+        let client = noise_client_for(&format!(
+            "{}/v1/noise",
+            base.replacen("http://", "ws://", 1)
+        ));
         assert!(!client.cancel_turn(THREAD_ID).await.unwrap());
     }
 
     #[tokio::test]
     async fn cancel_turn_closed_port_is_an_error() {
-        let client = noise_client_for("http://127.0.0.1:9", "ws://127.0.0.1:9/v1/noise");
+        let client = noise_client_for("ws://127.0.0.1:9/v1/noise");
         assert!(client.cancel_turn(THREAD_ID).await.is_err());
     }
 
@@ -1512,7 +1851,7 @@ pub(crate) mod tests {
     async fn mark_seen_sends_post_without_body() {
         let (gateway_url, recorded) =
             start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(client.mark_seen(THREAD_ID).await.unwrap());
         let request = recorded.lock().unwrap().first().unwrap().clone();
         assert_eq!(request.verb, "POST");
@@ -1524,7 +1863,7 @@ pub(crate) mod tests {
     async fn mark_seen_forbidden_is_a_miss_not_an_error() {
         let (gateway_url, _) =
             start_fake_noise(json_responder(403, json!({"error": "no scope"}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(!client.mark_seen(THREAD_ID).await.unwrap());
     }
 
@@ -1532,7 +1871,7 @@ pub(crate) mod tests {
     async fn mark_seen_unauthorized_is_a_miss_not_an_error() {
         let (gateway_url, _) =
             start_fake_noise(json_responder(401, json!({"error": "no scope"}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(!client.mark_seen(THREAD_ID).await.unwrap());
     }
 
@@ -1540,7 +1879,7 @@ pub(crate) mod tests {
     async fn mark_seen_other_status_is_an_error() {
         let (gateway_url, _) =
             start_fake_noise(json_responder(404, json!({"error": "no route"}))).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert!(client.mark_seen(THREAD_ID).await.is_err());
     }
 
@@ -1551,24 +1890,24 @@ pub(crate) mod tests {
             json!({"error": "no scope"}),
         ))
         .await;
-        let client = noise_client_for(
-            "http://127.0.0.1:9",
-            &format!("{}/v1/noise", base.replacen("http://", "ws://", 1)),
-        );
+        let client = noise_client_for(&format!(
+            "{}/v1/noise",
+            base.replacen("http://", "ws://", 1)
+        ));
         assert!(!client.mark_seen(THREAD_ID).await.unwrap());
     }
 
     #[tokio::test]
     async fn mark_seen_closed_port_is_an_error() {
-        let client = noise_client_for("http://127.0.0.1:9", "ws://127.0.0.1:9/v1/noise");
+        let client = noise_client_for("ws://127.0.0.1:9/v1/noise");
         assert!(client.mark_seen(THREAD_ID).await.is_err());
     }
 
     #[tokio::test]
     async fn mark_seen_times_out_on_silent_tunnel() {
         let (gateway_url, _) = start_fake_noise(silent_responder()).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url)
-            .with_exchange_timeout(Duration::from_millis(200));
+        let client =
+            noise_client_for(&gateway_url).with_exchange_timeout(Duration::from_millis(200));
         assert!(client.mark_seen(THREAD_ID).await.is_err());
     }
 
@@ -1576,13 +1915,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_turn_sends_turn_and_collects_reply() {
-        let (gateway_url, recorded) =
-            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let (base, paths) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
-        let reply = client.stream_turn(THREAD_ID, "hello", None).await.unwrap();
+        let (gateway_url, recorded) = start_fake_noise(reply_turn_responder()).await;
+        let client = noise_client_for(&gateway_url);
+        let reply = client
+            .stream_turn(Some(THREAD_ID), "hello", None)
+            .await
+            .unwrap();
         assert_eq!(reply, "the reply");
-        let request = recorded.lock().unwrap().first().unwrap().clone();
+        let requests = recorded.lock().unwrap().clone();
+        let request = requests
+            .iter()
+            .find(|request| request.path == "/chat/stream")
+            .unwrap()
+            .clone();
         assert_eq!(request.verb, "POST");
         assert_eq!(request.path, "/chat/stream");
         assert_eq!(request.body["session_id"], json!(THREAD_ID));
@@ -1596,32 +1941,40 @@ pub(crate) mod tests {
                 .is_some_and(|id| !id.is_empty())
         );
         assert_eq!(request.body["capabilities"], json!({}));
-        let history_paths = paths.lock().unwrap().clone();
+        let history_paths: Vec<&str> = requests
+            .iter()
+            .map(|request| request.path.as_str())
+            .filter(|path| path.starts_with("/chat/history"))
+            .collect();
         assert!(history_paths.len() >= 2);
         assert!(
             history_paths
                 .iter()
-                .all(|path| path.starts_with("/chat/history?thread_id="))
+                .all(|path| path.starts_with(&format!("/chat/history?session_id={THREAD_ID}")))
         );
     }
 
     #[tokio::test]
     async fn stream_turn_sends_image_item() {
-        let (gateway_url, recorded) =
-            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
+        let (gateway_url, recorded) = start_fake_noise(reply_turn_responder()).await;
+        let client = noise_client_for(&gateway_url);
         let image = ImageInput {
             mime_type: "image/png".to_string(),
             data_base64: "aGk=".to_string(),
             filename: "image.png".to_string(),
         };
         let reply = client
-            .stream_turn(THREAD_ID, "look", Some(&image))
+            .stream_turn(Some(THREAD_ID), "look", Some(&image))
             .await
             .unwrap();
         assert_eq!(reply, "the reply");
-        let request = recorded.lock().unwrap().first().unwrap().clone();
+        let request = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.path == "/chat/stream")
+            .unwrap()
+            .clone();
         assert_eq!(
             request.body["items"][1],
             json!({"type": "image", "mime_type": "image/png", "data_base64": "aGk="})
@@ -1631,11 +1984,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stream_turn_denied_echo_fails_fast() {
         let (gateway_url, _) =
-            start_fake_noise(json_responder(403, json!({"error": "no scope"}))).await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
+            start_fake_noise(turn_responder(vec![(200, baseline_history())], 403)).await;
+        let client = noise_client_for(&gateway_url);
         let err = client
-            .stream_turn(THREAD_ID, "hello", None)
+            .stream_turn(Some(THREAD_ID), "hello", None)
             .await
             .unwrap_err();
         assert!(err.contains("degraded"), "{err}");
@@ -1643,15 +1995,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_turn_denied_history_fails_fast() {
-        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let (base, _) = start_fake_http(fixed_http(
-            StatusCode::FORBIDDEN,
-            json!({"error": "no scope"}),
+        let (gateway_url, _) = start_fake_noise(turn_responder(
+            vec![(403, json!({"error": "no scope"}))],
+            200,
         ))
         .await;
-        let client = noise_client_for(&base, &gateway_url);
+        let client = noise_client_for(&gateway_url);
         let err = client
-            .stream_turn(THREAD_ID, "hello", None)
+            .stream_turn(Some(THREAD_ID), "hello", None)
             .await
             .unwrap_err();
         assert!(err.contains("degraded"), "{err}");
@@ -1659,13 +2010,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_turn_times_out_without_reply() {
-        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let (base, _) =
-            start_fake_http(fixed_http(StatusCode::OK, json!({"chat_events": []}))).await;
-        let client =
-            noise_client_for(&base, &gateway_url).with_reply_timeout(Duration::from_secs(2));
+        let (gateway_url, _) =
+            start_fake_noise(turn_responder(vec![(200, json!({"chat_events": []}))], 200)).await;
+        let client = noise_client_for(&gateway_url).with_reply_timeout(Duration::from_secs(2));
         let err = client
-            .stream_turn(THREAD_ID, "hello", None)
+            .stream_turn(Some(THREAD_ID), "hello", None)
             .await
             .unwrap_err();
         assert!(err.contains("no assistant reply within 2s"), "{err}");
@@ -1673,14 +2022,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_turn_sends_large_text_in_chunks() {
-        let (gateway_url, recorded) =
-            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
+        let (gateway_url, recorded) = start_fake_noise(reply_turn_responder()).await;
+        let client = noise_client_for(&gateway_url);
         let text = "x".repeat(200_000);
-        let reply = client.stream_turn(THREAD_ID, &text, None).await.unwrap();
+        let reply = client
+            .stream_turn(Some(THREAD_ID), &text, None)
+            .await
+            .unwrap();
         assert_eq!(reply, "the reply");
-        let request = recorded.lock().unwrap().first().unwrap().clone();
+        let request = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.path == "/chat/stream")
+            .unwrap()
+            .clone();
         assert_eq!(
             request.body["items"][0]["text"].as_str().unwrap().len(),
             200_000
@@ -1690,10 +2046,32 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stream_turn_reads_large_chunked_echo() {
         let big = "y".repeat(100_000);
-        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"data": big}))).await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
-        let reply = client.stream_turn(THREAD_ID, "hello", None).await.unwrap();
+        let histories = [(200, baseline_history()), (200, reply_history())];
+        let count = Arc::new(Mutex::new(0usize));
+        let (gateway_url, _) = start_fake_noise(Arc::new(move |_, path, _| {
+            if path.starts_with("/chat/history") {
+                let mut n = count.lock().unwrap();
+                let index = (*n).min(histories.len() - 1);
+                *n += 1;
+                vec![FakeFrame::Response(
+                    200,
+                    serde_json::to_vec(&histories[index].1).unwrap(),
+                    true,
+                )]
+            } else {
+                vec![FakeFrame::Response(
+                    200,
+                    serde_json::to_vec(&json!({"data": big})).unwrap(),
+                    true,
+                )]
+            }
+        }))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        let reply = client
+            .stream_turn(Some(THREAD_ID), "hello", None)
+            .await
+            .unwrap();
         assert_eq!(reply, "the reply");
     }
 
@@ -1704,13 +2082,12 @@ pub(crate) mod tests {
             json!({"error": "no scope"}),
         ))
         .await;
-        let (history_base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(
-            &history_base,
-            &format!("{}/v1/noise", base.replacen("http://", "ws://", 1)),
-        );
+        let client = noise_client_for(&format!(
+            "{}/v1/noise",
+            base.replacen("http://", "ws://", 1)
+        ));
         let err = client
-            .stream_turn(THREAD_ID, "hello", None)
+            .stream_turn(Some(THREAD_ID), "hello", None)
             .await
             .unwrap_err();
         assert!(err.contains("degraded"), "{err}");
@@ -1740,10 +2117,10 @@ pub(crate) mod tests {
             json!({"error": "asleep"}),
         ))
         .await;
-        let client = noise_client_for(
-            "http://127.0.0.1:9",
-            &format!("{}/v1/noise", base.replacen("http://", "ws://", 1)),
-        );
+        let client = noise_client_for(&format!(
+            "{}/v1/noise",
+            base.replacen("http://", "ws://", 1)
+        ));
         let err = client.cancel_turn(THREAD_ID).await.unwrap_err();
         assert!(err.contains("refused with status 502"), "{err}");
     }
@@ -1751,8 +2128,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cancel_turn_times_out_on_silent_tunnel() {
         let (gateway_url, _) = start_fake_noise(silent_responder()).await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url)
-            .with_exchange_timeout(Duration::from_secs(1));
+        let client = noise_client_for(&gateway_url).with_exchange_timeout(Duration::from_secs(1));
         let err = client.cancel_turn(THREAD_ID).await.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
     }
@@ -1763,42 +2139,72 @@ pub(crate) mod tests {
             vec![FakeFrame::Reset(1, "cancelled".to_string())]
         }))
         .await;
-        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        let client = noise_client_for(&gateway_url);
         let err = client.cancel_turn(THREAD_ID).await.unwrap_err();
         assert!(err.contains("reset 1: cancelled"), "{err}");
     }
 
     #[tokio::test]
     async fn stream_turn_collects_body_chunk_echo() {
-        let (gateway_url, _) = start_fake_noise(Arc::new(|_, _, _| {
-            vec![
-                FakeFrame::Response(200, b"part".to_vec(), false),
-                FakeFrame::Chunk(b"rest".to_vec(), true),
-            ]
+        let histories = [baseline_history(), reply_history()];
+        let count = Arc::new(Mutex::new(0usize));
+        let (gateway_url, _) = start_fake_noise(Arc::new(move |_, path, _| {
+            if path.starts_with("/chat/history") {
+                let mut n = count.lock().unwrap();
+                let index = (*n).min(histories.len() - 1);
+                *n += 1;
+                vec![FakeFrame::Response(
+                    200,
+                    serde_json::to_vec(&histories[index]).unwrap(),
+                    true,
+                )]
+            } else {
+                vec![
+                    FakeFrame::Response(200, b"part".to_vec(), false),
+                    FakeFrame::Chunk(b"rest".to_vec(), true),
+                ]
+            }
         }))
         .await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert_eq!(
-            client.stream_turn(THREAD_ID, "hello", None).await.unwrap(),
+            client
+                .stream_turn(Some(THREAD_ID), "hello", None)
+                .await
+                .unwrap(),
             "the reply"
         );
     }
 
     #[tokio::test]
     async fn stream_turn_skips_ping_and_foreign_frames() {
-        let (gateway_url, _) = start_fake_noise(Arc::new(|_, _, _| {
-            vec![
-                FakeFrame::Ping,
-                FakeFrame::ForeignResponse(200, b"{}".to_vec()),
-                FakeFrame::Response(200, b"{}".to_vec(), true),
-            ]
+        let histories = [baseline_history(), reply_history()];
+        let count = Arc::new(Mutex::new(0usize));
+        let (gateway_url, _) = start_fake_noise(Arc::new(move |_, path, _| {
+            if path.starts_with("/chat/history") {
+                let mut n = count.lock().unwrap();
+                let index = (*n).min(histories.len() - 1);
+                *n += 1;
+                vec![FakeFrame::Response(
+                    200,
+                    serde_json::to_vec(&histories[index]).unwrap(),
+                    true,
+                )]
+            } else {
+                vec![
+                    FakeFrame::Ping,
+                    FakeFrame::ForeignResponse(200, b"{}".to_vec()),
+                    FakeFrame::Response(200, b"{}".to_vec(), true),
+                ]
+            }
         }))
         .await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert_eq!(
-            client.stream_turn(THREAD_ID, "hello", None).await.unwrap(),
+            client
+                .stream_turn(Some(THREAD_ID), "hello", None)
+                .await
+                .unwrap(),
             "the reply"
         );
     }
@@ -1806,11 +2212,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stream_turn_refused_echo_is_an_error() {
         let (gateway_url, _) =
-            start_fake_noise(json_responder(500, json!({"error": "boom"}))).await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, &gateway_url);
+            start_fake_noise(turn_responder(vec![(200, baseline_history())], 500)).await;
+        let client = noise_client_for(&gateway_url);
         let err = client
-            .stream_turn(THREAD_ID, "hello", None)
+            .stream_turn(Some(THREAD_ID), "hello", None)
             .await
             .unwrap_err();
         assert!(err.contains("refused with status 500"), "{err}");
@@ -1818,10 +2223,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_turn_closed_port_fails_fast() {
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client = noise_client_for(&base, "ws://127.0.0.1:9/v1/noise");
+        let client = noise_client_for("ws://127.0.0.1:9/v1/noise");
         let err = client
-            .stream_turn(THREAD_ID, "hello", None)
+            .stream_turn(Some(THREAD_ID), "hello", None)
             .await
             .unwrap_err();
         assert!(err.contains("connect failed"), "{err}");
@@ -1829,31 +2233,30 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_turn_baseline_error_fails_fast() {
-        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let (base, _) = start_fake_http(fixed_http(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": "boom"}),
-        ))
-        .await;
-        let client = noise_client_for(&base, &gateway_url);
-        assert!(client.stream_turn(THREAD_ID, "hello", None).await.is_err());
+        let (gateway_url, _) =
+            start_fake_noise(turn_responder(vec![(500, json!({"error": "boom"}))], 200)).await;
+        let client = noise_client_for(&gateway_url);
+        assert!(
+            client
+                .stream_turn(Some(THREAD_ID), "hello", None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn stream_turn_denied_history_mid_poll_fails_fast() {
-        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let baseline = serde_json::to_vec(&baseline_history()).unwrap();
-        let (base, _) = start_fake_http(Arc::new(move |call, _| {
-            if call == 1 {
-                (StatusCode::OK, baseline.clone())
-            } else {
-                (StatusCode::FORBIDDEN, b"{\"error\": \"no scope\"}".to_vec())
-            }
-        }))
+        let (gateway_url, _) = start_fake_noise(turn_responder(
+            vec![
+                (200, baseline_history()),
+                (403, json!({"error": "no scope"})),
+            ],
+            200,
+        ))
         .await;
-        let client = noise_client_for(&base, &gateway_url);
+        let client = noise_client_for(&gateway_url);
         let err = client
-            .stream_turn(THREAD_ID, "hello", None)
+            .stream_turn(Some(THREAD_ID), "hello", None)
             .await
             .unwrap_err();
         assert!(err.contains("denied while waiting"), "{err}");
@@ -1861,34 +2264,206 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stream_turn_transient_history_error_retries() {
-        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"ok": true}))).await;
-        let baseline = serde_json::to_vec(&baseline_history()).unwrap();
-        let reply = serde_json::to_vec(&reply_history()).unwrap();
-        let (base, _) = start_fake_http(Arc::new(move |call, _| match call {
-            1 => (StatusCode::OK, baseline.clone()),
-            2 => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                b"{\"error\": \"boom\"}".to_vec(),
-            ),
-            _ => (StatusCode::OK, reply.clone()),
-        }))
+        let (gateway_url, _) = start_fake_noise(turn_responder(
+            vec![
+                (200, baseline_history()),
+                (500, json!({"error": "boom"})),
+                (200, reply_history()),
+            ],
+            200,
+        ))
         .await;
-        let client = noise_client_for(&base, &gateway_url);
+        let client = noise_client_for(&gateway_url);
         assert_eq!(
-            client.stream_turn(THREAD_ID, "hello", None).await.unwrap(),
+            client
+                .stream_turn(Some(THREAD_ID), "hello", None)
+                .await
+                .unwrap(),
             "the reply"
         );
     }
 
     #[tokio::test]
     async fn stream_turn_silent_echo_polls_history() {
-        let (gateway_url, _) = start_fake_noise(silent_responder()).await;
-        let (base, _) = start_fake_http(history_responder()).await;
-        let client =
-            noise_client_for(&base, &gateway_url).with_exchange_timeout(Duration::from_secs(1));
+        let histories = [baseline_history(), reply_history()];
+        let count = Arc::new(Mutex::new(0usize));
+        let (gateway_url, _) = start_fake_noise(Arc::new(move |_, path, _| {
+            if path.starts_with("/chat/history") {
+                let mut n = count.lock().unwrap();
+                let index = (*n).min(histories.len() - 1);
+                *n += 1;
+                vec![FakeFrame::Response(
+                    200,
+                    serde_json::to_vec(&histories[index]).unwrap(),
+                    true,
+                )]
+            } else {
+                vec![]
+            }
+        }))
+        .await;
+        let client = noise_client_for(&gateway_url).with_exchange_timeout(Duration::from_secs(1));
         assert_eq!(
-            client.stream_turn(THREAD_ID, "hello", None).await.unwrap(),
+            client
+                .stream_turn(Some(THREAD_ID), "hello", None)
+                .await
+                .unwrap(),
             "the reply"
         );
+    }
+
+    // -- subscribe and history ----------------------------------------------
+
+    fn delta_rows() -> Vec<u8> {
+        let rows = [
+            json!({"event_name": "sessions.updated", "payload": {}}),
+            json!({"event_name": "delta.text_append", "session_id": "other-session",
+                   "payload": {"text": "stale"}}),
+            json!({"event_name": "delta.message_start", "session_id": THREAD_ID,
+                   "payload": {}}),
+            json!({"event_name": "delta.text_append", "session_id": THREAD_ID,
+                   "payload": {"text": "Hello "}}),
+            json!({"event_name": "delta.text_append", "session_id": THREAD_ID,
+                   "payload": {"text": "world"}}),
+            json!({"event_name": "delta.message_done", "session_id": THREAD_ID,
+                   "payload": {"display_text": "Hello world"}}),
+        ];
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn subscribe_streams_filtered_normalized_rows() {
+        let rows = delta_rows();
+        let split = rows.len() / 2;
+        let (first, rest) = rows.split_at(split);
+        let first = first.to_vec();
+        let rest = rest.to_vec();
+        let (gateway_url, recorded) = start_fake_noise(Arc::new(move |_, _, _| {
+            vec![
+                FakeFrame::Response(200, first.clone(), false),
+                FakeFrame::Chunk(rest.clone(), true),
+            ]
+        }))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let mut rx = client.subscribe(Some(THREAD_ID), Some(ready_tx), None);
+        let mut events = Vec::new();
+        while let Some(item) = rx.recv().await {
+            match item.unwrap() {
+                SocketItem::Event(event) => events.push(event),
+                SocketItem::Result(_) => panic!("no result line on a subscription"),
+            }
+        }
+        assert!(*ready_rx.borrow());
+        let names: Vec<&str> = events
+            .iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "message.user",
+                "delta.message_start",
+                "delta.text_append",
+                "delta.text_append",
+                "delta.message_done"
+            ]
+        );
+        assert_eq!(events[2]["text"], "Hello ");
+        assert_eq!(events[4]["text"], "Hello world");
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.verb, "POST");
+        assert_eq!(request.path, "/chat/subscribe");
+        assert_eq!(request.body["session_id"], json!(THREAD_ID));
+        assert_eq!(
+            request.body["capabilities"],
+            json!(["delta_stream", "chat_cancel"])
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_refused_status_is_an_error_item() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(404, json!({"error": "not_found"}))).await;
+        let client = noise_client_for(&gateway_url);
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let mut rx = client.subscribe(Some(THREAD_ID), Some(ready_tx), None);
+        let item = rx.recv().await.unwrap();
+        assert!(item.unwrap_err().contains("status 404"));
+        assert!(!*ready_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn subscribe_stop_ends_the_stream() {
+        let (gateway_url, _) = start_fake_noise(Arc::new(|_, _, _| {
+            vec![FakeFrame::Response(200, Vec::new(), false)]
+        }))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut rx = client.subscribe(Some(THREAD_ID), Some(ready_tx), Some(stop_rx));
+        // Wait for the subscription head, then stop it.
+        for _ in 0..100 {
+            if *ready_rx.borrow() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(*ready_rx.borrow());
+        stop_tx.send(true).unwrap();
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn history_reads_over_the_tunnel() {
+        let (gateway_url, recorded) = start_fake_noise(json_responder(200, reply_history())).await;
+        let client = noise_client_for(&gateway_url);
+        let history = client.history(Some(THREAD_ID)).await.unwrap().unwrap();
+        assert_eq!(history["chat_events"][1]["event_name"], "message.assistant");
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.verb, "GET");
+        assert_eq!(
+            request.path,
+            format!("/chat/history?session_id={THREAD_ID}&limit=50")
+        );
+    }
+
+    #[tokio::test]
+    async fn history_denied_is_a_miss() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(403, json!({"error": "no scope"}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert_eq!(client.history(Some(THREAD_ID)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn send_turn_main_omits_session_id() {
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
+        let client = noise_client_for(&gateway_url);
+        client.send_turn(None, "hello", None).await.unwrap();
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.path, "/chat/stream");
+        assert!(request.body.get("session_id").is_none());
+    }
+
+    #[test]
+    fn normalize_row_filters_other_sessions() {
+        let row = json!({"event_name": "delta.text_append", "session_id": "other",
+                         "payload": {"text": "x"}});
+        assert!(normalize_row(&row, Some(THREAD_ID)).is_none());
+        let global = json!({"event_name": "sessions.updated", "payload": {}});
+        assert!(normalize_row(&global, Some(THREAD_ID)).is_none());
+        let own = json!({"type": "delta.text_append", "payload": {"content": "y"}});
+        assert_eq!(
+            normalize_row(&own, Some(THREAD_ID)).unwrap(),
+            json!({"event": "delta.text_append", "text": "y"})
+        );
+        assert!(normalize_row(&json!({"payload": {}}), None).is_none());
     }
 }
