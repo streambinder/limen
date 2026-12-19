@@ -76,9 +76,9 @@ marked "not wired" are not working yet.
 | Operation            | Gadget only                     | Web only                                              | Both                                          |
 | -------------------- | ------------------------------- | ----------------------------------------------------- | --------------------------------------------- |
 | Chat turn            | Gadget socket (wait, subscribe) | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
-| Mark seen            | Gadget socket op (403, ignored) | Web `POST /api/chat/{id}/seen`                        | Web `POST /api/chat/{id}/seen`                |
+| Mark seen            | Gadget socket op (403, ignored) | Noise tunnel `POST /api/chat/{id}/seen`               | Noise tunnel `POST /api/chat/{id}/seen`       |
 | Cancel on disconnect | Stop wait, drop subscription    | Web Noise `chat.cancel`, thread sessions only         | Web Noise `chat.cancel`, thread sessions only |
-| Session list         | Unavailable                     | Method exists, not wired into any endpoint            | Method exists, not wired into any endpoint    |
+| Session list         | Unavailable                     | Not wired; no working transport                       | Not wired; no working transport               |
 | Image turn           | Gadget socket (with image)      | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
 
 Without a web credential the shim behaves as before: chat works
@@ -95,7 +95,10 @@ fire-and-forget: a failure never delays the disconnect handling.
 Open confirmations: the `chat.cancel` body, the image item of
 `chat.stream`, and the TLS fingerprint of the Noise tunnel
 are not proven live. The live probe confirms or corrects
-them.
+them. The seen route is VM-local: plain HTTPS answers 404
+for it (proven live, cycle 006), so the mark rides the
+tunnel like the cancel. The session list and the history
+poll share the plain-HTTPS defect and stay not wired.
 
 ## Widget distillation
 
@@ -121,22 +124,27 @@ mode requires `stream: true`.
 
 After a completed turn in a non-main session, the shim marks that
 conversation seen on the Muse (`chat.mark_seen`), so the app stops
-showing it as unread. The mark is best-effort: the shim sends it
-on its own task, logs a failure, and never lets it delay or fail
-the response. The log line names the cause: the HTTP status when
-the service answers with a gateway reply (for example `status 403`),
-otherwise the error string the service reports. A credential without
-the scope (the gadget
-credential returns 403) simply has no effect; a credential with the
-scope (for example a web credential) marks the session seen. The
-main chat is never marked: it is the user's direct chat with the
-Muse.
+showing it as unread. With a web cookie the mark rides the Noise
+tunnel: the seen route is VM-local and plain HTTPS answers 404
+for it. Without a cookie the shim sends the gadget socket op,
+which the service answers 403, and the mark has no effect.
+The mark is best-effort: the shim sends it on its own task, logs
+the outcome status, and never lets it delay or fail the response.
+Repeated marks for one session coalesce: the first mark of a
+10-second window sends at once, marks inside the window collapse
+into one trailing mark, so tunnel connects stay bounded when a
+client drives turns every few seconds. The main chat is never
+marked: it is the user's direct chat with the Muse.
+
+One limit stands: a push notification dispatched when the
+assistant message is created can arrive before the post-turn
+mark. The unread dot clears; a delivered push cannot be
+retracted. Marking fixes read state, not notification dispatch.
 
 Marking is on by default. `SHIM_AUTO_MARK_READ=false` disables
-it entirely: no seen call on the web channel and no `mark_seen`
-op on the gadget socket, so shim conversations stay unread
-until read in the app. See
-[Configuration](configuration.md#web-channel).
+it entirely: no tunnel opens and no `mark_seen` op goes to the
+gadget socket, so shim conversations stay unread until read in
+the app. See [Configuration](configuration.md#web-channel).
 
 ## Models and health
 
