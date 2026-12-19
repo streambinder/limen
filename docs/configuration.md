@@ -34,9 +34,10 @@ container health check tests for the gadget socket.
 | `SHIM_REPLIES_DIR`      | `/workspace/replies`              | Reply drop directory                                                                                            |
 | `SHIM_REPLY_WAIT_S`     | `600`                             | Seconds to wait for a reply                                                                                     |
 | `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys, each optionally scoped                                                                |
-| `SHIM_WEB_TOKEN`        | (none)                            | Web credential (hatch token) for the web channel; empty means absent                                            |
+| `SHIM_WEB_COOKIE`       | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; empty means absent                           |
 | `SHIM_WEB_API_BASE`     | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                    |
-| `SHIM_VM_ID`            | (none)                            | Personal VM ID for the Noise tunnel; resolved with `fetch_vms` when unset                                       |
+| `SHIM_WEB_COOKIE_BASE`  | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                 |
+| `SHIM_VM_ID`            | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                               |
 | `MUSEGADGET_SDK_TOKEN`  | (none)                            | SDK token, written to the state directory at start                                                              |
 | `MUSEGADGET_STATE_DIR`  | `/var/lib/musegadget`             | State directory                                                                                                 |
 | `MUSEGADGET_RUN_AS`     | `gadget`                          | Account that runs gadget commands                                                                               |
@@ -62,22 +63,87 @@ SHIM_API_KEYS=EXAMPLE-KEY-1,EXAMPLE-KEY-2:alice
 
 ### Web channel
 
-`SHIM_WEB_TOKEN` configures the web credential (hatch token).
-With it set, the shim cancels aborted turns in thread sessions
-through the web channel. A web token alone also lets the shim
-start; without it, a disconnect only stops the wait and drops
-the subscription, as before. Chat through the web channel is
-not wired yet: a deployment with only a web token starts but
-cannot serve completions. See
+`SHIM_WEB_COOKIE` seeds the web credential: the session
+cookie of a signed-in web session, in `Cookie` header form.
+The shim derives the web token from the cookie at startup,
+renews the cookie, and re-derives the token every 12 hours.
+The rotated cookie persists in the state directory
+(`MUSEGADGET_STATE_DIR`, mode 600), so the seed is a one-time
+provisioning step: restarts and container replacement keep
+the session alive with no operator action. A changed seed
+resets the persisted state, which is the re-seed path when a
+cookie dies.
+
+With a cookie set, the shim cancels aborted turns in thread
+sessions through the web channel and marks sessions seen
+through it. A cookie alone also lets the shim start; without
+it, a disconnect only stops the wait and drops the
+subscription, as before. Chat through the web channel is
+not wired yet: a deployment with only a web cookie starts
+but cannot serve completions. See
 [Routing](capabilities.md#routing).
 
-`SHIM_WEB_API_BASE` overrides the plain-HTTPS gateway base; the
-default is `https://api.muse.ai`. `SHIM_VM_ID` overrides the VM
-ID for the Noise tunnel; when unset the shim resolves it with
-`GET /fetch_vms` on the web base. The shim never logs a
-credential value, and it never refreshes the web token: the
-operator re-provisions it when it expires. See
+`SHIM_WEB_API_BASE` overrides the plain-HTTPS gateway base;
+the default is `https://api.muse.ai`. `SHIM_WEB_COOKIE_BASE`
+overrides the web session base the derivation talks to; the
+default is `https://muse.ai`. `SHIM_VM_ID` is an optional
+override for the Noise tunnel VM ID: the derivation resolves
+it from the session, so no deployment needs to set it. The
+override exists for a hypothetical multi-VM or multi-Muse
+user. The shim never logs a credential value. A dead cookie
+degrades only the web channel; chat keeps working through
+the gadget channel. See
 [Authentication](authentication.md#the-web-channel).
+
+Exactly one process owns a cookie at a time. Two refreshers
+on the same cookie can rotate against each other and
+invalidate the value the other holds. Retire any other
+refresher when the shim takes ownership, and never seed the
+same cookie into two deployments.
+
+#### Extract the cookie from the browser
+
+The cookie is a credential: anyone holding it holds the web
+session. Treat the value like a password. Store it in a
+secret manager or a vault, pass it through the environment,
+and never commit it, paste it into an issue, or share a
+screenshot that shows it.
+
+The session cookie is named `hatch_sess` and lives on the
+`.muse.ai` domain. Only that cookie is needed.
+
+1. Sign in to the web app in a desktop browser.
+2. Open the developer tools: `F12` or `Ctrl+Shift+I`
+   (`Cmd+Option+I` on macOS).
+3. Open the cookie store for the site:
+   - Chrome and Edge: **Application** tab, then
+     **Storage → Cookies**, then the site origin.
+   - Firefox: **Storage** tab, then **Cookies**, then the
+     site origin.
+   - Safari: enable the Develop menu first
+     (**Settings → Advanced → Show features for web
+     developers**), then **Develop → Show Web Inspector**,
+     **Storage** tab, **Cookies**.
+4. Find the row named `hatch_sess` on the `.muse.ai`
+   domain and copy its value. The cookie is `HttpOnly`, so
+   `document.cookie` in the console does not show it; the
+   cookie store does.
+5. Pass the value to Limen in `Cookie` header form:
+
+   ```sh
+   SHIM_WEB_COOKIE='hatch_sess=<value>'
+   ```
+
+   Replace `<value>` with the copied value, with no quotes
+   or spaces inside it. In a compose or quadlet environment
+   block, set the same name and value pair.
+
+The seed only has to be valid once. From the first
+derivation on, the shim renews the cookie itself and
+persists the rotated value in the state volume. If the
+session is revoked or the cookie dies, extract a fresh
+value, update `SHIM_WEB_COOKIE`, and restart: the changed
+seed resets the persisted state.
 
 ## Pairing
 

@@ -11,6 +11,7 @@ pub mod server;
 pub mod tools;
 pub mod translator;
 pub mod web;
+pub mod webcred;
 pub mod widgets;
 
 #[cfg(test)]

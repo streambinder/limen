@@ -25,6 +25,11 @@ pub const MAX_WAIT_S: u64 = 600;
 pub const DEFAULT_REPLY_POLL: Duration = Duration::from_secs(2);
 /// The plain-HTTPS gateway base for the web channel.
 pub const DEFAULT_WEB_API_BASE: &str = "https://api.muse.ai";
+/// The web session base the cookie derivation talks to.
+pub const DEFAULT_WEB_COOKIE_BASE: &str = "https://muse.ai";
+/// The state directory: pairing data and the persisted web
+/// cookie state. The entrypoint uses the same variable.
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/musegadget";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -43,15 +48,23 @@ pub struct Config {
     pub reply_wait_s: u64,
     pub reply_poll: Duration,
     pub api_keys: Vec<ApiKey>,
-    /// The web credential (hatch token), `None` when unset or empty.
-    /// Never logged.
-    pub web_token: Option<String>,
+    /// The web session cookie seed, `Cookie` header form, `None`
+    /// when unset or empty. The shim derives the web token from
+    /// it and renews it; the rotated value persists in the state
+    /// directory. Never logged.
+    pub web_cookie: Option<String>,
     /// The plain-HTTPS gateway base for the web channel.
     pub web_api_base: String,
-    /// The personal VM id for the Noise tunnel, `None` when unset
-    /// or empty. The operator provisions it with the web token.
-    /// When absent, the Noise client resolves it with `fetch_vms`.
+    /// The web session base the cookie derivation talks to.
+    pub web_cookie_base: String,
+    /// The personal VM id override for the Noise tunnel, `None`
+    /// when unset or empty. Never required: the derivation
+    /// resolves the VM id from the session. The override exists
+    /// for a hypothetical multi-VM or multi-Muse user.
     pub vm_id: Option<String>,
+    /// The state directory holding the persisted web cookie
+    /// state beside the pairing data.
+    pub state_dir: PathBuf,
 }
 
 impl Default for Config {
@@ -70,9 +83,11 @@ impl Default for Config {
             reply_wait_s: DEFAULT_REPLY_WAIT_S,
             reply_poll: DEFAULT_REPLY_POLL,
             api_keys: Vec::new(),
-            web_token: None,
+            web_cookie: None,
             web_api_base: DEFAULT_WEB_API_BASE.to_string(),
+            web_cookie_base: DEFAULT_WEB_COOKIE_BASE.to_string(),
             vm_id: None,
+            state_dir: PathBuf::from(DEFAULT_STATE_DIR),
         }
     }
 }
@@ -234,9 +249,9 @@ pub fn parse_api_keys(
     Ok(keys)
 }
 
-/// Parse `SHIM_WEB_TOKEN`: trim the value; an empty value means no
-/// web credential. The value itself is never logged.
-pub fn parse_web_token(raw: &str) -> Option<String> {
+/// Parse `SHIM_WEB_COOKIE`: trim the value; an empty value means
+/// no web credential. The value itself is never logged.
+pub fn parse_web_cookie(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None
@@ -245,19 +260,31 @@ pub fn parse_web_token(raw: &str) -> Option<String> {
     }
 }
 
-/// Parse `SHIM_WEB_API_BASE`: trim the value and a trailing slash;
-/// an empty value means the default base.
-pub fn parse_web_api_base(raw: &str) -> String {
+/// Parse a base URL variable: trim the value and a trailing
+/// slash; an empty value means the default base.
+fn parse_base(raw: &str, default: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        DEFAULT_WEB_API_BASE.to_string()
+        default.to_string()
     } else {
         trimmed.trim_end_matches('/').to_string()
     }
 }
 
+/// Parse `SHIM_WEB_API_BASE`: an empty value means the default
+/// plain-HTTPS gateway base.
+pub fn parse_web_api_base(raw: &str) -> String {
+    parse_base(raw, DEFAULT_WEB_API_BASE)
+}
+
+/// Parse `SHIM_WEB_COOKIE_BASE`: an empty value means the default
+/// web session base.
+pub fn parse_web_cookie_base(raw: &str) -> String {
+    parse_base(raw, DEFAULT_WEB_COOKIE_BASE)
+}
+
 /// Parse `SHIM_VM_ID`: trim the value; an empty value means no
-/// configured VM id. The value itself is never logged.
+/// override. The value itself is never logged.
 pub fn parse_vm_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -301,9 +328,18 @@ impl Config {
             reply_wait_s: env_u64("SHIM_REPLY_WAIT_S", DEFAULT_REPLY_WAIT_S)?,
             reply_poll: DEFAULT_REPLY_POLL,
             api_keys,
-            web_token: parse_web_token(&env::var("SHIM_WEB_TOKEN").unwrap_or_default()),
+            web_cookie: parse_web_cookie(&env::var("SHIM_WEB_COOKIE").unwrap_or_default()),
             web_api_base: parse_web_api_base(&env::var("SHIM_WEB_API_BASE").unwrap_or_default()),
+            web_cookie_base: parse_web_cookie_base(
+                &env::var("SHIM_WEB_COOKIE_BASE").unwrap_or_default(),
+            ),
             vm_id: parse_vm_id(&env::var("SHIM_VM_ID").unwrap_or_default()),
+            state_dir: PathBuf::from(
+                env::var("MUSEGADGET_STATE_DIR")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_STATE_DIR.to_string()),
+            ),
         })
     }
 
@@ -359,17 +395,35 @@ mod tests {
         assert_eq!(MAX_WAIT_S, 600);
         assert!(config.session_aliases.is_empty());
         assert!(config.session_prompts.is_empty());
-        assert!(config.web_token.is_none());
+        assert!(config.web_cookie.is_none());
         assert_eq!(config.web_api_base, "https://api.muse.ai");
+        assert_eq!(config.web_cookie_base, "https://muse.ai");
         assert!(config.vm_id.is_none());
+        assert_eq!(config.state_dir, PathBuf::from("/var/lib/musegadget"));
     }
 
     #[test]
-    fn parse_web_token_cases() {
-        assert_eq!(parse_web_token("tok"), Some("tok".to_string()));
-        assert_eq!(parse_web_token("  tok  "), Some("tok".to_string()));
-        assert_eq!(parse_web_token(""), None);
-        assert_eq!(parse_web_token("   "), None);
+    fn parse_web_cookie_cases() {
+        assert_eq!(
+            parse_web_cookie("hatch_sess=abc"),
+            Some("hatch_sess=abc".to_string())
+        );
+        assert_eq!(
+            parse_web_cookie("  hatch_sess=abc  "),
+            Some("hatch_sess=abc".to_string())
+        );
+        assert_eq!(parse_web_cookie(""), None);
+        assert_eq!(parse_web_cookie("   "), None);
+    }
+
+    #[test]
+    fn parse_web_cookie_base_cases() {
+        assert_eq!(parse_web_cookie_base(""), "https://muse.ai");
+        assert_eq!(parse_web_cookie_base("   "), "https://muse.ai");
+        assert_eq!(
+            parse_web_cookie_base("https://example.test/"),
+            "https://example.test"
+        );
     }
 
     #[test]

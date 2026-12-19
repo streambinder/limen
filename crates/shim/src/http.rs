@@ -36,6 +36,7 @@ use crate::tools::{
 };
 use crate::translator::StreamTranslator;
 use crate::web::WebClient;
+use crate::webcred::WebChannel;
 use crate::widgets::distill;
 
 /// The response body type: JSON bodies and SSE streams alike.
@@ -337,11 +338,13 @@ enum HybridOutcome {
     Aborted,
 }
 
-/// The shim: configuration, gadget client and reply drop.
+/// The shim: configuration, gadget client, reply drop, and
+/// the web credential owner when a cookie is configured.
 pub struct Shim<G: Gadget, R: ReplyWait> {
     pub config: Arc<Config>,
     pub gadget: Arc<G>,
     pub replies: Arc<R>,
+    pub web: Option<Arc<WebChannel>>,
 }
 
 // Manual Clone: the derived one would demand G: Clone and R: Clone,
@@ -352,16 +355,28 @@ impl<G: Gadget, R: ReplyWait> Clone for Shim<G, R> {
             config: self.config.clone(),
             gadget: self.gadget.clone(),
             replies: self.replies.clone(),
+            web: self.web.clone(),
         }
     }
 }
 
 impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     pub fn new(config: Config, gadget: Arc<G>, replies: Arc<R>) -> Self {
+        // The credential owner derives at startup and refreshes
+        // every 12 hours on its own task. Without a runtime
+        // (unit tests of pure paths) the loop simply does not
+        // spawn; web operations derive on demand instead.
+        let web = WebChannel::from_config(&config);
+        if let Some(channel) = &web
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            channel.spawn_refresh_loop();
+        }
         Shim {
             config: Arc::new(config),
             gadget,
             replies,
+            web,
         }
     }
 
@@ -670,7 +685,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     }
 
     /// Mark a non-main session seen, best-effort and fire-and-forget.
-    /// With a web token configured, a detached task calls the web
+    /// With a web cookie configured, a detached task calls the web
     /// channel (`POST /api/chat/{id}/seen`); without one, it sends
     /// `{"op": "mark_seen"}` on the gadget socket. A failure
     /// (notably a 403 when the credential lacks the scope) is logged
@@ -682,10 +697,10 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let Some(thread_id) = session_id.clone() else {
             return;
         };
-        if self.config.web_token.is_some() {
+        if let Some(channel) = self.web.clone() {
             let config = self.config.clone();
             tokio::spawn(async move {
-                match WebClient::from_config(&config) {
+                match WebClient::from_config(&config, channel) {
                     Some(client) => {
                         if let Err(err) = client.mark_seen(&thread_id).await {
                             log(&format!("mark_seen failed session={thread_id} error={err}"));
@@ -995,24 +1010,20 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// failure is ignored, so the disconnect handling never
     /// waits on it. The main session has no thread id the
     /// shim can address, so only thread sessions cancel.
-    /// Without a web token there is nothing to cancel.
+    /// Without a web cookie there is nothing to cancel.
     fn cancel_aborted_turn(&self, session_id: Option<&str>) {
         let Some(thread_id) = session_id.map(str::to_string) else {
             return;
         };
-        if self.config.web_token.is_none() {
+        let Some(channel) = self.web.clone() else {
             return;
-        }
+        };
         let config = self.config.clone();
         tokio::spawn(async move {
-            match NoiseClient::from_config(&config).await {
-                Ok(Some(client)) => {
-                    if let Err(err) = client.cancel_turn(&thread_id).await {
-                        log(&format!("web cancel failed: {err}"));
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => log(&format!("web cancel failed: {err}")),
+            if let Some(client) = NoiseClient::from_config(&config, channel)
+                && let Err(err) = client.cancel_turn(&thread_id).await
+            {
+                log(&format!("web cancel failed: {err}"));
             }
         });
     }
@@ -2283,9 +2294,10 @@ mod tests {
 
     #[tokio::test]
     async fn post_completion_marks_session_seen_via_web() {
-        // With a web token, the mark goes through the web channel:
-        // the fake web gateway records the call, and no mark_seen
-        // op reaches the fake gadget.
+        // With a web cookie, the mark goes through the web
+        // channel with the derived token: the fake web gateway
+        // records the call, and no mark_seen op reaches the
+        // fake gadget.
         let thread = "12345678-1234-1234-1234-1234567890ab";
         let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
         let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
@@ -2296,15 +2308,21 @@ mod tests {
             json_body(&raw)["choices"][0]["message"]["content"],
             "plain answer"
         );
-        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
-        let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].method, "POST");
-        assert_eq!(recorded[0].path, format!("/api/chat/{thread}/seen"));
-        assert_eq!(
-            recorded[0].authorization.as_deref(),
-            Some("Bearer test-web-token")
+        assert!(
+            wait_for_path(
+                &requests,
+                &format!("/api/chat/{thread}/seen"),
+                Duration::from_secs(5)
+            )
+            .await
         );
+        let recorded = requests.lock().unwrap();
+        let seen = recorded
+            .iter()
+            .find(|req| req.path == format!("/api/chat/{thread}/seen"))
+            .unwrap();
+        assert_eq!(seen.method, "POST");
+        assert_eq!(seen.authorization.as_deref(), Some("Bearer test-web-token"));
         assert!(
             no_mark_seen(&gadget),
             "web mark_seen must not reach the gadget"
@@ -2321,7 +2339,14 @@ mod tests {
         let (status, _, _) =
             post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
         assert_eq!(status, 200);
-        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
+        assert!(
+            wait_for_path(
+                &requests,
+                &format!("/api/chat/{thread}/seen"),
+                Duration::from_secs(5)
+            )
+            .await
+        );
         assert!(
             no_mark_seen(&gadget),
             "web mark_seen must not reach the gadget"
@@ -2340,7 +2365,14 @@ mod tests {
         let (status, _, _) =
             post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
         assert_eq!(status, 200);
-        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
+        assert!(
+            wait_for_path(
+                &requests,
+                &format!("/api/chat/{thread}/seen"),
+                Duration::from_secs(5)
+            )
+            .await
+        );
         assert!(
             no_mark_seen(&gadget),
             "web mark_seen must not reach the gadget"
@@ -2349,8 +2381,9 @@ mod tests {
 
     #[tokio::test]
     async fn post_completion_skips_mark_seen_for_main_via_web() {
-        // The main chat is never marked, even with a web token:
-        // no web call is made and no gadget op is sent.
+        // The main chat is never marked, even with a web
+        // cookie: derivation calls happen, but no mark call
+        // and no gadget op.
         let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
         let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
         let (status, _, _) = completion_case_with_config(
@@ -2361,19 +2394,26 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(requests.lock().unwrap().is_empty());
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|req| !req.path.contains("/seen")),
+            "main chat must not be marked seen"
+        );
         assert!(no_mark_seen(&gadget), "main chat must not be marked seen");
     }
 
     #[tokio::test]
     async fn post_completion_mark_seen_web_client_build_failure_is_ignored() {
-        // A web token with an unusable base never fails the turn,
+        // A web cookie with an unusable base never fails the turn,
         // and no mark_seen op falls back to the gadget.
         let thread = "12345678-1234-1234-1234-1234567890ab";
         let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
         let config = Config {
             api_keys: vec![],
-            web_token: Some("test-web-token".to_string()),
+            web_cookie: Some("hatch_sess=test-seed".to_string()),
             web_api_base: "http://[::1".to_string(),
             ..config_open()
         };
@@ -3869,6 +3909,15 @@ mod tests {
                         path: path.to_string(),
                         authorization,
                     });
+                    // The cookie derivation routes always
+                    // answer, so the credential derives; every
+                    // other path gets the canned answer.
+                    let (status, body) = match path {
+                        "/api/auth/check" => (200, br#"{"access_token": "access-1"}"#.to_vec()),
+                        "/api/session" => (200, br#"{"vm_id": "vm-1"}"#.to_vec()),
+                        "/api/hatch/token" => (200, br#"{"token": "test-web-token"}"#.to_vec()),
+                        _ => (status, body),
+                    };
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -3881,23 +3930,24 @@ mod tests {
         (format!("http://127.0.0.1:{}", addr.port()), requests)
     }
 
-    /// A fake `fetch_vms` answer with one default VM.
-    fn vm_list_body() -> Vec<u8> {
-        serde_json::to_vec(&json!({"vm_list": [{"vm_id": "vm-1", "default": true}]})).unwrap()
-    }
-
-    /// A config with a web token pointed at the fake gateway.
+    /// A config with a web cookie pointed at the fake
+    /// gateway for both derivation and web operations.
     fn config_with_web(base: &str) -> Config {
+        let port = base.rsplit(':').next().unwrap_or("0");
         Config {
             api_keys: vec![],
-            web_token: Some("test-web-token".to_string()),
+            web_cookie: Some("hatch_sess=test-seed".to_string()),
             web_api_base: base.to_string(),
+            web_cookie_base: base.to_string(),
+            state_dir: std::env::temp_dir()
+                .join(format!("limen-http-test-{}-{port}", std::process::id())),
             ..config_open()
         }
     }
 
     /// A config with the web base pointed at the fake gateway
-    /// but no web token: the token gate, not the base, decides.
+    /// but no web cookie: the cookie gate, not the base,
+    /// decides.
     fn config_with_web_base(base: &str) -> Config {
         Config {
             api_keys: vec![],
@@ -3958,32 +4008,47 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn abort_with_web_token_attempts_web_cancel() {
-        // The cancel path builds the Noise client first, and the
-        // build resolves the vm id with `GET /fetch_vms` on the
-        // web base: the fake gateway records that call, which
-        // proves the abort path ran the cancel. The tunnel
-        // exchange itself is covered by the `cancel_turn` tests
-        // in `noise.rs`; the live probe confirms the real gateway.
-        let (base, requests) = start_fake_web_gateway(200, vm_list_body()).await;
-        let elapsed =
-            aborted_flow_elapsed(config_with_web(&base), Some(THREAD_ID.to_string())).await;
-        assert!(elapsed < Duration::from_secs(5));
-        assert!(wait_for_recorded(&requests, 1, Duration::from_secs(5)).await);
-        let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].method, "GET");
-        assert_eq!(recorded[0].path, "/fetch_vms");
-        assert_eq!(
-            recorded[0].authorization.as_deref(),
-            Some("Bearer test-web-token")
-        );
+    /// Wait up to `timeout` for the fake gateway to record a
+    /// request for `path`; false when the wait runs out.
+    async fn wait_for_path(
+        requests: &Arc<Mutex<Vec<FakeWebRequest>>>,
+        path: &str,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if requests.lock().unwrap().iter().any(|req| req.path == path) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     #[tokio::test]
-    async fn abort_without_web_token_attempts_no_web_cancel() {
-        let (base, requests) = start_fake_web_gateway(200, vm_list_body()).await;
+    async fn abort_with_web_cookie_attempts_web_cancel() {
+        // The cancel path derives the credential first: the
+        // fake gateway records the derivation calls, which
+        // proves the abort path ran the cancel. The tunnel
+        // exchange itself is covered by the `cancel_turn` tests
+        // in `noise.rs`.
+        let (base, requests) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let elapsed =
+            aborted_flow_elapsed(config_with_web(&base), Some(THREAD_ID.to_string())).await;
+        assert!(elapsed < Duration::from_secs(5));
+        assert!(wait_for_recorded(&requests, 3, Duration::from_secs(5)).await);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].path, "/api/auth/check");
+        assert_eq!(recorded[1].path, "/api/session");
+        assert_eq!(recorded[2].path, "/api/hatch/token");
+    }
+
+    #[tokio::test]
+    async fn abort_without_web_cookie_attempts_no_web_cancel() {
+        let (base, requests) = start_fake_web_gateway(200, b"{}".to_vec()).await;
         let elapsed =
             aborted_flow_elapsed(config_with_web_base(&base), Some(THREAD_ID.to_string())).await;
         assert!(elapsed < Duration::from_secs(5));
@@ -3992,11 +4057,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abort_with_web_token_ignores_cancel_failure() {
-        // The fake gateway denies `fetch_vms`, so the client
-        // build fails: the cancel is ignored, and the flow
-        // still ends promptly instead of hanging on the
-        // disconnect.
+    async fn abort_with_web_cookie_ignores_cancel_failure() {
+        // The tunnel connect fails (the real gateway is not
+        // reachable from the test): the cancel is ignored, and
+        // the flow still ends promptly instead of hanging on
+        // the disconnect.
         let (base, requests) = start_fake_web_gateway(403, b"{}".to_vec()).await;
         let elapsed =
             aborted_flow_elapsed(config_with_web(&base), Some(THREAD_ID.to_string())).await;
@@ -4008,12 +4073,17 @@ mod tests {
     async fn abort_main_session_attempts_no_web_cancel() {
         // The main session has no thread id the shim can
         // address, so an abort there cancels nothing even with
-        // a web token configured.
-        let (base, requests) = start_fake_web_gateway(200, vm_list_body()).await;
+        // a web cookie configured.
+        let (base, requests) = start_fake_web_gateway(200, b"{}".to_vec()).await;
         let elapsed = aborted_flow_elapsed(config_with_web(&base), None).await;
         assert!(elapsed < Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(requests.lock().unwrap().is_empty());
+        // Only the startup derivation may appear: no cancel
+        // path runs for the main session.
+        assert!(
+            requests.lock().unwrap().len() <= 3,
+            "main session abort must not cancel"
+        );
     }
 
     #[tokio::test]

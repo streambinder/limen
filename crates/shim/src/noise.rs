@@ -18,20 +18,13 @@
 //! before the send, then poll until a completed assistant event
 //! past that baseline appears.
 //!
-//! `vm_id` resolution: the configured `SHIM_VM_ID` wins; else
-//! the client calls `GET /fetch_vms` on the web API base with
-//! the web credential and takes the default VM, else the first.
-//! The `fetch_vms` shape is proven by the bypass kit
-//! (`test_gateway_auth.py` in the local gateway kit), but only
-//! with the gadget device access token. Whether the hatch token
-//! is accepted there is NOT proven live: no live probe was
-//! possible here (no web credential, the gateway egress is
-//! blocked). The Phase 6 probe must confirm it. The hatch-token
-//! response was rejected as a source: the shim never performs
-//! that call (it needs browser cookies), and `gateway.py` reads
-//! only `["token"]` from it, so no code shows a `vm_id` there.
-//! The `SHIM_VM_ID` override mirrors the `MUSE_VM_ID` override
-//! in muse-cli `cli.py`.
+//! `vm_id` resolution: the cookie derivation resolves it from
+//! `GET /api/session` (see `webcred`); the configured
+//! `SHIM_VM_ID` is an optional override for a hypothetical
+//! multi-VM or multi-Muse user and is never required. The
+//! token and the `vm_id` are read from the shared credential
+//! cell at connect time, so a refresh swaps them without a
+//! restart.
 //!
 //! Two shapes in this module are inferred, not proven live:
 //! the image item of `chat.stream` (muse-cli never sends an
@@ -45,8 +38,9 @@
 //! this client uses rustls through `tokio-tungstenite`. Whether
 //! the edge accepts a rustls handshake is NOT proven live.
 //!
-//! Degradation: the web token is never refreshed by the shim.
-//! An expired token degrades the web channel. Every method
+//! Degradation: the credential owner refreshes the token
+//! every 12 hours; a dead cookie degrades the web channel
+//! alone. Every method
 //! below fails fast with a clear error instead of hanging: the
 //! tunnel connect is a single attempt, the history poll has a
 //! bounded timeout, and no method retries forever. A 401 or 403
@@ -58,13 +52,13 @@
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use hyper::Method;
 use prost::Message as ProstMessage;
 use serde_json::{Value, json};
 use snow::params::NoiseParams;
 use snow::{Builder, TransportState};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite};
@@ -73,6 +67,7 @@ use uuid::Uuid;
 use crate::config::{Config, log};
 use crate::image::ImageInput;
 use crate::web::WebClient;
+use crate::webcred::WebChannel;
 
 /// The gateway Noise endpoint. The `vm_id` and the hatch token
 /// travel as query parameters, as in `gateway.py`.
@@ -662,13 +657,12 @@ fn find_reply(history: &Value, baseline: u64) -> Option<String> {
 }
 
 /// The Noise client: the plain-HTTPS client for the history
-/// poll and `fetch_vms`, the web token for the tunnel URL,
-/// the `vm_id` for the tunnel URL, and the gateway base.
+/// poll, the shared web credential for the tunnel URL token
+/// and `vm_id`, and the gateway base.
 #[derive(Clone)]
 pub struct NoiseClient {
     web: WebClient,
-    token: String,
-    vm_id: String,
+    channel: Arc<WebChannel>,
     gateway_url: String,
     node_id: String,
     reply_timeout: Duration,
@@ -677,24 +671,22 @@ pub struct NoiseClient {
 
 impl fmt::Debug for NoiseClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The token never appears in a debug rendering.
+        // Credential values never appear in a debug rendering.
         f.debug_struct("NoiseClient")
-            .field("vm_id", &self.vm_id)
             .field("gateway_url", &self.gateway_url)
             .finish_non_exhaustive()
     }
 }
 
 impl NoiseClient {
-    /// Build a client for `vm_id` with the web token. The
-    /// gateway base is the shared `hatch.metaaivm.com`
-    /// endpoint; tests point it at a local fake.
-    pub fn new(web: WebClient, token: &str, vm_id: &str) -> NoiseClient {
+    /// Build a client on the shared credential. The gateway
+    /// base is the shared `hatch.metaaivm.com` endpoint; tests
+    /// point it at a local fake.
+    pub fn new(web: WebClient, channel: Arc<WebChannel>) -> NoiseClient {
         let node_id = Uuid::new_v4().as_simple().to_string();
         NoiseClient {
             web,
-            token: token.to_string(),
-            vm_id: vm_id.to_string(),
+            channel,
             gateway_url: GATEWAY_NOISE_URL.to_string(),
             node_id: node_id[..16].to_string(),
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
@@ -722,71 +714,29 @@ impl NoiseClient {
         self
     }
 
-    /// Resolve the `vm_id`: the configured id wins; else
-    /// `GET /fetch_vms` on the web API base with the web
-    /// credential, taking the default VM, else the first. See
-    /// the module docs: the `fetch_vms` source is NOT proven
-    /// live with a hatch token, only with the gadget device
-    /// access token. A denial fails fast with a clear error.
-    pub async fn resolve_vm_id(
-        web: &WebClient,
-        configured: Option<&str>,
-    ) -> Result<String, String> {
-        if let Some(id) = configured.map(str::trim).filter(|id| !id.is_empty()) {
-            return Ok(id.to_string());
-        }
-        let (status, body) = web.call(Method::GET, "/fetch_vms", None).await?;
-        if is_scope_denied(status.as_u16()) {
-            return Err(
-                "web channel degraded: fetch_vms denied (status 401 or 403); \
-                the web token may be expired or lack scope"
-                    .to_string(),
-            );
-        }
-        if !status.is_success() {
-            return Err(format!("web fetch_vms failed with status {status}"));
-        }
-        let entries = body
-            .get("vm_list")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let entry = entries
-            .iter()
-            .find(|entry| entry.get("default").and_then(Value::as_bool) == Some(true))
-            .or_else(|| entries.first());
-        let Some(entry) = entry else {
-            return Err("web fetch_vms returned no VMs".to_string());
-        };
-        let Some(vm_id) = entry
-            .get("vm_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            return Err("web fetch_vms entry has no vm_id".to_string());
-        };
-        Ok(vm_id.to_string())
+    /// Build a client from the configuration and the shared
+    /// credential, `None` when the plain-HTTPS client cannot
+    /// be built.
+    pub fn from_config(config: &Config, channel: Arc<WebChannel>) -> Option<NoiseClient> {
+        let web = WebClient::from_config(config, channel.clone())?;
+        Some(NoiseClient::new(web, channel))
     }
 
-    /// Build a client from the configuration, `None` when no
-    /// web token is configured or the plain-HTTPS client
-    /// cannot be built. A `fetch_vms` failure is an error, not
-    /// a silent downgrade: the web channel cannot serve chat
-    /// without a `vm_id`.
-    pub async fn from_config(config: &Config) -> Result<Option<NoiseClient>, String> {
-        let Some(token) = config.web_token.clone() else {
-            return Ok(None);
-        };
-        let Some(web) = WebClient::from_config(config) else {
-            return Ok(None);
-        };
-        let vm_id = Self::resolve_vm_id(&web, config.vm_id.as_deref()).await?;
-        Ok(Some(NoiseClient::new(web, &token, &vm_id)))
-    }
-
-    /// Open the tunnel for one call.
+    /// Open the tunnel for one call. The token and the VM id
+    /// are read from the credential cell at connect time; a
+    /// missing credential degrades the call, never hangs it.
     async fn connect(&self) -> Result<NoiseTunnel, TunnelFailure> {
-        NoiseTunnel::connect(&self.gateway_url, &self.vm_id, &self.token).await
+        let Some(token) = self.channel.ensure_token().await else {
+            return Err(TunnelFailure::Failed(
+                "web channel degraded: no derived web token".to_string(),
+            ));
+        };
+        let Some(vm_id) = self.channel.vm_id() else {
+            return Err(TunnelFailure::Failed(
+                "web channel degraded: no VM id derived".to_string(),
+            ));
+        };
+        NoiseTunnel::connect(&self.gateway_url, &vm_id, &token).await
     }
 
     /// The newest history `seq` of a thread: the baseline the
@@ -1140,12 +1090,13 @@ mod tests {
     }
 
     #[test]
-    fn debug_never_carries_token() {
-        let web = WebClient::new("https://example.test", TEST_TOKEN).unwrap();
-        let client = NoiseClient::new(web, TEST_TOKEN, VM_ID);
+    fn debug_never_carries_credential() {
+        let channel = WebChannel::for_test("https://example.test", TEST_TOKEN, Some(VM_ID));
+        let web = WebClient::new("https://example.test", channel.clone()).unwrap();
+        let client = NoiseClient::new(web, channel);
         let rendered = format!("{client:?}");
         assert!(!rendered.contains(TEST_TOKEN));
-        assert!(rendered.contains(VM_ID));
+        assert!(!rendered.contains(VM_ID));
     }
 
     // -- fake HTTP server ---------------------------------------------------
@@ -1203,92 +1154,6 @@ mod tests {
     fn fixed_http(status: StatusCode, body: Value) -> HttpResponder {
         let raw = serde_json::to_vec(&body).unwrap();
         Arc::new(move |_, _| (status, raw.clone()))
-    }
-
-    // -- vm_id resolution ---------------------------------------------------
-
-    #[tokio::test]
-    async fn resolve_vm_id_prefers_configured() {
-        let web = WebClient::new("http://127.0.0.1:9", TEST_TOKEN).unwrap();
-        assert_eq!(
-            NoiseClient::resolve_vm_id(&web, Some("  vm-9 "))
-                .await
-                .unwrap(),
-            "vm-9"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_vm_id_uses_default_vm_from_fetch_vms() {
-        let (base, paths) = start_fake_http(fixed_http(
-            StatusCode::OK,
-            json!({"vm_list": [
-                {"vm_id": "vm-first", "vm_name": "first"},
-                {"vm_id": "vm-default", "vm_name": "second", "default": true},
-            ]}),
-        ))
-        .await;
-        let web = WebClient::new(&base, TEST_TOKEN).unwrap();
-        assert_eq!(
-            NoiseClient::resolve_vm_id(&web, None).await.unwrap(),
-            "vm-default"
-        );
-        assert_eq!(paths.lock().unwrap().as_slice(), ["/fetch_vms"]);
-    }
-
-    #[tokio::test]
-    async fn resolve_vm_id_falls_back_to_first_vm() {
-        let (base, _) = start_fake_http(fixed_http(
-            StatusCode::OK,
-            json!({"vm_list": [{"vm_id": "vm-only", "vm_name": "only"}]}),
-        ))
-        .await;
-        let web = WebClient::new(&base, TEST_TOKEN).unwrap();
-        assert_eq!(
-            NoiseClient::resolve_vm_id(&web, None).await.unwrap(),
-            "vm-only"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_vm_id_errors_without_vms() {
-        let (base, _) = start_fake_http(fixed_http(StatusCode::OK, json!({"vm_list": []}))).await;
-        let web = WebClient::new(&base, TEST_TOKEN).unwrap();
-        assert!(
-            NoiseClient::resolve_vm_id(&web, None)
-                .await
-                .unwrap_err()
-                .contains("no VMs")
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_vm_id_denied_is_an_error() {
-        let (base, _) = start_fake_http(fixed_http(
-            StatusCode::FORBIDDEN,
-            json!({"error": "no scope"}),
-        ))
-        .await;
-        let web = WebClient::new(&base, TEST_TOKEN).unwrap();
-        assert!(
-            NoiseClient::resolve_vm_id(&web, None)
-                .await
-                .unwrap_err()
-                .contains("degraded")
-        );
-    }
-
-    #[tokio::test]
-    async fn from_config_follows_web_token_and_vm_id() {
-        let mut config = Config::test_default();
-        config.web_token = None;
-        assert!(NoiseClient::from_config(&config).await.unwrap().is_none());
-        config.web_token = Some(TEST_TOKEN.to_string());
-        config.vm_id = Some(VM_ID.to_string());
-        config.web_api_base = "http://127.0.0.1:9".to_string();
-        assert!(NoiseClient::from_config(&config).await.unwrap().is_some());
-        config.vm_id = None;
-        assert!(NoiseClient::from_config(&config).await.is_err());
     }
 
     // -- fake Noise server ---------------------------------------------------
@@ -1489,8 +1354,9 @@ mod tests {
     }
 
     fn noise_client_for(web_base: &str, gateway_url: &str) -> NoiseClient {
-        let web = WebClient::new(web_base, TEST_TOKEN).unwrap();
-        NoiseClient::new(web, TEST_TOKEN, VM_ID)
+        let channel = WebChannel::for_test(web_base, TEST_TOKEN, Some(VM_ID));
+        let web = WebClient::new(web_base, channel.clone()).unwrap();
+        NoiseClient::new(web, channel)
             .with_gateway_url(gateway_url)
             .with_exchange_timeout(Duration::from_secs(5))
     }
@@ -1742,47 +1608,6 @@ mod tests {
              "payload": {"content": "via content", "status": "completed"}},
         ]});
         assert_eq!(find_reply(&history, 5).unwrap(), "via content");
-    }
-
-    #[tokio::test]
-    async fn resolve_vm_id_other_status_is_an_error() {
-        let (base, _) = start_fake_http(fixed_http(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error": "boom"}),
-        ))
-        .await;
-        let web = WebClient::new(&base, TEST_TOKEN).unwrap();
-        assert!(
-            NoiseClient::resolve_vm_id(&web, None)
-                .await
-                .unwrap_err()
-                .contains("failed with status")
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_vm_id_entry_without_vm_id_is_an_error() {
-        let (base, _) = start_fake_http(fixed_http(
-            StatusCode::OK,
-            json!({"vm_list": [{"vm_name": "nameless"}]}),
-        ))
-        .await;
-        let web = WebClient::new(&base, TEST_TOKEN).unwrap();
-        assert!(
-            NoiseClient::resolve_vm_id(&web, None)
-                .await
-                .unwrap_err()
-                .contains("no vm_id")
-        );
-    }
-
-    #[tokio::test]
-    async fn from_config_bad_base_returns_none() {
-        let mut config = Config::test_default();
-        config.web_token = Some(TEST_TOKEN.to_string());
-        config.vm_id = Some(VM_ID.to_string());
-        config.web_api_base = "http://[::1".to_string();
-        assert!(NoiseClient::from_config(&config).await.unwrap().is_none());
     }
 
     #[tokio::test]

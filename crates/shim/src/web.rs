@@ -1,31 +1,31 @@
 //! Plain-HTTPS web client (tier 1 of the web channel).
 //!
 //! The client talks to the plain-HTTPS gateway at the configured
-//! base. Every operation is best-effort: a 401 or 403 means the
-//! credential lacks the scope and returns a miss, never an error.
-//! The log carries at most the operation, the channel, and the
-//! status: never the token, the request body, or the response body.
+//! base. The credential is the derived web token, read from the
+//! shared cell at call time so a refresh swaps it without a
+//! restart. Every operation is best-effort: a 401 or 403 means
+//! the credential lacks the scope and returns a miss, never an
+//! error. A 401 first triggers one re-derivation and one retry:
+//! the token may simply have expired. The log carries at most
+//! the operation, the channel, and the status: never the token,
+//! the request body, or the response body.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, Uri};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::config::{Config, log};
+use crate::webcred::{HttpsClient, WebChannel, build_https_client};
 
-type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
-
-/// The web client: a hyper client, the gateway base URL, and the
-/// web token.
+/// The web client: a hyper client, the gateway base URL, and
+/// the shared web credential.
 pub struct WebClient {
     client: HttpsClient,
     base: String,
-    token: String,
+    channel: Arc<WebChannel>,
 }
 
 impl Clone for WebClient {
@@ -33,7 +33,7 @@ impl Clone for WebClient {
         WebClient {
             client: self.client.clone(),
             base: self.base.clone(),
-            token: self.token.clone(),
+            channel: self.channel.clone(),
         }
     }
 }
@@ -75,34 +75,27 @@ fn url_encode(raw: &str) -> String {
 }
 
 impl WebClient {
-    /// Build a client for `base` with `token`. The base must be a
-    /// URL; a trailing slash is trimmed.
-    pub fn new(base: &str, token: &str) -> Result<WebClient, String> {
+    /// Build a client for `base` on the shared credential. The
+    /// base must be a URL; a trailing slash is trimmed.
+    pub fn new(base: &str, channel: Arc<WebChannel>) -> Result<WebClient, String> {
         let base = base.trim_end_matches('/').to_string();
         let _: Uri = base
             .parse()
             .map_err(|err| format!("web base {base:?} is not a URL: {err}"))?;
-        let https = HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .map_err(|err| format!("cannot load native root certificates: {err}"))?
-            .https_or_http()
-            .enable_http1()
-            .build();
-        let client = Client::builder(TokioExecutor::new()).build(https);
+        let client = build_https_client()?;
         Ok(WebClient {
             client,
             base,
-            token: token.to_string(),
+            channel,
         })
     }
 
-    /// Build a client from the configuration, `None` when no web
-    /// token is configured. A bad base is logged and also yields
-    /// `None`: the web channel stays down and the gadget channel
-    /// keeps serving.
-    pub fn from_config(config: &Config) -> Option<WebClient> {
-        let token = config.web_token.as_ref()?;
-        match WebClient::new(&config.web_api_base, token) {
+    /// Build a client from the configuration and the shared
+    /// credential. A bad base is logged and yields `None`: the
+    /// web channel stays down and the gadget channel keeps
+    /// serving.
+    pub fn from_config(config: &Config, channel: Arc<WebChannel>) -> Option<WebClient> {
+        match WebClient::new(&config.web_api_base, channel) {
             Ok(client) => Some(client),
             Err(err) => {
                 log(&format!("web client disabled: {err}"));
@@ -111,11 +104,50 @@ impl WebClient {
         }
     }
 
-    /// Send one request and return the status with the parsed JSON
-    /// body. An empty body parses as JSON null. The token, the
-    /// request body, and the response body are never logged.
+    /// Send one request and return the status with the parsed
+    /// JSON body. The token is read from the cell at call time;
+    /// an empty cell derives on demand, and a 401 re-derives
+    /// once and retries once. No token at all is a best-effort
+    /// miss (401), never an error. An empty body parses as JSON
+    /// null. The token, the request body, and the response body
+    /// are never logged.
     pub async fn call(
         &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Value), String> {
+        let Some(token) = self.channel.ensure_token().await else {
+            return Ok((StatusCode::UNAUTHORIZED, Value::Null));
+        };
+        let (status, parsed) = self
+            .call_with_token(&token, method.clone(), path, body.clone())
+            .await?;
+        if status != StatusCode::UNAUTHORIZED {
+            return Ok((status, parsed));
+        }
+        // The token may have expired: re-derive once, unless a
+        // concurrent refresh already swapped it, and retry once.
+        let fresh = match self.channel.token() {
+            Some(current) if current != token => Some(current),
+            _ => match self.channel.derive().await {
+                Ok(()) => self.channel.token(),
+                Err(err) => {
+                    log(&format!("web credential re-derivation failed: {err}"));
+                    None
+                }
+            },
+        };
+        match fresh {
+            Some(fresh) => self.call_with_token(&fresh, method, path, body).await,
+            None => Ok((status, parsed)),
+        }
+    }
+
+    /// One request with an explicit token.
+    async fn call_with_token(
+        &self,
+        token: &str,
         method: Method,
         path: &str,
         body: Option<Value>,
@@ -126,7 +158,7 @@ impl WebClient {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
-            .header("Authorization", format!("Bearer {}", self.token));
+            .header("Authorization", format!("Bearer {token}"));
         if body.is_some() {
             request = request.header("Content-Type", "application/json");
         }
@@ -305,7 +337,7 @@ mod tests {
     }
 
     fn client_for(base: &str) -> WebClient {
-        WebClient::new(base, TEST_TOKEN).unwrap()
+        WebClient::new(base, WebChannel::for_test(base, TEST_TOKEN, Some("vm-1"))).unwrap()
     }
 
     fn recorded(requests: &Arc<Mutex<Vec<RecordedRequest>>>) -> RecordedRequest {
@@ -413,6 +445,64 @@ mod tests {
         assert_eq!(recorded(&requests).method, "POST");
     }
 
+    #[tokio::test]
+    async fn unauthorized_rederives_and_retries_once() {
+        // The first mark_seen answers 401 (expired token); the
+        // client re-derives through the fake derivation routes
+        // and retries with the fresh token.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_calls = Arc::new(Mutex::new(0usize));
+        let counter = seen_calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let counter = counter.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let _ = req.into_body().collect().await;
+                            let (status, body) = match path.as_str() {
+                                "/api/auth/check" => {
+                                    (StatusCode::OK, json!({"access_token": "access-1"}))
+                                }
+                                "/api/session" => (StatusCode::OK, json!({"vm_id": "vm-1"})),
+                                "/api/hatch/token" => {
+                                    (StatusCode::OK, json!({"token": "fresh-token"}))
+                                }
+                                _ => {
+                                    let mut n = counter.lock().unwrap();
+                                    *n += 1;
+                                    if *n == 1 {
+                                        (StatusCode::UNAUTHORIZED, json!({"error": "expired"}))
+                                    } else {
+                                        (StatusCode::OK, json!({"ok": true}))
+                                    }
+                                }
+                            };
+                            let response = hyper::Response::builder()
+                                .status(status)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                                .unwrap();
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, service).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+        let client = client_for(&base);
+        assert!(client.mark_seen(THREAD_ID).await.unwrap());
+        assert_eq!(*seen_calls.lock().unwrap(), 2);
+    }
+
     #[test]
     fn status_line_never_carries_token() {
         assert_eq!(
@@ -433,31 +523,31 @@ mod tests {
 
     #[test]
     fn debug_never_carries_token() {
-        let client = WebClient::new("https://example.test", TEST_TOKEN).unwrap();
+        let channel = WebChannel::for_test("https://example.test", TEST_TOKEN, Some("vm-1"));
+        let client = WebClient::new("https://example.test", channel).unwrap();
         assert!(!format!("{client:?}").contains(TEST_TOKEN));
     }
 
     #[test]
     fn new_rejects_bad_base() {
-        assert!(WebClient::new("http://[::1", TEST_TOKEN).is_err());
+        let channel = WebChannel::for_test("https://example.test", TEST_TOKEN, Some("vm-1"));
+        assert!(WebClient::new("http://[::1", channel).is_err());
     }
 
     #[test]
-    fn from_config_follows_web_token() {
+    fn from_config_builds_on_channel() {
         let mut config = Config::test_default();
-        config.web_token = None;
-        assert!(WebClient::from_config(&config).is_none());
-        config.web_token = Some(TEST_TOKEN.to_string());
         config.web_api_base = "http://127.0.0.1:9".to_string();
-        assert!(WebClient::from_config(&config).is_some());
+        let channel = WebChannel::for_test("https://example.test", TEST_TOKEN, Some("vm-1"));
+        assert!(WebClient::from_config(&config, channel).is_some());
     }
 
     #[test]
     fn from_config_with_bad_base_returns_none() {
         let mut config = Config::test_default();
-        config.web_token = Some(TEST_TOKEN.to_string());
         config.web_api_base = "http://[::1".to_string();
-        assert!(WebClient::from_config(&config).is_none());
+        let channel = WebChannel::for_test("https://example.test", TEST_TOKEN, Some("vm-1"));
+        assert!(WebClient::from_config(&config, channel).is_none());
     }
 
     #[test]

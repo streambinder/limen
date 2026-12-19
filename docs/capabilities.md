@@ -84,7 +84,7 @@ marked "not wired" are not working yet.
 Without a web credential the shim behaves as before: chat works
 through the gadget channel, and a disconnect only stops the wait
 and drops the subscription. Without a gadget credential the shim
-starts when a web token is configured, but completions have no
+starts when a web cookie is configured, but completions have no
 channel. With neither credential the shim refuses to start.
 
 The main session has no thread ID the shim can address, so a
@@ -92,10 +92,10 @@ disconnect in the main session never cancels the turn, even with
 a web credential configured. The cancel is best-effort and
 fire-and-forget: a failure never delays the disconnect handling.
 
-Open confirmations: the `chat.cancel` body, the `fetch_vms`
-call with the web credential, the image item of `chat.stream`,
-and the TLS fingerprint of the Noise tunnel are not proven
-live. The live probe confirms or corrects them.
+Open confirmations: the `chat.cancel` body, the image item of
+`chat.stream`, and the TLS fingerprint of the Noise tunnel
+are not proven live. The live probe confirms or corrects
+them.
 
 ## Widget distillation
 
