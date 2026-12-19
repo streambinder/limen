@@ -13,10 +13,10 @@ use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -27,7 +27,7 @@ use crate::gadget::{Gadget, GadgetError, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, resolve_model};
-use crate::noise::NoiseClient;
+use crate::noise::{GATEWAY_NOISE_URL, NoiseClient};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::tools::{
@@ -35,7 +35,6 @@ use crate::tools::{
     tool_appendix, tools_active,
 };
 use crate::translator::StreamTranslator;
-use crate::web::WebClient;
 use crate::webcred::WebChannel;
 use crate::widgets::distill;
 
@@ -338,6 +337,18 @@ enum HybridOutcome {
     Aborted,
 }
 
+/// The coalescing window for tunnel marks: at most one
+/// tunnel connect per session per window, plus one trailing
+/// mark when turns complete inside the window.
+const MARK_WINDOW: Duration = Duration::from_secs(10);
+
+/// Per-session mark state: when the last mark sent, and
+/// whether a trailing mark is already scheduled.
+struct MarkWindow {
+    last: Instant,
+    trailing: bool,
+}
+
 /// The shim: configuration, gadget client, reply drop, and
 /// the web credential owner when a cookie is configured.
 pub struct Shim<G: Gadget, R: ReplyWait> {
@@ -345,6 +356,11 @@ pub struct Shim<G: Gadget, R: ReplyWait> {
     pub gadget: Arc<G>,
     pub replies: Arc<R>,
     pub web: Option<Arc<WebChannel>>,
+    /// The Noise gateway base; tests point it at a local fake.
+    pub noise_gateway_url: String,
+    /// The mark coalescing window; tests shorten it.
+    pub mark_window: Duration,
+    marks: Arc<Mutex<HashMap<String, MarkWindow>>>,
 }
 
 // Manual Clone: the derived one would demand G: Clone and R: Clone,
@@ -356,6 +372,9 @@ impl<G: Gadget, R: ReplyWait> Clone for Shim<G, R> {
             gadget: self.gadget.clone(),
             replies: self.replies.clone(),
             web: self.web.clone(),
+            noise_gateway_url: self.noise_gateway_url.clone(),
+            mark_window: self.mark_window,
+            marks: self.marks.clone(),
         }
     }
 }
@@ -377,6 +396,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             gadget,
             replies,
             web,
+            noise_gateway_url: GATEWAY_NOISE_URL.to_string(),
+            mark_window: MARK_WINDOW,
+            marks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -685,14 +707,19 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     }
 
     /// Mark a non-main session seen, best-effort and fire-and-forget.
-    /// With a web cookie configured, a detached task calls the web
-    /// channel (`POST /api/chat/{id}/seen`); without one, it sends
-    /// `{"op": "mark_seen"}` on the gadget socket. A failure
-    /// (notably a 403 when the credential lacks the scope) is logged
-    /// and never fails the turn. The main chat is never marked: it is
-    /// the user's direct chat with the Muse, and marking it seen
-    /// would clear unread messages they have not seen in the app.
-    /// The call never blocks the response: it runs on its own task.
+    /// With a web cookie configured, a detached task marks through
+    /// the Noise tunnel (`POST /api/chat/{id}/seen`; the route is
+    /// VM-local and plain HTTPS answers 404, cycle 006); without
+    /// one, it sends `{"op": "mark_seen"}` on the gadget socket.
+    /// Tunnel marks coalesce per session: the first mark of a
+    /// window sends at once, marks inside the window collapse
+    /// into one trailing mark, so connects stay bounded at
+    /// integration-test cadence. A failure (notably a 403 when
+    /// the credential lacks the scope) is logged and never fails
+    /// the turn. The main chat is never marked: it is the user's
+    /// direct chat with the Muse, and marking it seen would
+    /// clear unread messages they have not seen in the app. The
+    /// call never blocks the response: it runs on its own task.
     /// `SHIM_AUTO_MARK_READ=false` disables marking entirely: the
     /// gate sits here, before the channel choice, so the opt-out
     /// covers both channels and every completion path inherits it.
@@ -704,21 +731,46 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             return;
         };
         if let Some(channel) = self.web.clone() {
-            let config = self.config.clone();
-            tokio::spawn(async move {
-                match WebClient::from_config(&config, channel) {
-                    Some(client) => {
-                        if let Err(err) = client.mark_seen(&thread_id).await {
-                            log(&format!("mark_seen failed session={thread_id} error={err}"));
-                        }
-                    }
+            let now = Instant::now();
+            let trailing_delay = {
+                let mut marks = self.marks.lock().unwrap();
+                match marks.get_mut(&thread_id) {
                     None => {
-                        log(&format!(
-                            "mark_seen failed session={thread_id} error=web client unavailable"
-                        ));
+                        marks.insert(
+                            thread_id.clone(),
+                            MarkWindow {
+                                last: now,
+                                trailing: false,
+                            },
+                        );
+                        None
                     }
+                    Some(window) if now.duration_since(window.last) >= self.mark_window => {
+                        window.last = now;
+                        window.trailing = false;
+                        None
+                    }
+                    Some(window) if !window.trailing => {
+                        window.trailing = true;
+                        Some(window.last + self.mark_window - now)
+                    }
+                    Some(_) => return,
                 }
-            });
+            };
+            match trailing_delay {
+                None => self.spawn_mark(channel, thread_id),
+                Some(delay) => {
+                    let shim = self.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        if let Some(window) = shim.marks.lock().unwrap().get_mut(&thread_id) {
+                            window.last = Instant::now();
+                            window.trailing = false;
+                        }
+                        shim.spawn_mark(channel, thread_id);
+                    });
+                }
+            }
             return;
         }
         let gadget = self.gadget.clone();
@@ -750,6 +802,29 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
                 Err(err) => {
                     log(&format!("mark_seen failed session={thread_id} error={err}"));
+                }
+            }
+        });
+    }
+
+    /// Send one tunnel mark on a detached task. Every failure
+    /// is logged and ignored: the mark never fails the turn and
+    /// never falls back to the gadget op.
+    fn spawn_mark(&self, channel: Arc<WebChannel>, thread_id: String) {
+        let config = self.config.clone();
+        let gateway_url = self.noise_gateway_url.clone();
+        tokio::spawn(async move {
+            match NoiseClient::from_config(&config, channel) {
+                Some(client) => {
+                    let client = client.with_gateway_url(&gateway_url);
+                    if let Err(err) = client.mark_seen(&thread_id).await {
+                        log(&format!("mark_seen failed session={thread_id} error={err}"));
+                    }
+                }
+                None => {
+                    log(&format!(
+                        "mark_seen failed session={thread_id} error=web client unavailable"
+                    ));
                 }
             }
         });
@@ -1025,9 +1100,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             return;
         };
         let config = self.config.clone();
+        let gateway_url = self.noise_gateway_url.clone();
         tokio::spawn(async move {
             if let Some(client) = NoiseClient::from_config(&config, channel)
-                && let Err(err) = client.cancel_turn(&thread_id).await
+                && let Err(err) = client
+                    .with_gateway_url(&gateway_url)
+                    .cancel_turn(&thread_id)
+                    .await
             {
                 log(&format!("web cancel failed: {err}"));
             }
@@ -1423,6 +1502,7 @@ mod tests {
     use crate::config::Config;
     use crate::gadget::SocketItem;
     use crate::gadget::fake::{FakeGadget, io_error};
+    use crate::noise::tests::{RecordedNoiseRequest, json_responder, start_fake_noise};
     use crate::replies::fake::FakeReplyWait;
     use crate::server::bind_and_serve;
     use crate::test_utils::event;
@@ -1452,10 +1532,53 @@ mod tests {
         gadget: Arc<G>,
         replies: Arc<R>,
     ) -> TestServer<G, R> {
-        let shim = Shim::new(config, gadget, replies);
+        serve_shim(Shim::new(config, gadget, replies)).await
+    }
+
+    async fn serve_shim<G: Gadget + 'static, R: ReplyWait + 'static>(
+        shim: Shim<G, R>,
+    ) -> TestServer<G, R> {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         let port = bind_and_serve(shim.clone(), addr).await.unwrap().port();
         TestServer { port, shim }
+    }
+
+    /// A shim with a web cookie, the tunnel pointed at the
+    /// fake Noise server, and a short mark window.
+    fn shim_with_web_noise(
+        config: Config,
+        gadget: Arc<FakeGadget>,
+        gateway_url: &str,
+    ) -> Shim<FakeGadget, FakeReplyWait> {
+        let mut shim = Shim::new(config, gadget, Arc::new(FakeReplyWait::new()));
+        shim.noise_gateway_url = gateway_url.to_string();
+        shim.mark_window = Duration::from_millis(300);
+        shim
+    }
+
+    /// Wait up to `timeout` for the fake Noise server to
+    /// record at least `count` requests.
+    async fn wait_for_noise(
+        recorded: &Arc<Mutex<Vec<RecordedNoiseRequest>>>,
+        count: usize,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if recorded.lock().unwrap().len() >= count {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn turn_body(thread: &str) -> String {
+        format!(
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "wait_reply": false, "model": "muse/{thread}"}}"#
+        )
     }
 
     /// A raw HTTP/1.1 request over a plain socket, like the Python
@@ -2299,113 +2422,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_completion_marks_session_seen_via_web() {
-        // With a web cookie, the mark goes through the web
-        // channel with the derived token: the fake web gateway
-        // records the call, and no mark_seen op reaches the
-        // fake gadget.
-        let thread = "12345678-1234-1234-1234-1234567890ab";
+    async fn post_completion_marks_session_seen_via_tunnel() {
+        // With a web cookie, the mark rides the Noise tunnel:
+        // the fake Noise server records the seen exchange with
+        // no body, no seen call reaches the plain-HTTPS
+        // gateway, and no mark_seen op reaches the gadget.
+        let thread = THREAD_ID;
         let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
         let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
-        let (status, _, raw) =
-            post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget.clone(),
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, raw) = post(server.port, &turn_body(thread), &[]).await;
         assert_eq!(status, 200);
         assert_eq!(
             json_body(&raw)["choices"][0]["message"]["content"],
             "plain answer"
         );
-        assert!(
-            wait_for_path(
-                &requests,
-                &format!("/api/chat/{thread}/seen"),
-                Duration::from_secs(5)
-            )
-            .await
-        );
-        let recorded = requests.lock().unwrap();
-        let seen = recorded
-            .iter()
-            .find(|req| req.path == format!("/api/chat/{thread}/seen"))
-            .unwrap();
-        assert_eq!(seen.method, "POST");
-        assert_eq!(seen.authorization.as_deref(), Some("Bearer test-web-token"));
-        assert!(
-            no_mark_seen(&gadget),
-            "web mark_seen must not reach the gadget"
-        );
-    }
-
-    #[tokio::test]
-    async fn post_completion_mark_seen_web_failure_is_ignored() {
-        // A failing web mark_seen never fails the turn, and no
-        // mark_seen op falls back to the gadget.
-        let thread = "12345678-1234-1234-1234-1234567890ab";
-        let (base, requests) = start_fake_web_gateway(500, b"{\"error\": \"boom\"}".to_vec()).await;
-        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
-        let (status, _, _) =
-            post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
-        assert_eq!(status, 200);
-        assert!(
-            wait_for_path(
-                &requests,
-                &format!("/api/chat/{thread}/seen"),
-                Duration::from_secs(5)
-            )
-            .await
-        );
-        assert!(
-            no_mark_seen(&gadget),
-            "web mark_seen must not reach the gadget"
-        );
-    }
-
-    #[tokio::test]
-    async fn post_completion_mark_seen_web_miss_is_ignored() {
-        // A 403 from the web channel is a best-effort miss: the
-        // turn still goes out, and no mark_seen op falls back to
-        // the gadget.
-        let thread = "12345678-1234-1234-1234-1234567890ab";
-        let (base, requests) =
-            start_fake_web_gateway(403, b"{\"error\": \"no scope\"}".to_vec()).await;
-        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
-        let (status, _, _) =
-            post_plain_turn_with_config(gadget.clone(), config_with_web(&base), thread).await;
-        assert_eq!(status, 200);
-        assert!(
-            wait_for_path(
-                &requests,
-                &format!("/api/chat/{thread}/seen"),
-                Duration::from_secs(5)
-            )
-            .await
-        );
-        assert!(
-            no_mark_seen(&gadget),
-            "web mark_seen must not reach the gadget"
-        );
-    }
-
-    #[tokio::test]
-    async fn post_completion_skips_mark_seen_for_main_via_web() {
-        // The main chat is never marked, even with a web
-        // cookie: derivation calls happen, but no mark call
-        // and no gadget op.
-        let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
-        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
-        let (status, _, _) = completion_case_with_config(
-            gadget.clone(),
-            config_with_web(&base),
-            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
-        )
-        .await;
-        assert_eq!(status, 200);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(wait_for_noise(&recorded, 1, Duration::from_secs(5)).await);
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.verb, "POST");
+        assert_eq!(request.path, format!("/api/chat/{thread}/seen"));
+        assert_eq!(request.body, Value::Null);
         assert!(
             requests
                 .lock()
                 .unwrap()
                 .iter()
                 .all(|req| !req.path.contains("/seen")),
+            "no plain-HTTPS seen call"
+        );
+        assert!(
+            no_mark_seen(&gadget),
+            "tunnel mark_seen must not reach the gadget"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_tunnel_failure_is_ignored() {
+        // A failing tunnel mark never fails the turn, and no
+        // mark_seen op falls back to the gadget.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(500, json!({"error": "boom"}))).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget.clone(),
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, _) = post(server.port, &turn_body(THREAD_ID), &[]).await;
+        assert_eq!(status, 200);
+        assert!(wait_for_noise(&recorded, 1, Duration::from_secs(5)).await);
+        assert!(
+            no_mark_seen(&gadget),
+            "tunnel mark_seen must not reach the gadget"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_completion_mark_seen_tunnel_miss_is_ignored() {
+        // A 403 from the tunnel exchange is a best-effort
+        // miss: the turn still goes out, and no mark_seen op
+        // falls back to the gadget.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(403, json!({"error": "no scope"}))).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget.clone(),
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, _) = post(server.port, &turn_body(THREAD_ID), &[]).await;
+        assert_eq!(status, 200);
+        assert!(wait_for_noise(&recorded, 1, Duration::from_secs(5)).await);
+        assert!(
+            no_mark_seen(&gadget),
+            "tunnel mark_seen must not reach the gadget"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_completion_skips_mark_seen_for_main_via_web() {
+        // The main chat is never marked, even with a web
+        // cookie: no tunnel opens and no gadget op is sent.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget.clone(),
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            recorded.lock().unwrap().is_empty(),
             "main chat must not be marked seen"
         );
         assert!(no_mark_seen(&gadget), "main chat must not be marked seen");
@@ -2415,7 +2543,7 @@ mod tests {
     async fn post_completion_mark_seen_web_client_build_failure_is_ignored() {
         // A web cookie with an unusable base never fails the turn,
         // and no mark_seen op falls back to the gadget.
-        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let thread = THREAD_ID;
         let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
         let config = Config {
             api_keys: vec![],
@@ -2428,7 +2556,74 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             no_mark_seen(&gadget),
-            "web mark_seen must not reach the gadget"
+            "tunnel mark_seen must not reach the gadget"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_seen_burst_coalesces_per_session() {
+        // Three turns in one session inside the window: the
+        // first mark sends at once, the rest collapse into
+        // one trailing mark. Two tunnel connects, not three.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget,
+            &gateway_url,
+        ))
+        .await;
+        for _ in 0..3 {
+            let (status, _, _) = post(server.port, &turn_body(THREAD_ID), &[]).await;
+            assert_eq!(status, 200);
+        }
+        assert!(wait_for_noise(&recorded, 2, Duration::from_secs(5)).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mark_seen_sessions_coalesce_independently() {
+        // A second session marks at once even while the first
+        // session sits in its window; the first session still
+        // gets its trailing mark.
+        let other = "87654321-4321-4321-4321-ba0987654321";
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget,
+            &gateway_url,
+        ))
+        .await;
+        for thread in [THREAD_ID, other, THREAD_ID] {
+            let (status, _, _) = post(server.port, &turn_body(thread), &[]).await;
+            assert_eq!(status, 200);
+        }
+        assert!(wait_for_noise(&recorded, 3, Duration::from_secs(5)).await);
+        let paths: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|req| req.path.clone())
+            .collect();
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == &format!("/api/chat/{THREAD_ID}/seen"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == &format!("/api/chat/{other}/seen"))
+                .count(),
+            1
         );
     }
 
@@ -2565,16 +2760,17 @@ mod tests {
     #[tokio::test]
     async fn post_completion_auto_mark_read_off_skips_web_mark() {
         // The opt-out covers the web channel too: derivation may
-        // run, but no seen call leaves the shim and no gadget op
-        // is sent either.
-        let thread = "12345678-1234-1234-1234-1234567890ab";
-        let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        // run, but no tunnel opens and no gadget op is sent.
+        let (base, _) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
         let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
         let config = Config {
             auto_mark_read: false,
             ..config_with_web(&base)
         };
-        let (status, _, raw) = post_plain_turn_with_config(gadget.clone(), config, thread).await;
+        let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
+        let (status, _, raw) = post(server.port, &turn_body(THREAD_ID), &[]).await;
         assert_eq!(status, 200);
         assert_eq!(
             json_body(&raw)["choices"][0]["message"]["content"],
@@ -2582,12 +2778,8 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(
-            requests
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|req| !req.path.contains("/seen")),
-            "opt-out must not mark seen on the web channel"
+            recorded.lock().unwrap().is_empty(),
+            "opt-out must not open the tunnel"
         );
         assert!(
             no_mark_seen(&gadget),
@@ -3967,13 +4159,12 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    /// One recorded request to the fake web gateway: method,
-    /// path, and `Authorization` header.
+    /// One recorded request to the fake web gateway: method
+    /// and path.
     #[derive(Debug)]
     struct FakeWebRequest {
         method: String,
         path: String,
-        authorization: Option<String>,
     }
 
     /// A minimal fake web gateway: it records every request and
@@ -4018,19 +4209,9 @@ mod tests {
                             Some((parts.next()?, parts.next()?))
                         })
                         .unwrap_or(("", ""));
-                    let authorization = text.lines().find_map(|line| {
-                        line.split_once(':').and_then(|(key, value)| {
-                            if key.trim().eq_ignore_ascii_case("authorization") {
-                                Some(value.trim().to_string())
-                            } else {
-                                None
-                            }
-                        })
-                    });
                     recorded.lock().unwrap().push(FakeWebRequest {
                         method: method.to_string(),
                         path: path.to_string(),
-                        authorization,
                     });
                     // The cookie derivation routes always
                     // answer, so the credential derives; every
@@ -4122,25 +4303,6 @@ mod tests {
         let deadline = Instant::now() + timeout;
         loop {
             if requests.lock().unwrap().len() >= count {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    /// Wait up to `timeout` for the fake gateway to record a
-    /// request for `path`; false when the wait runs out.
-    async fn wait_for_path(
-        requests: &Arc<Mutex<Vec<FakeWebRequest>>>,
-        path: &str,
-        timeout: Duration,
-    ) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if requests.lock().unwrap().iter().any(|req| req.path == path) {
                 return true;
             }
             if Instant::now() >= deadline {

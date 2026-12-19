@@ -1,7 +1,12 @@
 //! Plain-HTTPS web client (tier 1 of the web channel).
 //!
 //! The client talks to the plain-HTTPS gateway at the configured
-//! base. The credential is the derived web token, read from the
+//! base. Cycle 006 proved live that the gateway does not serve
+//! the VM-local chat routes: the seen route answers 404 there,
+//! so marking rides the Noise tunnel (see `noise`). The one
+//! operation left here, `history`, feeds the reply poll of the
+//! unwired web chat path and shares the same transport defect;
+//! it stays only until that path routes through the tunnel. The credential is the derived web token, read from the
 //! shared cell at call time so a refresh swaps it without a
 //! restart. Every operation is best-effort: a 401 or 403 means
 //! the credential lacks the scope and returns a miss, never an
@@ -13,7 +18,7 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, Uri};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fmt;
 use std::sync::Arc;
 
@@ -191,44 +196,13 @@ impl WebClient {
         Ok((status, parsed))
     }
 
-    /// Mark a thread seen through the web channel. Returns `true`
-    /// when the call succeeded, `false` when the credential lacks
-    /// the scope (401/403). Any other failure is an error.
-    pub async fn mark_seen(&self, thread_id: &str) -> Result<bool, String> {
-        let (status, _) = self
-            .call(
-                Method::POST,
-                &format!("/api/chat/{thread_id}/seen"),
-                Some(json!({"thread_id": thread_id})),
-            )
-            .await?;
-        log(&status_line("mark_seen", status));
-        if is_miss(status) {
-            return Ok(false);
-        }
-        if !status.is_success() {
-            return Err(format!("web mark_seen failed with status {status}"));
-        }
-        Ok(true)
-    }
-
-    /// List the sessions through the web channel. Returns `None`
-    /// when the credential lacks the scope (401/403).
-    pub async fn sessions_list(&self) -> Result<Option<Value>, String> {
-        let (status, body) = self.call(Method::GET, "/api/session/list", None).await?;
-        log(&status_line("sessions_list", status));
-        if is_miss(status) {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(format!("web sessions_list failed with status {status}"));
-        }
-        Ok(Some(body))
-    }
-
     /// Fetch the history of a thread through the web channel: the
-    /// poll primitive for the web-only chat path. Returns `None`
-    /// when the credential lacks the scope (401/403).
+    /// poll primitive for the web-only chat path, which no
+    /// endpoint wires today. The plain-HTTPS transport is broken
+    /// for this VM-local route (404 live, cycle 006); the method
+    /// stays for the poll until the path routes through the
+    /// tunnel. Returns `None` when the credential lacks the
+    /// scope (401/403).
     pub async fn history(&self, thread_id: &str) -> Result<Option<Value>, String> {
         let (status, body) = self
             .call(
@@ -254,6 +228,7 @@ mod tests {
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
+    use serde_json::json;
     use std::convert::Infallible;
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
@@ -345,34 +320,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mark_seen_sends_post_with_bearer_and_body() {
-        let (base, requests) = start_fake_web(StatusCode::OK, json!({"ok": true})).await;
-        let client = client_for(&base);
-        assert!(client.mark_seen(THREAD_ID).await.unwrap());
-        let request = recorded(&requests);
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, format!("/api/chat/{THREAD_ID}/seen"));
-        assert_eq!(request.authorization, Some(format!("Bearer {TEST_TOKEN}")));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&request.body).unwrap(),
-            json!({"thread_id": THREAD_ID})
-        );
-    }
-
-    #[tokio::test]
-    async fn sessions_list_sends_get_with_bearer() {
-        let (base, requests) = start_fake_web(StatusCode::OK, json!({"sessions": []})).await;
-        let client = client_for(&base);
-        let list = client.sessions_list().await.unwrap();
-        assert_eq!(list, Some(json!({"sessions": []})));
-        let request = recorded(&requests);
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.path, "/api/session/list");
-        assert_eq!(request.authorization, Some(format!("Bearer {TEST_TOKEN}")));
-        assert!(request.body.is_empty());
-    }
-
-    #[tokio::test]
     async fn history_sends_get_with_thread_id() {
         let (base, requests) = start_fake_web(StatusCode::OK, json!({"messages": []})).await;
         let client = client_for(&base);
@@ -382,14 +329,13 @@ mod tests {
         assert_eq!(request.method, "GET");
         assert_eq!(request.path, format!("/chat/history?thread_id={THREAD_ID}"));
         assert_eq!(request.authorization, Some(format!("Bearer {TEST_TOKEN}")));
+        assert!(request.body.is_empty());
     }
 
     #[tokio::test]
     async fn forbidden_returns_miss_not_error() {
         let (base, _) = start_fake_web(StatusCode::FORBIDDEN, json!({"error": "no scope"})).await;
         let client = client_for(&base);
-        assert!(!client.mark_seen(THREAD_ID).await.unwrap());
-        assert_eq!(client.sessions_list().await.unwrap(), None);
         assert_eq!(client.history(THREAD_ID).await.unwrap(), None);
     }
 
@@ -398,8 +344,6 @@ mod tests {
         let (base, _) =
             start_fake_web(StatusCode::UNAUTHORIZED, json!({"error": "no scope"})).await;
         let client = client_for(&base);
-        assert!(!client.mark_seen(THREAD_ID).await.unwrap());
-        assert_eq!(client.sessions_list().await.unwrap(), None);
         assert_eq!(client.history(THREAD_ID).await.unwrap(), None);
     }
 
@@ -408,8 +352,6 @@ mod tests {
         let (base, _) =
             start_fake_web(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "boom"})).await;
         let client = client_for(&base);
-        assert!(client.mark_seen(THREAD_ID).await.is_err());
-        assert!(client.sessions_list().await.is_err());
         assert!(client.history(THREAD_ID).await.is_err());
     }
 
@@ -418,11 +360,10 @@ mod tests {
         let client = client_for("http://127.0.0.1:9");
         assert!(
             client
-                .call(Method::GET, "/api/session/list", None)
+                .call(Method::GET, "/chat/history", None)
                 .await
                 .is_err()
         );
-        assert!(client.mark_seen(THREAD_ID).await.is_err());
     }
 
     #[tokio::test]
@@ -431,7 +372,7 @@ mod tests {
         let client = client_for(&base);
         assert!(
             client
-                .call(Method::GET, "/api/session/list", None)
+                .call(Method::GET, "/chat/history", None)
                 .await
                 .is_err()
         );
@@ -441,15 +382,15 @@ mod tests {
     async fn clone_shares_client() {
         let (base, requests) = start_fake_web(StatusCode::OK, json!({"ok": true})).await;
         let client = client_for(&base).clone();
-        assert!(client.mark_seen(THREAD_ID).await.unwrap());
-        assert_eq!(recorded(&requests).method, "POST");
+        assert!(client.history(THREAD_ID).await.unwrap().is_some());
+        assert_eq!(recorded(&requests).method, "GET");
     }
 
     #[tokio::test]
     async fn unauthorized_rederives_and_retries_once() {
-        // The first mark_seen answers 401 (expired token); the
-        // client re-derives through the fake derivation routes
-        // and retries with the fresh token.
+        // The first history call answers 401 (expired token);
+        // the client re-derives through the fake derivation
+        // routes and retries with the fresh token.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen_calls = Arc::new(Mutex::new(0usize));
@@ -499,22 +440,22 @@ mod tests {
         });
         let base = format!("http://{addr}");
         let client = client_for(&base);
-        assert!(client.mark_seen(THREAD_ID).await.unwrap());
+        assert!(client.history(THREAD_ID).await.unwrap().is_some());
         assert_eq!(*seen_calls.lock().unwrap(), 2);
     }
 
     #[test]
     fn status_line_never_carries_token() {
         assert_eq!(
-            status_line("mark_seen", StatusCode::OK),
-            "web mark_seen status=200 OK"
+            status_line("history", StatusCode::OK),
+            "web history status=200 OK"
         );
         assert_eq!(
-            status_line("sessions_list", StatusCode::FORBIDDEN),
-            "web sessions_list status=403 Forbidden"
+            status_line("history", StatusCode::FORBIDDEN),
+            "web history status=403 Forbidden"
         );
         for line in [
-            status_line("mark_seen", StatusCode::OK),
+            status_line("history", StatusCode::OK),
             status_line("history", StatusCode::UNAUTHORIZED),
         ] {
             assert!(!line.contains(TEST_TOKEN));

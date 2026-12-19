@@ -10,7 +10,10 @@
 //! below come from the `desc0.bin` / `desc1.bin` descriptors
 //! shipped with that gateway. The chat routes ride the tunnel:
 //! `chat.stream` and `chat.cancel` carry `noiseOnly: true` in
-//! `routes.json`, so plain HTTPS cannot carry them.
+//! `routes.json`, so plain HTTPS cannot carry them. The seen
+//! route (`POST /api/chat/{id}/seen`) is VM-local the same
+//! way: the plain-HTTPS gateway answers 404 for it, proven
+//! live in cycle 006, so `mark_seen` rides the tunnel too.
 //!
 //! The reply to a turn is collected by polling `chat.history`
 //! through the plain-HTTPS client (`WebClient::history`), the
@@ -884,10 +887,52 @@ impl NoiseClient {
             Err(err) => Err(err),
         }
     }
+
+    /// Mark a thread seen through `chat.mark_seen` over the
+    /// tunnel. The exchange carries no body, mirroring the
+    /// reference client. A 401 or 403, on the upgrade or on
+    /// the exchange, is a best-effort miss and returns
+    /// `false`, never an error. Any other failure is an
+    /// error. The outcome logs one line with the operation,
+    /// the channel, and the status: the journal line is the
+    /// live verdict of the route.
+    pub async fn mark_seen(&self, thread_id: &str) -> Result<bool, String> {
+        let mut tunnel = match self.connect().await {
+            Ok(tunnel) => tunnel,
+            Err(TunnelFailure::Denied) => {
+                log("noise mark_seen status=denied");
+                return Ok(false);
+            }
+            Err(TunnelFailure::Failed(err)) => return Err(err),
+        };
+        let outcome = tunnel
+            .exchange(
+                "POST",
+                &format!("/api/chat/{thread_id}/seen"),
+                None,
+                self.exchange_timeout,
+            )
+            .await;
+        tunnel.close().await;
+        match outcome {
+            Ok(ExchangeOutcome::Completed(status)) => {
+                log(&format!("noise mark_seen status={status}"));
+                if is_scope_denied(status) {
+                    return Ok(false);
+                }
+                if !(200..300).contains(&status) {
+                    return Err(format!("web chat.mark_seen failed with status {status}"));
+                }
+                Ok(true)
+            }
+            Ok(ExchangeOutcome::TimedOut) => Err("web chat.mark_seen timed out".to_string()),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
     use hyper::StatusCode;
@@ -908,10 +953,11 @@ mod tests {
 
     /// One scripted Noise answer: the verb, the path, and the
     /// parsed JSON body give the frames the fake sends back.
-    type NoiseResponder = Arc<dyn Fn(&str, &str, &Value) -> Vec<FakeFrame> + Send + Sync>;
+    pub(crate) type NoiseResponder =
+        Arc<dyn Fn(&str, &str, &Value) -> Vec<FakeFrame> + Send + Sync>;
 
     /// One frame the fake Noise server sends back.
-    enum FakeFrame {
+    pub(crate) enum FakeFrame {
         /// A response head with the status, the body, and its
         /// `end_body` flag.
         Response(u16, Vec<u8>, bool),
@@ -1159,10 +1205,10 @@ mod tests {
     // -- fake Noise server ---------------------------------------------------
 
     #[derive(Debug, Clone)]
-    struct RecordedNoiseRequest {
-        verb: String,
-        path: String,
-        body: Value,
+    pub(crate) struct RecordedNoiseRequest {
+        pub(crate) verb: String,
+        pub(crate) path: String,
+        pub(crate) body: Value,
     }
 
     /// Serve one Noise tunnel on a local port, as a `snow`
@@ -1170,7 +1216,7 @@ mod tests {
     /// responder closure answers with a status and a JSON
     /// body. Large responses are split across transport
     /// frames, so the client reassembly runs.
-    async fn start_fake_noise(
+    pub(crate) async fn start_fake_noise(
         respond: NoiseResponder,
     ) -> (String, Arc<Mutex<Vec<RecordedNoiseRequest>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1178,171 +1224,182 @@ mod tests {
         let recorded: Arc<Mutex<Vec<RecordedNoiseRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded_task = recorded.clone();
         tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
-                return;
-            };
-            let params: NoiseParams = NOISE_PATTERN.parse().unwrap();
-            let keypair = Builder::new(params.clone()).generate_keypair().unwrap();
-            let mut handshake = Builder::new(params)
-                .local_private_key(&keypair.private)
-                .unwrap()
-                .build_responder()
-                .unwrap();
-            let Some(Ok(tungstenite::Message::Binary(first))) = ws.next().await else {
-                return;
-            };
-            let mut buf = vec![0u8; 2048];
-            if handshake.read_message(&first, &mut buf).is_err() {
-                return;
-            }
-            let Ok(len) = handshake.write_message(b"", &mut buf) else {
-                return;
-            };
-            if ws
-                .send(tungstenite::Message::Binary(Bytes::copy_from_slice(
-                    &buf[..len],
-                )))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let Some(Ok(tungstenite::Message::Binary(third))) = ws.next().await else {
-                return;
-            };
-            if handshake.read_message(&third, &mut buf).is_err() {
-                return;
-            }
-            let Ok(mut noise) = handshake.into_transport_mode() else {
-                return;
-            };
-            let mut chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
             loop {
-                let Some(Ok(message)) = ws.next().await else {
+                let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                let tungstenite::Message::Binary(data) = message else {
-                    continue;
-                };
-                let mut plain = vec![0u8; 65_535];
-                let Ok(len) = noise.read_message(&data, &mut plain) else {
-                    return;
-                };
-                let Ok(frame) = NoiseTransportFrame::decode(&plain[..len]) else {
-                    return;
-                };
-                let total = frame.total_chunks.max(1);
-                let payload = if total == 1 {
-                    frame.payload
-                } else {
-                    let parts = chunks.entry(frame.chunk_id).or_default();
-                    parts.insert(frame.chunk_index, frame.payload);
-                    let Some(joined) = assemble_chunks(parts, total) else {
-                        continue;
+                let respond = respond.clone();
+                let recorded_task = recorded_task.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
                     };
-                    chunks.remove(&frame.chunk_id);
-                    joined
-                };
-                let Ok(request) = ServiceRequest::decode(payload.as_slice()) else {
-                    return;
-                };
-                let Ok(service_frame) = ServiceFrame::decode(request.payload.as_slice()) else {
-                    return;
-                };
-                let Some(service_frame::Kind::Request(app)) = service_frame.kind else {
-                    continue;
-                };
-                let body: Value = if app.body.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&app.body).unwrap_or(Value::Null)
-                };
-                recorded_task.lock().unwrap().push(RecordedNoiseRequest {
-                    verb: app.verb.clone(),
-                    path: app.path.clone(),
-                    body: body.clone(),
-                });
-                let frames = respond(&app.verb, &app.path, &body);
-                for frame in frames {
-                    if let FakeFrame::Ping = frame {
-                        let _ = ws.send(tungstenite::Message::Ping(Bytes::new())).await;
-                        continue;
+                    let params: NoiseParams = NOISE_PATTERN.parse().unwrap();
+                    let keypair = Builder::new(params.clone()).generate_keypair().unwrap();
+                    let mut handshake = Builder::new(params)
+                        .local_private_key(&keypair.private)
+                        .unwrap()
+                        .build_responder()
+                        .unwrap();
+                    let Some(Ok(tungstenite::Message::Binary(first))) = ws.next().await else {
+                        return;
+                    };
+                    let mut buf = vec![0u8; 2048];
+                    if handshake.read_message(&first, &mut buf).is_err() {
+                        return;
                     }
-                    let service_frame = match frame {
-                        FakeFrame::Response(status, body, end_body) => ServiceFrame {
-                            stream_id: service_frame.stream_id,
-                            kind: Some(service_frame::Kind::Response(ApplicationResponse {
-                                status: status as i32,
-                                headers: vec![],
-                                body,
-                                end_body,
-                            })),
-                        },
-                        FakeFrame::Chunk(data, end_body) => ServiceFrame {
-                            stream_id: service_frame.stream_id,
-                            kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
-                                data,
-                                end_body,
-                            })),
-                        },
-                        FakeFrame::Reset(code, reason) => ServiceFrame {
-                            stream_id: service_frame.stream_id,
-                            kind: Some(service_frame::Kind::Reset(Reset { code, reason })),
-                        },
-                        FakeFrame::ForeignResponse(status, body) => ServiceFrame {
-                            stream_id: service_frame.stream_id + 99,
-                            kind: Some(service_frame::Kind::Response(ApplicationResponse {
-                                status: status as i32,
-                                headers: vec![],
-                                body,
-                                end_body: true,
-                            })),
-                        },
-                        FakeFrame::Ping => unreachable!(),
+                    let Ok(len) = handshake.write_message(b"", &mut buf) else {
+                        return;
                     };
-                    let response = ServiceResponse {
-                        payload: service_frame.encode_to_vec(),
+                    if ws
+                        .send(tungstenite::Message::Binary(Bytes::copy_from_slice(
+                            &buf[..len],
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Some(Ok(tungstenite::Message::Binary(third))) = ws.next().await else {
+                        return;
                     };
-                    let raw = response.encode_to_vec();
-                    let chunk_id = Uuid::new_v4().as_u128() as i64;
-                    let slices: Vec<&[u8]> = if raw.is_empty() {
-                        vec![&[][..]]
-                    } else {
-                        raw.chunks(60_000).collect()
+                    if handshake.read_message(&third, &mut buf).is_err() {
+                        return;
+                    }
+                    let Ok(mut noise) = handshake.into_transport_mode() else {
+                        return;
                     };
-                    let total = slices.len() as u32;
-                    for (index, slice) in slices.iter().enumerate() {
-                        let transport = NoiseTransportFrame {
-                            chunk_id,
-                            chunk_index: index as u32,
-                            total_chunks: total,
-                            payload: slice.to_vec(),
-                        };
-                        let plain = transport.encode_to_vec();
-                        let mut out = vec![0u8; 65_535];
-                        let Ok(len) = noise.write_message(&plain, &mut out) else {
+                    let mut chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
+                    loop {
+                        let Some(Ok(message)) = ws.next().await else {
                             return;
                         };
-                        if ws
-                            .send(tungstenite::Message::Binary(Bytes::copy_from_slice(
-                                &out[..len],
-                            )))
-                            .await
-                            .is_err()
-                        {
+                        let tungstenite::Message::Binary(data) = message else {
+                            continue;
+                        };
+                        let mut plain = vec![0u8; 65_535];
+                        let Ok(len) = noise.read_message(&data, &mut plain) else {
                             return;
+                        };
+                        let Ok(frame) = NoiseTransportFrame::decode(&plain[..len]) else {
+                            return;
+                        };
+                        let total = frame.total_chunks.max(1);
+                        let payload = if total == 1 {
+                            frame.payload
+                        } else {
+                            let parts = chunks.entry(frame.chunk_id).or_default();
+                            parts.insert(frame.chunk_index, frame.payload);
+                            let Some(joined) = assemble_chunks(parts, total) else {
+                                continue;
+                            };
+                            chunks.remove(&frame.chunk_id);
+                            joined
+                        };
+                        let Ok(request) = ServiceRequest::decode(payload.as_slice()) else {
+                            return;
+                        };
+                        let Ok(service_frame) = ServiceFrame::decode(request.payload.as_slice())
+                        else {
+                            return;
+                        };
+                        let Some(service_frame::Kind::Request(app)) = service_frame.kind else {
+                            continue;
+                        };
+                        let body: Value = if app.body.is_empty() {
+                            Value::Null
+                        } else {
+                            serde_json::from_slice(&app.body).unwrap_or(Value::Null)
+                        };
+                        recorded_task.lock().unwrap().push(RecordedNoiseRequest {
+                            verb: app.verb.clone(),
+                            path: app.path.clone(),
+                            body: body.clone(),
+                        });
+                        let frames = respond(&app.verb, &app.path, &body);
+                        for frame in frames {
+                            if let FakeFrame::Ping = frame {
+                                let _ = ws.send(tungstenite::Message::Ping(Bytes::new())).await;
+                                continue;
+                            }
+                            let service_frame = match frame {
+                                FakeFrame::Response(status, body, end_body) => ServiceFrame {
+                                    stream_id: service_frame.stream_id,
+                                    kind: Some(service_frame::Kind::Response(
+                                        ApplicationResponse {
+                                            status: status as i32,
+                                            headers: vec![],
+                                            body,
+                                            end_body,
+                                        },
+                                    )),
+                                },
+                                FakeFrame::Chunk(data, end_body) => ServiceFrame {
+                                    stream_id: service_frame.stream_id,
+                                    kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
+                                        data,
+                                        end_body,
+                                    })),
+                                },
+                                FakeFrame::Reset(code, reason) => ServiceFrame {
+                                    stream_id: service_frame.stream_id,
+                                    kind: Some(service_frame::Kind::Reset(Reset { code, reason })),
+                                },
+                                FakeFrame::ForeignResponse(status, body) => ServiceFrame {
+                                    stream_id: service_frame.stream_id + 99,
+                                    kind: Some(service_frame::Kind::Response(
+                                        ApplicationResponse {
+                                            status: status as i32,
+                                            headers: vec![],
+                                            body,
+                                            end_body: true,
+                                        },
+                                    )),
+                                },
+                                FakeFrame::Ping => unreachable!(),
+                            };
+                            let response = ServiceResponse {
+                                payload: service_frame.encode_to_vec(),
+                            };
+                            let raw = response.encode_to_vec();
+                            let chunk_id = Uuid::new_v4().as_u128() as i64;
+                            let slices: Vec<&[u8]> = if raw.is_empty() {
+                                vec![&[][..]]
+                            } else {
+                                raw.chunks(60_000).collect()
+                            };
+                            let total = slices.len() as u32;
+                            for (index, slice) in slices.iter().enumerate() {
+                                let transport = NoiseTransportFrame {
+                                    chunk_id,
+                                    chunk_index: index as u32,
+                                    total_chunks: total,
+                                    payload: slice.to_vec(),
+                                };
+                                let plain = transport.encode_to_vec();
+                                let mut out = vec![0u8; 65_535];
+                                let Ok(len) = noise.write_message(&plain, &mut out) else {
+                                    return;
+                                };
+                                if ws
+                                    .send(tungstenite::Message::Binary(Bytes::copy_from_slice(
+                                        &out[..len],
+                                    )))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                         }
                     }
-                }
+                });
             }
         });
         (format!("ws://{addr}/v1/noise"), recorded)
     }
 
-    fn json_responder(status: u16, body: Value) -> NoiseResponder {
+    pub(crate) fn json_responder(status: u16, body: Value) -> NoiseResponder {
         let raw = serde_json::to_vec(&body).unwrap();
         Arc::new(move |_, _, _| vec![FakeFrame::Response(status, raw.clone(), true)])
     }
@@ -1447,6 +1504,72 @@ mod tests {
     async fn cancel_turn_closed_port_is_an_error() {
         let client = noise_client_for("http://127.0.0.1:9", "ws://127.0.0.1:9/v1/noise");
         assert!(client.cancel_turn(THREAD_ID).await.is_err());
+    }
+
+    // -- mark_seen -----------------------------------------------------------
+
+    #[tokio::test]
+    async fn mark_seen_sends_post_without_body() {
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
+        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        assert!(client.mark_seen(THREAD_ID).await.unwrap());
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.verb, "POST");
+        assert_eq!(request.path, format!("/api/chat/{THREAD_ID}/seen"));
+        assert_eq!(request.body, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn mark_seen_forbidden_is_a_miss_not_an_error() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(403, json!({"error": "no scope"}))).await;
+        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        assert!(!client.mark_seen(THREAD_ID).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mark_seen_unauthorized_is_a_miss_not_an_error() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(401, json!({"error": "no scope"}))).await;
+        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        assert!(!client.mark_seen(THREAD_ID).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mark_seen_other_status_is_an_error() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(404, json!({"error": "no route"}))).await;
+        let client = noise_client_for("http://127.0.0.1:9", &gateway_url);
+        assert!(client.mark_seen(THREAD_ID).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mark_seen_denied_upgrade_is_a_miss() {
+        let (base, _) = start_fake_http(fixed_http(
+            StatusCode::FORBIDDEN,
+            json!({"error": "no scope"}),
+        ))
+        .await;
+        let client = noise_client_for(
+            "http://127.0.0.1:9",
+            &format!("{}/v1/noise", base.replacen("http://", "ws://", 1)),
+        );
+        assert!(!client.mark_seen(THREAD_ID).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn mark_seen_closed_port_is_an_error() {
+        let client = noise_client_for("http://127.0.0.1:9", "ws://127.0.0.1:9/v1/noise");
+        assert!(client.mark_seen(THREAD_ID).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mark_seen_times_out_on_silent_tunnel() {
+        let (gateway_url, _) = start_fake_noise(silent_responder()).await;
+        let client = noise_client_for("http://127.0.0.1:9", &gateway_url)
+            .with_exchange_timeout(Duration::from_millis(200));
+        assert!(client.mark_seen(THREAD_ID).await.is_err());
     }
 
     // -- stream_turn ---------------------------------------------------------

@@ -77,7 +77,8 @@ cookie dies.
 
 With a cookie set, the shim cancels aborted turns in thread
 sessions through the web channel and marks sessions seen
-through it. Marking is on by default
+through its Noise tunnel (the seen route is VM-local; plain
+HTTPS answers 404 for it). Marking is on by default
 (`SHIM_AUTO_MARK_READ=true`): after each completed turn in
 a non-main session, the conversation stops showing as
 unread in the app. Set `SHIM_AUTO_MARK_READ=false` to
