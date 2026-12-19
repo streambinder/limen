@@ -1,3 +1,4 @@
+pub mod client;
 pub mod config;
 pub mod gadget;
 pub mod http;
@@ -10,7 +11,6 @@ pub mod replies;
 pub mod server;
 pub mod tools;
 pub mod translator;
-pub mod web;
 pub mod webcred;
 pub mod widgets;
 

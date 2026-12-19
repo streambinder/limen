@@ -106,14 +106,18 @@ state: each turn carries only the new tail of the conversation.
 
 The shim accepts a gadget credential, a web credential, or
 both. For each operation the shim uses the credential that
-applies best to that operation. Chat turns use the gadget
-credential: the gadget channel owns the wait path and the
-subscription. Operations outside the gadget scope use the web
+applies best to that operation. Operations route through a
+generic client over a web adapter and a gadget adapter.
+Each operation declares its adapters in order of power for
+that operation. The client degrades to the weaker adapter
+and fails only when every configured adapter fails.
+Operations outside the gadget scope use the web
 credential when the operator configures one. When a credential
 is absent, only the operations that need it degrade. Every
 other operation keeps working. This constraint replaces the
 former "No Web Credentials" rule; the replacement is recorded
-in decision 0003.
+in decision 0003. Decision 0006 records the generic-client
+amendment.
 
 ### Specification Cycle
 
@@ -187,4 +191,4 @@ review checks compliance with this constitution. A rule that proves
 wrong is amended through a recorded decision; the rule is never
 silently ignored.
 
-**Version**: 2.1.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-14
+**Version**: 2.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-19

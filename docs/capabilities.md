@@ -36,14 +36,19 @@ logs the lengths only. Status events (`agent.status`,
 `task.status`) are dropped by design. The client shows its own
 working indicator.
 
-Live deltas arrive only for turns in the primary session. See
-[Limitations](limitations.md#limitations). A streaming turn in a thread session
-gets no live deltas. The shim then falls back to the reply drop:
-it appends a note to the forwarded prompt that asks the agent to
-write its complete reply, verbatim, to
-`/workspace/replies/<correlation-id>.txt` on the gadget, and it
-waits for that file. When the file never arrives, the shim falls
-back to the receipt text.
+Live deltas arrive for every session when a web credential is
+configured: a thread session streams through a per-session web
+subscription, and the primary session streams through the gadget
+subscription. See [Routing](#routing). Without a web credential a
+thread turn gets no live deltas: the shim sends the turn with the
+wait field in a worker while it drains the subscription, and the
+wait text becomes the reply when no deltas arrive. The reply drop
+stays only as a last resort: the shim appends a note to the
+forwarded prompt that asks the agent to write its complete reply,
+verbatim, to `/workspace/replies/<correlation-id>.txt` on the
+gadget, and waits for that file when the wait yields nothing. Fake
+streaming (a typewriter rendering of a complete reply) is not used.
+Only real server tokens are streamed.
 
 When the Muse sends more than one reply in a turn, the shim joins
 them with an empty line into a single message. This holds for
@@ -52,53 +57,54 @@ non-streaming turns and for streaming turns alike.
 When the client disconnects mid-stream, the shim stops waiting and
 drops the subscription instead of holding the turn until the
 timeout. In a thread session with a web credential configured, the
-shim also cancels the turn through the web channel, so the turn
+shim also cancels the turn through the web adapter, so the turn
 does not keep running in the Muse. Without a web credential, or
 in the main session, the turn itself may still complete in the
 Muse: only the shim stops waiting for it. See
 [Routing](#routing).
 
-In progress: the fallback is changing. The streaming path will send
-the turn with the wait field in a worker thread while it drains the
-subscription. When deltas arrive, they stream live. When no deltas
-arrive, the wait text becomes the reply. The reply drop stays only
-as a last resort. The goal is best-effort streaming with a
-guaranteed final text. Fake streaming (a typewriter rendering of a
-complete reply) is not used. Only real server tokens are streamed.
-
 ## Routing
 
-Each operation names the credential that applies best to it. A
-missing credential degrades only the operations that need it: the
-rest keep working. The table states what this build does; rows
-marked "not wired" are not working yet.
+One generic client routes every operation over two adapters: the
+web adapter (cookie derivation and Noise tunnel) and the gadget
+adapter (local socket to the SDK service). Each operation declares
+its adapters in order of power for that operation. The client tries
+candidates in order, skips unconfigured adapters, and degrades to
+the weaker adapter: a completion without streaming is still a
+completion. The client fails an operation only when every
+configured adapter fails or none is configured. A fallback never
+happens after response bytes reached the client: a mid-stream
+failure ends the stream with an error. Every adapter failure logs
+one line with the operation, the adapter, and the cause.
 
-| Operation            | Gadget only                     | Web only                                              | Both                                          |
-| -------------------- | ------------------------------- | ----------------------------------------------------- | --------------------------------------------- |
-| Chat turn            | Gadget socket (wait, subscribe) | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
-| Mark seen            | Gadget socket op (403, ignored) | Noise tunnel `POST /api/chat/{id}/seen`               | Noise tunnel `POST /api/chat/{id}/seen`       |
-| Cancel on disconnect | Stop wait, drop subscription    | Web Noise `chat.cancel`, thread sessions only         | Web Noise `chat.cancel`, thread sessions only |
-| Session list         | Unavailable                     | Not wired; no working transport                       | Not wired; no working transport               |
-| Image turn           | Gadget socket (with image)      | Unavailable: chat is not wired to the web channel yet | Gadget socket                                 |
+| Operation            | Gadget only                      | Web only                                | Both                                          |
+| -------------------- | -------------------------------- | --------------------------------------- | --------------------------------------------- |
+| Turn send            | Gadget socket (wait, image)      | Web `chat.stream`, history poll reply   | Gadget socket, web on transport failure       |
+| Turn events          | Gadget subscription, main deltas | Web per-session subscription deltas     | Web subscription for threads, gadget for main |
+| History              | Unavailable                      | Web `chat.history` over the tunnel      | Web `chat.history` over the tunnel            |
+| Cancel on disconnect | Stop wait, drop subscription     | Web `chat.cancel`, thread sessions only | Web `chat.cancel`, thread sessions only       |
+| Mark seen            | Gadget socket op (403, ignored)  | Web seen route over the tunnel          | Web seen route over the tunnel                |
 
 Without a web credential the shim behaves as before: chat works
-through the gadget channel, and a disconnect only stops the wait
-and drops the subscription. Without a gadget credential the shim
-starts when a web cookie is configured, but completions have no
-channel. With neither credential the shim refuses to start.
+through the gadget adapter, thread turns answer through the wait
+path, and a disconnect only stops the wait and drops the
+subscription. Without a gadget credential a web cookie serves
+completions end-to-end: send, live events, and the history poll as
+the reply source of last resort. With neither credential the shim
+refuses to start. An image turn rides the send operation on either
+adapter.
 
 The main session has no thread ID the shim can address, so a
 disconnect in the main session never cancels the turn, even with
 a web credential configured. The cancel is best-effort and
 fire-and-forget: a failure never delays the disconnect handling.
 
-Open confirmations: the `chat.cancel` body, the image item of
-`chat.stream`, and the TLS fingerprint of the Noise tunnel
-are not proven live. The live probe confirms or corrects
-them. The seen route is VM-local: plain HTTPS answers 404
-for it (proven live, cycle 006), so the mark rides the
-tunnel like the cancel. The session list and the history
-poll share the plain-HTTPS defect and stay not wired.
+The `chat.cancel` body, the per-session subscription, and the
+tunnel history are proven live. The image item of `chat.stream`
+is not proven live. The seen route is VM-local: plain HTTPS
+answers 404 for it (proven live, cycle 006), so the mark rides
+the tunnel like the cancel. The models list comes from explicit
+operator configuration only; no session list call feeds it.
 
 ## Widget distillation
 
