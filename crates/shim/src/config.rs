@@ -65,6 +65,10 @@ pub struct Config {
     /// The state directory holding the persisted web cookie
     /// state beside the pairing data.
     pub state_dir: PathBuf,
+    /// Mark a non-main session seen after each completed turn.
+    /// `true` unless `SHIM_AUTO_MARK_READ=false`: the opt-out
+    /// covers both channels, web and gadget.
+    pub auto_mark_read: bool,
 }
 
 impl Default for Config {
@@ -88,6 +92,7 @@ impl Default for Config {
             web_cookie_base: DEFAULT_WEB_COOKIE_BASE.to_string(),
             vm_id: None,
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+            auto_mark_read: true,
         }
     }
 }
@@ -294,6 +299,21 @@ pub fn parse_vm_id(raw: &str) -> Option<String> {
     }
 }
 
+/// Parse `SHIM_AUTO_MARK_READ`: the boolean convention for
+/// `SHIM_*` variables. An empty value means the default
+/// `true`; `true` and `false` are the only accepted values,
+/// strict lowercase after trimming. Anything else fails
+/// startup with a named error: the parser never guesses, so a
+/// typo cannot silently mark against an intended opt-out or
+/// stop marking against an intended opt-in.
+pub fn parse_auto_mark_read(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "" | "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("SHIM_AUTO_MARK_READ={raw:?} is not true or false")),
+    }
+}
+
 impl Config {
     /// Read the configuration from the environment, like the Python
     /// shim's module-level `os.environ.get` calls.
@@ -340,6 +360,9 @@ impl Config {
                     .filter(|value| !value.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_STATE_DIR.to_string()),
             ),
+            auto_mark_read: parse_auto_mark_read(
+                &env::var("SHIM_AUTO_MARK_READ").unwrap_or_default(),
+            )?,
         })
     }
 
@@ -400,6 +423,7 @@ mod tests {
         assert_eq!(config.web_cookie_base, "https://muse.ai");
         assert!(config.vm_id.is_none());
         assert_eq!(config.state_dir, PathBuf::from("/var/lib/musegadget"));
+        assert!(config.auto_mark_read);
     }
 
     #[test]
@@ -450,6 +474,26 @@ mod tests {
         assert_eq!(parse_vm_id("  vm-1  "), Some("vm-1".to_string()));
         assert_eq!(parse_vm_id(""), None);
         assert_eq!(parse_vm_id("   "), None);
+    }
+
+    #[test]
+    fn parse_auto_mark_read_cases() {
+        // Unset and empty mean the default: marking stays on.
+        assert_eq!(parse_auto_mark_read(""), Ok(true));
+        assert_eq!(parse_auto_mark_read("   "), Ok(true));
+        assert_eq!(parse_auto_mark_read("true"), Ok(true));
+        assert_eq!(parse_auto_mark_read("  true  "), Ok(true));
+        assert_eq!(parse_auto_mark_read("false"), Ok(false));
+        assert_eq!(parse_auto_mark_read("  false  "), Ok(false));
+        // Anything else fails startup naming the variable:
+        // strict lowercase, no guessing at 1/0 or yes/no.
+        for raw in ["TRUE", "False", "1", "0", "yes", "no", "off"] {
+            let err = parse_auto_mark_read(raw).unwrap_err();
+            assert!(
+                err.contains("SHIM_AUTO_MARK_READ"),
+                "error must name the variable: {err}"
+            );
+        }
     }
 
     #[test]

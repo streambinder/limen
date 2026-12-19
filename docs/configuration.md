@@ -22,25 +22,26 @@ container health check tests for the gadget socket.
 
 ## Environment variables
 
-| Variable                | Default                           | Meaning                                                                                                         |
-| ----------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `MUSEGADGET_SOCKET`     | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                               |
-| `SHIM_PORT`             | `8001`                            | Port of the shim HTTP server                                                                                    |
-| `SHIM_TIMEOUT_S`        | `1800`                            | Socket timeout for one turn                                                                                     |
-| `SHIM_MODEL_ALIASES`    | (none)                            | Comma-separated extra Muse aliases for the same Muse; fallback when discovery fails                             |
-| `SHIM_SESSION_ALIASES`  | (none)                            | JSON object mapping a session name to a session UUID; see [Session aliases](capabilities.md#session-aliases)    |
-| `SHIM_SESSION_PROMPTS`  | (none)                            | JSON object mapping a session name to its custom prompt; see [Session aliases](capabilities.md#session-aliases) |
-| `SHIM_DISCOVERY_WAIT_S` | `60`                              | Seconds to wait for the service at startup while learning the Muse name                                         |
-| `SHIM_REPLIES_DIR`      | `/workspace/replies`              | Reply drop directory                                                                                            |
-| `SHIM_REPLY_WAIT_S`     | `600`                             | Seconds to wait for a reply                                                                                     |
-| `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys, each optionally scoped                                                                |
-| `SHIM_WEB_COOKIE`       | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; empty means absent                           |
-| `SHIM_WEB_API_BASE`     | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                    |
-| `SHIM_WEB_COOKIE_BASE`  | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                 |
-| `SHIM_VM_ID`            | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                               |
-| `MUSEGADGET_SDK_TOKEN`  | (none)                            | SDK token, written to the state directory at start                                                              |
-| `MUSEGADGET_STATE_DIR`  | `/var/lib/musegadget`             | State directory                                                                                                 |
-| `MUSEGADGET_RUN_AS`     | `gadget`                          | Account that runs gadget commands                                                                               |
+| Variable                | Default                           | Meaning                                                                                                                  |
+| ----------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `MUSEGADGET_SOCKET`     | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
+| `SHIM_PORT`             | `8001`                            | Port of the shim HTTP server                                                                                             |
+| `SHIM_TIMEOUT_S`        | `1800`                            | Socket timeout for one turn                                                                                              |
+| `SHIM_MODEL_ALIASES`    | (none)                            | Comma-separated extra Muse aliases for the same Muse; fallback when discovery fails                                      |
+| `SHIM_SESSION_ALIASES`  | (none)                            | JSON object mapping a session name to a session UUID; see [Session aliases](capabilities.md#session-aliases)             |
+| `SHIM_SESSION_PROMPTS`  | (none)                            | JSON object mapping a session name to its custom prompt; see [Session aliases](capabilities.md#session-aliases)          |
+| `SHIM_DISCOVERY_WAIT_S` | `60`                              | Seconds to wait for the service at startup while learning the Muse name                                                  |
+| `SHIM_REPLIES_DIR`      | `/workspace/replies`              | Reply drop directory                                                                                                     |
+| `SHIM_REPLY_WAIT_S`     | `600`                             | Seconds to wait for a reply                                                                                              |
+| `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
+| `SHIM_WEB_COOKIE`       | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
+| `SHIM_AUTO_MARK_READ`   | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
+| `SHIM_WEB_API_BASE`     | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
+| `SHIM_WEB_COOKIE_BASE`  | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
+| `SHIM_VM_ID`            | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
+| `MUSEGADGET_SDK_TOKEN`  | (none)                            | SDK token, written to the state directory at start                                                                       |
+| `MUSEGADGET_STATE_DIR`  | `/var/lib/musegadget`             | State directory                                                                                                          |
+| `MUSEGADGET_RUN_AS`     | `gadget`                          | Account that runs gadget commands                                                                                        |
 
 With no `SHIM_API_KEYS` set, the shim is open. Use that mode on
 trusted networks only. With keys set, every `/v1/*` request needs a
@@ -76,8 +77,18 @@ cookie dies.
 
 With a cookie set, the shim cancels aborted turns in thread
 sessions through the web channel and marks sessions seen
-through it. A cookie alone also lets the shim start; without
-it, a disconnect only stops the wait and drops the
+through it. Marking is on by default
+(`SHIM_AUTO_MARK_READ=true`): after each completed turn in
+a non-main session, the conversation stops showing as
+unread in the app. Set `SHIM_AUTO_MARK_READ=false` to
+disable marking entirely, on the web channel and the gadget
+channel alike; shim conversations then stay unread until
+read in the app. The value is strict: `true` or `false`,
+empty means `true`, anything else fails startup naming the
+variable. The main chat is never marked, for any value.
+
+A cookie alone also lets the shim start; without it, a
+disconnect only stops the wait and drops the
 subscription, as before. Chat through the web channel is
 not wired yet: a deployment with only a web cookie starts
 but cannot serve completions. See

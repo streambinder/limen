@@ -693,7 +693,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// the user's direct chat with the Muse, and marking it seen
     /// would clear unread messages they have not seen in the app.
     /// The call never blocks the response: it runs on its own task.
+    /// `SHIM_AUTO_MARK_READ=false` disables marking entirely: the
+    /// gate sits here, before the channel choice, so the opt-out
+    /// covers both channels and every completion path inherits it.
     fn mark_seen(&self, session_id: &Option<String>) {
+        if !self.config.auto_mark_read {
+            return;
+        }
         let Some(thread_id) = session_id.clone() else {
             return;
         };
@@ -2526,6 +2532,123 @@ mod tests {
         .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(no_mark_seen(&gadget), "listen-only must not mark seen");
+    }
+
+    /// A config with the auto-mark-read opt-out set.
+    fn config_no_mark_read() -> Config {
+        Config {
+            auto_mark_read: false,
+            ..config_open()
+        }
+    }
+
+    #[tokio::test]
+    async fn post_completion_auto_mark_read_off_skips_gadget_mark() {
+        // SHIM_AUTO_MARK_READ=false: the turn answers as today
+        // and no mark_seen op reaches the gadget socket.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, raw) =
+            post_plain_turn_with_config(gadget.clone(), config_no_mark_read(), thread).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "plain answer"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            no_mark_seen(&gadget),
+            "opt-out must not mark seen on the gadget channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_completion_auto_mark_read_off_skips_web_mark() {
+        // The opt-out covers the web channel too: derivation may
+        // run, but no seen call leaves the shim and no gadget op
+        // is sent either.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let (base, requests) = start_fake_web_gateway(200, b"{\"ok\": true}".to_vec()).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let config = Config {
+            auto_mark_read: false,
+            ..config_with_web(&base)
+        };
+        let (status, _, raw) = post_plain_turn_with_config(gadget.clone(), config, thread).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "plain answer"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|req| !req.path.contains("/seen")),
+            "opt-out must not mark seen on the web channel"
+        );
+        assert!(
+            no_mark_seen(&gadget),
+            "opt-out must not mark seen on the gadget channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tools_auto_mark_read_off_skips_mark() {
+        // The tool-calls completion path inherits the gate.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = gadget_with_reply(json!({
+            "ok": true,
+            "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17, "b": 23}}]}"#,
+            "response": "receipt",
+        }));
+        let (status, _, raw) = completion_case_with_config(
+            gadget.clone(),
+            config_no_mark_read(),
+            &format!(
+                r#"{{"messages": [{{"role": "user", "content": "what is 17 times 23?"}}], "model": "muse/{thread}",
+                    "tools": [{{"type": "function", "function": {{"name": "multiply", "description": "Multiply"}}}}]}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["choices"][0]["finish_reason"], "tool_calls");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            no_mark_seen(&gadget),
+            "opt-out must not mark seen after a tool-calls turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_completion_auto_mark_read_off_skips_mark() {
+        // The streaming finish inherits the gate: the stream
+        // closes as today and nothing is marked.
+        let thread = "12345678-1234-1234-1234-1234567890ab";
+        let gadget = hybrid_world_gadget();
+        let server = serve_with(
+            config_no_mark_read(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::panicking()),
+        )
+        .await;
+        let (status, content_type, _) = post(
+            server.port,
+            &format!(
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{thread}"}}"#
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("text/event-stream"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            no_mark_seen(&gadget),
+            "opt-out must not mark seen after a streaming turn"
+        );
     }
 
     const TOOLS_BODY: &str = r#"{"messages": [{"role": "user", "content": "what is 17 times 23?"}], "model": "muse",
