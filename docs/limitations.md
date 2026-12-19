@@ -21,7 +21,9 @@
   rejected. The shim falls back to the drop path in that case.
 - **The wait caps at 600 seconds.** The service limit is 600
   seconds. The shim default matches it. A turn that runs longer
-  returns a partial reply or no reply.
+  returns a partial reply or no reply. A streaming drain caps at
+  the same bound: a dead or archived session ends the stream with
+  an error instead of hanging.
 - **An idle streaming connection can be dropped.** A proxy or load
   balancer between the client and the shim can close an idle SSE
   connection. Real turns complete well before that. A long wait on

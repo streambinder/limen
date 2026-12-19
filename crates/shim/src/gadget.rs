@@ -388,6 +388,10 @@ pub mod fake {
         pub listen_hold: bool,
         pub stream_items: Mutex<VecDeque<Result<SocketItem, GadgetError>>>,
         pub stream_calls: Mutex<Vec<StreamCall>>,
+        /// Hold the legacy stream open after the scripted
+        /// items: a dead session subscription that never
+        /// answers and never closes.
+        pub stream_hold: bool,
     }
 
     impl FakeGadget {
@@ -404,6 +408,7 @@ pub mod fake {
                 listen_hold: false,
                 stream_items: Mutex::new(VecDeque::new()),
                 stream_calls: Mutex::new(Vec::new()),
+                stream_hold: false,
             }
         }
 
@@ -502,11 +507,15 @@ pub mod fake {
             ));
             let (tx, rx) = mpsc::unbounded_channel();
             let items: Vec<_> = self.stream_items.lock().unwrap().drain(..).collect();
+            let hold = self.stream_hold;
             tokio::spawn(async move {
                 for item in items {
                     if tx.send(item).is_err() {
                         return;
                     }
+                }
+                if hold {
+                    std::future::pending::<()>().await;
                 }
             });
             rx

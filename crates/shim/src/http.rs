@@ -37,6 +37,11 @@ use crate::tools::{
 use crate::translator::StreamTranslator;
 use crate::widgets::distill;
 
+/// Slack past the reply wait bound for the hybrid drain:
+/// the wait send itself may run the full bound, and its
+/// outcome still has to reach the drain.
+const STREAM_DRAIN_SLACK: Duration = Duration::from_secs(5);
+
 /// The response body type: JSON bodies and SSE streams alike.
 pub type Body = BoxBody<Bytes, Infallible>;
 pub type HttpResponse = Response<Body>;
@@ -958,6 +963,20 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         sink.finish(translator).await;
     }
 
+    /// The overall bound for one streaming drain: the reply
+    /// wait bound, so a dead or archived session ends the
+    /// stream with an error instead of hanging on global
+    /// subscription noise. A zero reply wait disables the
+    /// wait path, not the bound.
+    fn stream_bound(&self) -> Duration {
+        let secs = if self.config.reply_wait_s == 0 {
+            MAX_WAIT_S
+        } else {
+            std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S)
+        };
+        Duration::from_secs(secs)
+    }
+
     /// The streaming flow: listen-only, hybrid, or legacy, then the
     /// reply-drop fallback. Emits SSE frames (or one failure) on `tx`.
     /// `abort` fires when the client goes away: the flow then stops
@@ -1024,6 +1043,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     started,
                     abort.clone(),
                     candidate.adapter == Adapter::Web,
+                    self.stream_bound(),
                 )
                 .await;
                 let _ = stop_tx.send(true);
@@ -1093,6 +1113,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             started,
             abort.clone(),
             false,
+            self.stream_bound(),
         )
         .await;
         if was_aborted {
@@ -1100,6 +1121,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             return;
         }
         if let Some(error) = &error
+            && !error.starts_with("stream timed out")
             && !sink.headers_sent()
             && !wait
             && self.client.web_configured()
@@ -1246,7 +1268,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let stop_rx_sender = stop_rx.clone();
         let stop_tx_sender = stop_tx.clone();
         let mut abort_sender = abort.clone();
-        let sender = tokio::spawn(async move {
+        let mut sender = tokio::spawn(async move {
             // Wait for the subscription to open, polling every 100ms,
             // and give up without sending once the drain ends.
             loop {
@@ -1287,10 +1309,27 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             let _ = sender.await;
             return HybridOutcome::EventsFailed("client unavailable".to_string());
         };
-        let (_result, error, was_aborted) =
-            drain(rx, translator, sink, started, abort, false).await;
+        let (_result, error, was_aborted) = drain(
+            rx,
+            translator,
+            sink,
+            started,
+            abort,
+            false,
+            self.stream_bound() + STREAM_DRAIN_SLACK,
+        )
+        .await;
         let _ = stop_tx.send(true);
-        let _ = sender.await;
+        // The sender ends with the drain: a wait send the
+        // service never answers must not hold the stream
+        // past the drain bound.
+        if tokio::time::timeout(STREAM_DRAIN_SLACK, &mut sender)
+            .await
+            .is_err()
+        {
+            sender.abort();
+            log("stream sender aborted after the drain bound");
+        }
         if was_aborted {
             return HybridOutcome::Aborted;
         }
@@ -1330,6 +1369,32 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     sink.send_delta(&content).await;
                 }
                 return HybridOutcome::Done;
+            }
+            let status = reply.get("status").and_then(Value::as_u64);
+            if matches!(status, Some(404 | 409)) {
+                // The session is gone or archived: the turn
+                // never landed, and the drop path would
+                // re-send into the same dead session and wait
+                // on a subscription that never answers. Fail
+                // now instead. A statusless rejection (the
+                // per-session wait lock) keeps the drop path.
+                log(&format!(
+                    "stream wait rejected ({}); session unavailable",
+                    error_or_status(&reply)
+                ));
+                if !translator.accumulated.is_empty() {
+                    return HybridOutcome::Done;
+                }
+                if sink.headers_sent() {
+                    sink.send_error(&format!("Muse turn failed: {}", error_or_reply(&reply)))
+                        .await;
+                } else {
+                    let _ = tx.send(StreamMsg::Fail(format!(
+                        "Muse turn failed: {}",
+                        error_or_reply(&reply)
+                    )));
+                }
+                return HybridOutcome::Answered;
             }
             log(&format!(
                 "stream wait rejected ({}); falling back to the drop path",
@@ -1383,7 +1448,10 @@ fn error_400_invalid_json() -> HttpResponse {
 /// being drained until the timeout. `stop_on_finish` ends
 /// the drain when a reply finished: a web subscription
 /// stays open after the reply, a gadget subscription
-/// closes itself.
+/// closes itself. `bound` caps the whole drain: a dead or
+/// archived session keeps the subscription open on global
+/// noise events, and without the cap the stream hangs
+/// until the client goes away.
 async fn drain(
     mut rx: mpsc::UnboundedReceiver<Result<SocketItem, String>>,
     translator: &mut StreamTranslator,
@@ -1391,10 +1459,24 @@ async fn drain(
     started: Instant,
     mut abort: watch::Receiver<bool>,
     stop_on_finish: bool,
+    bound: Duration,
 ) -> (Option<Value>, Option<String>, bool) {
     let mut result = None;
+    let deadline = tokio::time::sleep(bound);
+    tokio::pin!(deadline);
     loop {
         tokio::select! {
+            _ = &mut deadline => {
+                let error = format!(
+                    "stream timed out after {}s without a reply",
+                    bound.as_secs()
+                );
+                log(&format!(
+                    "stream failed after {:.1}s: {error}",
+                    started.elapsed().as_secs_f32()
+                ));
+                return (result, Some(error), false);
+            }
             item = rx.recv() => {
                 match item {
                     None => break,
@@ -3756,6 +3838,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_wait_rejected_dead_session_is_502_without_resend() {
+        // The wait send is rejected with a dead-session
+        // status: the turn never landed, so the request
+        // fails at once and the legacy drop path never
+        // re-sends into the same session.
+        let gadget = Arc::new(
+            FakeGadget::new()
+                .with_ask_replies(vec![Ok(json!({"ok": false, "status": 409}))])
+                .with_listen_items(vec![ev(event("message.user", "n1", ""))]),
+        );
+        let started = Instant::now();
+        let (status, _, raw) = stream_case(gadget.clone(), "").await;
+        assert_eq!(status, 502);
+        assert_error_contains(&raw, "409");
+        assert!(gadget.stream_calls.lock().unwrap().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn stream_drop_path_dead_session_times_out_502() {
+        // The wait lock rejection keeps the drop path, but
+        // the legacy subscription never answers: the drain
+        // bound ends the stream with a 502 instead of
+        // hanging on subscription noise.
+        let mut gadget = FakeGadget::new()
+            .with_ask_replies(vec![Ok(json!({"ok": false, "error": "wait locked"}))])
+            .with_listen_items(vec![ev(event("message.user", "n1", ""))])
+            .with_stream_items(vec![ev(event("message.user", "n1", ""))]);
+        gadget.stream_hold = true;
+        let config = Config {
+            reply_wait_s: 1,
+            ..config_open()
+        };
+        let server = serve_with(config, Arc::new(gadget), Arc::new(FakeReplyWait::new())).await;
+        let started = Instant::now();
+        let (status, _, raw) = post(server.port, &stream_body(""), &[]).await;
+        assert_eq!(status, 502);
+        assert_error_contains(&raw, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn stream_legacy_dead_session_times_out_502() {
+        // No-wait streaming on a dead session: the legacy
+        // subscription stays open and silent, and the drain
+        // bound answers 502.
+        let mut gadget =
+            FakeGadget::new().with_stream_items(vec![ev(event("message.user", "n1", ""))]);
+        gadget.stream_hold = true;
+        let config = Config {
+            reply_wait_s: 1,
+            ..config_open()
+        };
+        let server = serve_with(config, Arc::new(gadget), Arc::new(FakeReplyWait::new())).await;
+        let started = Instant::now();
+        let (status, _, raw) =
+            post(server.port, &stream_body(r#", "wait_reply": false"#), &[]).await;
+        assert_eq!(status, 502);
+        assert_error_contains(&raw, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
     async fn stream_hybrid_wait_text_differs_keeps_streamed_text() {
         let gadget = Arc::new(
             FakeGadget::new()
@@ -4127,6 +4272,7 @@ mod tests {
             started,
             abort_rx,
             false,
+            Duration::from_secs(30),
         )
         .await;
         assert!(was_aborted);
