@@ -68,6 +68,8 @@ pub enum ToolChoice {
     Auto,
     /// Never inject the tools.
     None,
+    /// A tool must be used, any of them.
+    Required,
     /// The named tool must be used.
     Function(String),
 }
@@ -79,6 +81,7 @@ pub fn parse_tool_choice(body: &Map<String, Value>) -> ToolChoice {
     match body.get("tool_choice") {
         Some(Value::String(choice)) => match choice.as_str() {
             "none" => ToolChoice::None,
+            "required" => ToolChoice::Required,
             _ => ToolChoice::Auto,
         },
         Some(Value::Object(map)) => {
@@ -127,6 +130,11 @@ pub fn tool_appendix(tools: &[ToolDef], choice: &ToolChoice) -> String {
              {{\"tool_calls\": [{{\"name\": \"{name}\", \"arguments\": {{...}}}}]}} \
              and nothing else."
         )),
+        ToolChoice::Required => lines.push(
+            "You must use one of these tools: reply with ONLY a JSON object of the form \
+             {\"tool_calls\": [{\"name\": \"<tool>\", \"arguments\": {...}}]} and nothing else."
+                .to_string(),
+        ),
         _ => lines.push(
             "If you use a tool, reply with ONLY a JSON object of the form \
              {\"tool_calls\": [{\"name\": \"<tool>\", \"arguments\": {...}}]} and nothing else. \
@@ -542,7 +550,10 @@ mod tests {
     fn parse_tool_choice_variants() {
         assert_eq!(choice(json!({"tool_choice": "none"})), ToolChoice::None);
         assert_eq!(choice(json!({"tool_choice": "auto"})), ToolChoice::Auto);
-        assert_eq!(choice(json!({"tool_choice": "required"})), ToolChoice::Auto);
+        assert_eq!(
+            choice(json!({"tool_choice": "required"})),
+            ToolChoice::Required
+        );
         assert_eq!(
             choice(json!({"tool_choice": {"type": "function", "function": {"name": "read"}}})),
             ToolChoice::Function("read".to_string())

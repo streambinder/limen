@@ -241,6 +241,57 @@ Rules, enforced by the shim before the turn is sent:
 A request that breaks a rule gets a 400 with the reason in the
 error message. The `detail` field, when present, is ignored.
 
+## Anthropic Messages
+
+`POST /v1/messages` answers in the Anthropic Messages
+shape over the same turn pipeline as completions: the
+same model resolution and key scopes, the same session
+strategies and declared-model prompts, the same
+incremental tail and volatile full history. Auth takes
+the `x-api-key` header or a Bearer token, against the
+same keys. The `anthropic-version` header is accepted
+with any value.
+
+```sh
+curl https://example.invalid/v1/messages \
+  -H "x-api-key: $KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{
+    "model": "muse",
+    "max_tokens": 1024,
+    "system": "Be terse.",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
+
+`system` takes a string or text blocks. Message content
+takes text blocks, base64 image blocks under the image
+rules below, `tool_use` blocks in assistant history, and
+`tool_result` blocks in user history. Tools take the
+Anthropic shape (`name`, `description`, `input_schema`)
+and inject as on the OpenAI surface; `tool_choice`
+accepts `auto`, `any`, `tool`, and `none`. A tool reply
+answers `tool_use` content blocks with
+`stop_reason: tool_use`. With `stream: true` the answer
+is the Anthropic SSE sequence: `message_start`,
+`content_block_start`, `content_block_delta` text
+deltas from the real subscription, `content_block_stop`,
+`message_delta`, `message_stop`. A streaming tool turn
+is buffered and carries an `input_json_delta`, like the
+OpenAI surface.
+
+The losses are stated plainly. Usage answers zeros: the
+backend reports no token counts. `max_tokens` is
+required and positive, and nothing enforces it.
+`temperature`, `top_p`, `top_k`, and `stop_sequences`
+are accepted and ignored. Only `end_turn` and `tool_use`
+stop reasons exist. Remote image URLs and document
+blocks are named 400 errors, never silently dropped.
+Errors answer the Anthropic error shape with named
+types: `authentication_error`, `permission_error`,
+`not_found_error`, `invalid_request_error`, `api_error`.
+
 ## Audio speech
 
 `POST /v1/audio/speech` speaks text and answers raw audio

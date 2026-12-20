@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
+use crate::anthropic;
 use crate::client::{Adapter, Client, Operation, candidates, log_failure};
 use crate::config::{ApiKey, CloseStrategy, Config, MAX_WAIT_S, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
@@ -85,6 +86,18 @@ pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcom
     let Some(token) = header.strip_prefix("Bearer ") else {
         return AuthOutcome::Denied;
     };
+    authorize_token(api_keys, Some(token))
+}
+
+/// Check one raw key value against the configured keys,
+/// in constant time, carrying the matched scope.
+pub fn authorize_token(api_keys: &[ApiKey], token: Option<&str>) -> AuthOutcome {
+    if api_keys.is_empty() {
+        return AuthOutcome::Open;
+    }
+    let Some(token) = token else {
+        return AuthOutcome::Denied;
+    };
     match api_keys
         .iter()
         .find(|key| constant_time_eq(token.as_bytes(), key.key.as_bytes()))
@@ -135,22 +148,23 @@ fn invalid_request(message: &str, param: &str, code: &str) -> HttpResponse {
 /// bodies answer the same 400 on every endpoint.
 async fn read_json_object(
     req: Request<Incoming>,
+    surface: Surface,
 ) -> Result<serde_json::Map<String, Value>, Box<HttpResponse>> {
     let body_bytes = match req.collect().await {
         Ok(collected) => collected.to_bytes(),
-        Err(_) => return Err(Box::new(error_400_invalid_json())),
+        Err(_) => return Err(Box::new(invalid_json(surface))),
     };
     let body: Value = if body_bytes.is_empty() {
         Value::Object(Default::default())
     } else {
         match serde_json::from_slice(&body_bytes) {
             Ok(body) => body,
-            Err(_) => return Err(Box::new(error_400_invalid_json())),
+            Err(_) => return Err(Box::new(invalid_json(surface))),
         }
     };
     match body {
         Value::Object(map) => Ok(map),
-        _ => Err(Box::new(error_400_invalid_json())),
+        _ => Err(Box::new(invalid_json(surface))),
     }
 }
 
@@ -165,11 +179,72 @@ fn deny() -> HttpResponse {
     )
 }
 
+/// Which standard surface one turn answers in. The
+/// pipeline is shared; the surface selects auth headers,
+/// error shapes, response objects, and SSE framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    OpenAi,
+    Anthropic,
+}
+
+/// One failure in the surface's error shape. The
+/// Anthropic type follows the status; the OpenAI shape
+/// carries the message alone, as before.
+fn fail(surface: Surface, status: StatusCode, message: &str) -> HttpResponse {
+    match surface {
+        Surface::OpenAi => json_response(status, &json!({"error": {"message": message}})),
+        Surface::Anthropic => {
+            let error_type = match status {
+                StatusCode::BAD_REQUEST => "invalid_request_error",
+                StatusCode::UNAUTHORIZED => "authentication_error",
+                StatusCode::FORBIDDEN => "permission_error",
+                StatusCode::NOT_FOUND => "not_found_error",
+                _ => "api_error",
+            };
+            json_response(status, &anthropic::error_body(error_type, message))
+        }
+    }
+}
+
+/// The auth denial in the surface's shape: OpenAI keeps
+/// its 403 `invalid_api_key`; Anthropic clients expect
+/// 401 `authentication_error`.
+fn deny_surface(surface: Surface) -> HttpResponse {
+    match surface {
+        Surface::OpenAi => deny(),
+        Surface::Anthropic => fail(
+            surface,
+            StatusCode::UNAUTHORIZED,
+            "invalid x-api-key or bearer token",
+        ),
+    }
+}
+
 /// The non-streaming completion object.
 /// A chat completion envelope around one message and finish reason.
 /// `latency_ms` is the wall time of the turn measured by the handler;
 /// `usage` carries no real token counts (the gadget reports none),
 /// and `cost` is 0 by decision: local compute bills nothing per call.
+/// One Anthropic message id: `msg_` plus random hex.
+fn message_id() -> String {
+    format!("msg_{}", Uuid::new_v4().simple())
+}
+
+/// A plain text answer in the surface's object shape.
+fn text_response(surface: Surface, model: &str, content: &str, latency_ms: u64) -> HttpResponse {
+    match surface {
+        Surface::OpenAi => json_response(
+            StatusCode::OK,
+            &completion_object(model, content, latency_ms),
+        ),
+        Surface::Anthropic => json_response(
+            StatusCode::OK,
+            &anthropic::text_message(&message_id(), model, content),
+        ),
+    }
+}
+
 fn completion_envelope(model: &str, message: Value, finish_reason: &str, latency_ms: u64) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -276,6 +351,7 @@ enum StreamMsg {
 /// The SSE sink: builds chunks and tracks what the Python shim kept
 /// in its `state` dict (headers sent, first delta sent, appends).
 struct SseSink {
+    surface: Surface,
     comp_id: String,
     created: u64,
     model: String,
@@ -308,7 +384,37 @@ impl SseSink {
         let _ = self.tx.send(StreamMsg::Frame(Bytes::from(frame)));
     }
 
+    /// One raw SSE frame on the stream.
+    fn send_frame(&mut self, frame: String) {
+        self.frames += 1;
+        let _ = self.tx.send(StreamMsg::Frame(Bytes::from(frame)));
+    }
+
     async fn send_delta(&mut self, text: &str) {
+        if self.surface == Surface::Anthropic {
+            if !self.sent {
+                self.sent = true;
+                let start = anthropic::message_start(&self.comp_id, &self.model);
+                self.send_frame(anthropic::sse_event("message_start", &start));
+                self.send_frame(anthropic::sse_event(
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    }),
+                ));
+            }
+            self.send_frame(anthropic::sse_event(
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": text},
+                }),
+            ));
+            return;
+        }
         let delta = if self.sent {
             json!({"content": text})
         } else {
@@ -322,6 +428,18 @@ impl SseSink {
     /// mid-stream failure after chunks reached the client
     /// never switches adapter (FR-005).
     async fn send_error(&mut self, message: &str) {
+        if self.surface == Surface::Anthropic {
+            self.send_frame(anthropic::sse_event(
+                "error",
+                &anthropic::error_body("api_error", message),
+            ));
+            log(&format!(
+                "stream error after {:.1}s appends={}",
+                self.started.elapsed().as_secs_f32(),
+                self.appends
+            ));
+            return;
+        }
         let frame = format!(
             "data: {}\n\n",
             python_dumps(&json!({"error": {"message": message}}))
@@ -347,11 +465,35 @@ impl SseSink {
                 translator.done_text.chars().count()
             ));
         }
-        self.send_chunk(json!({}), Some("stop")).await;
-        self.frames += 1;
-        let _ = self
-            .tx
-            .send(StreamMsg::Frame(Bytes::from("data: [DONE]\n\n")));
+        if self.surface == Surface::Anthropic {
+            if !self.sent {
+                // No delta ever arrived: still emit the full
+                // sequence around an empty text block.
+                self.send_delta("").await;
+            }
+            self.send_frame(anthropic::sse_event(
+                "content_block_stop",
+                &json!({"type": "content_block_stop", "index": 0}),
+            ));
+            self.send_frame(anthropic::sse_event(
+                "message_delta",
+                &json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": Value::Null},
+                    "usage": {"output_tokens": 0},
+                }),
+            ));
+            self.send_frame(anthropic::sse_event(
+                "message_stop",
+                &json!({"type": "message_stop"}),
+            ));
+        } else {
+            self.send_chunk(json!({}), Some("stop")).await;
+            self.frames += 1;
+            let _ = self
+                .tx
+                .send(StreamMsg::Frame(Bytes::from("data: [DONE]\n\n")));
+        }
         log(&format!(
             "stream ok in {:.1}s appends={} response_chars={}",
             self.started.elapsed().as_secs_f32(),
@@ -363,7 +505,20 @@ impl SseSink {
 
 /// The parameters of one streaming request, bundled so the flow
 /// functions stay under clippy's argument limit.
+/// The parameters of one buffered tool stream, bundled
+/// like [`StreamRequest`].
+struct ToolsRequest<'a> {
+    surface: Surface,
+    prompt: String,
+    session_id: Option<String>,
+    model: String,
+    tools: &'a [ToolDef],
+    started: Instant,
+    image: Option<ImageInput>,
+}
+
 struct StreamRequest<G: Gadget + 'static> {
+    surface: Surface,
     prompt: String,
     forwarded: String,
     session_id: Option<String>,
@@ -482,6 +637,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             },
             Method::POST => match target.as_str() {
                 "/v1/chat/completions" => self.post_completions(req).await,
+                "/v1/messages" => self.post_messages(req).await,
                 "/v1/audio/speech" => self.post_speech(req).await,
                 _ => not_found(),
             },
@@ -496,13 +652,36 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         &self,
         req: &Request<Incoming>,
     ) -> Result<Option<HashSet<String>>, Box<HttpResponse>> {
-        match authorize(
-            &self.config.api_keys,
-            req.headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|h| h.to_str().ok()),
-        ) {
-            AuthOutcome::Denied => Err(Box::new(deny())),
+        self.auth_scope_surface(req, Surface::OpenAi)
+    }
+
+    /// The token scope for one surface. The Anthropic
+    /// surface also accepts the `x-api-key` header against
+    /// the same tokens; denials answer in shape.
+    fn auth_scope_surface(
+        &self,
+        req: &Request<Incoming>,
+        surface: Surface,
+    ) -> Result<Option<HashSet<String>>, Box<HttpResponse>> {
+        let outcome = match surface {
+            Surface::OpenAi => authorize(
+                &self.config.api_keys,
+                req.headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|h| h.to_str().ok()),
+            ),
+            Surface::Anthropic => {
+                let bearer = req
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|h| h.strip_prefix("Bearer "));
+                let key = req.headers().get("x-api-key").and_then(|h| h.to_str().ok());
+                authorize_token(&self.config.api_keys, bearer.or(key))
+            }
+        };
+        match outcome {
+            AuthOutcome::Denied => Err(Box::new(deny_surface(surface))),
             AuthOutcome::Open => Ok(None),
             AuthOutcome::Allowed(scope) => Ok(scope),
         }
@@ -519,6 +698,15 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         &self,
         body: &serde_json::Map<String, Value>,
         scope: &Option<HashSet<String>>,
+    ) -> Result<String, Box<HttpResponse>> {
+        self.resolve_model_surface(body, scope, Surface::OpenAi)
+    }
+
+    fn resolve_model_surface(
+        &self,
+        body: &serde_json::Map<String, Value>,
+        scope: &Option<HashSet<String>>,
+        surface: Surface,
     ) -> Result<String, Box<HttpResponse>> {
         let model_raw = body
             .get("model")
@@ -540,27 +728,42 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             // default when the token reaches it.
             match select_omitted_model(&reachable, self.config.default_model.as_deref()) {
                 Some(model) => Ok(model),
-                None => Err(Box::new(json_response(
+                None => Err(Box::new(fail(
+                    surface,
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": {"message": "no model specified and the token does not resolve to one model"}}),
+                    "no model specified and the token does not resolve to one model",
                 ))),
             }
         } else if reachable.contains(&explicit) {
             Ok(explicit)
         } else if crate::model::exposed_names(&self.config).contains(&explicit) {
             // A real model outside the token scope.
-            Err(Box::new(deny()))
+            Err(Box::new(match surface {
+                Surface::OpenAi => deny(),
+                Surface::Anthropic => fail(
+                    surface,
+                    StatusCode::FORBIDDEN,
+                    "the token does not reach this model",
+                ),
+            }))
         } else {
             // Unknown names, slash forms included, do not exist.
-            Err(Box::new(json_response(
-                StatusCode::NOT_FOUND,
-                &json!({"error": {
-                    "message": format!("The model `{explicit}` does not exist"),
-                    "type": "invalid_request_error",
-                    "param": "model",
-                    "code": "model_not_found",
-                }}),
-            )))
+            Err(Box::new(match surface {
+                Surface::OpenAi => json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({"error": {
+                        "message": format!("The model `{explicit}` does not exist"),
+                        "type": "invalid_request_error",
+                        "param": "model",
+                        "code": "model_not_found",
+                    }}),
+                ),
+                Surface::Anthropic => fail(
+                    surface,
+                    StatusCode::NOT_FOUND,
+                    &format!("model: {explicit}"),
+                ),
+            }))
         }
     }
 
@@ -577,7 +780,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Ok(scope) => scope,
             Err(response) => return *response,
         };
-        let body = match read_json_object(req).await {
+        let body = match read_json_object(req, Surface::OpenAi).await {
             Ok(body) => body,
             Err(response) => return *response,
         };
@@ -669,7 +872,6 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     }
 
     async fn post_completions(&self, req: Request<Incoming>) -> HttpResponse {
-        let started = Instant::now();
         let scope = match self.auth_scope(&req) {
             Ok(scope) => scope,
             Err(response) => return *response,
@@ -679,16 +881,61 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             .get("X-Session-Id")
             .and_then(|h| h.to_str().ok())
             .map(str::to_string);
-        let body = match read_json_object(req).await {
+        let body = match read_json_object(req, Surface::OpenAi).await {
             Ok(body) => body,
             Err(response) => return *response,
         };
-        let body = &body;
+        self.run_turn(&body, &scope, session_header, Surface::OpenAi)
+            .await
+    }
+
+    /// The Anthropic Messages endpoint: translate the body
+    /// to the internal shape, then run the shared turn
+    /// pipeline answering in the Anthropic shape. The
+    /// `anthropic-version` header is accepted with any
+    /// value and not read.
+    async fn post_messages(&self, req: Request<Incoming>) -> HttpResponse {
+        let scope = match self.auth_scope_surface(&req, Surface::Anthropic) {
+            Ok(scope) => scope,
+            Err(response) => return *response,
+        };
+        let session_header = req
+            .headers()
+            .get("X-Session-Id")
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_string);
+        let body = match read_json_object(req, Surface::Anthropic).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        let body = match anthropic::translate_request(&body) {
+            Ok(body) => body,
+            Err(message) => {
+                return fail(Surface::Anthropic, StatusCode::BAD_REQUEST, &message);
+            }
+        };
+        self.run_turn(&body, &scope, session_header, Surface::Anthropic)
+            .await
+    }
+
+    /// One turn through the shared pipeline: prompt
+    /// assembly, session resolution, prompt injection,
+    /// streaming or wait, tool parsing. The surface selects
+    /// only the response and error shapes.
+    async fn run_turn(
+        &self,
+        body: &serde_json::Map<String, Value>,
+        scope: &Option<HashSet<String>>,
+        session_header: Option<String>,
+        surface: Surface,
+    ) -> HttpResponse {
+        let started = Instant::now();
         let listen_only = body.get("listen_only") == Some(&Value::Bool(true));
         if listen_only && !is_truthy(body.get("stream").unwrap_or(&Value::Null)) {
-            return json_response(
+            return fail(
+                surface,
                 StatusCode::BAD_REQUEST,
-                &json!({"error": {"message": "listen_only requires stream"}}),
+                "listen_only requires stream",
             );
         }
         let tools = parse_tools(body);
@@ -710,10 +957,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             match extract_image(messages) {
                 Ok(image) => image,
                 Err(message) => {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        &json!({"error": {"message": message}}),
-                    );
+                    return fail(surface, StatusCode::BAD_REQUEST, &message);
                 }
             }
         };
@@ -729,17 +973,14 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             if image.is_some() {
                 prompt = "user: Image uploaded".to_string();
             } else {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &json!({"error": {"message": "no message content"}}),
-                );
+                return fail(surface, StatusCode::BAD_REQUEST, "no message content");
             }
         }
         if tools_on {
             prompt.push_str("\n\n");
             prompt.push_str(&tool_appendix(&tools, &tool_choice));
         }
-        let model = match self.resolve_model(body, &scope) {
+        let model = match self.resolve_model_surface(body, scope, surface) {
             Ok(model) => model,
             Err(response) => return *response,
         };
@@ -764,9 +1005,10 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let mut volatile: Option<VolatileGuard<G>> = None;
         let (session_id, custom_prompt) = if let Some(decl) = declared {
             if listen_only && matches!(decl.kind, ModelKind::Volatile(_)) {
-                return json_response(
+                return fail(
+                    surface,
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": {"message": "listen_only needs a session model"}}),
+                    "listen_only needs a session model",
                 );
             }
             let resolved = match &decl.kind {
@@ -806,10 +1048,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     (Some(session_id), custom)
                 }
                 Err(err) => {
-                    return json_response(
-                        StatusCode::BAD_GATEWAY,
-                        &json!({"error": {"message": err}}),
-                    );
+                    return fail(surface, StatusCode::BAD_GATEWAY, &err);
                 }
             }
         } else {
@@ -857,7 +1096,15 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         if is_truthy(body.get("stream").unwrap_or(&Value::Null)) {
             if tools_on && wait {
                 let response = self
-                    .stream_tools_once(prompt, session_id, model, &tools, started, image)
+                    .stream_tools_once(ToolsRequest {
+                        surface,
+                        prompt,
+                        session_id,
+                        model,
+                        tools: &tools,
+                        started,
+                        image,
+                    })
                     .await;
                 if let Some(guard) = &mut volatile {
                     guard.close().await;
@@ -866,6 +1113,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             }
             return self
                 .stream_response(StreamRequest {
+                    surface,
                     prompt,
                     forwarded,
                     session_id,
@@ -883,6 +1131,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let content = if wait {
             match self
                 .ask_turn_content(
+                    surface,
                     prompt,
                     session_id,
                     Some(std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S)),
@@ -901,7 +1150,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             }
         } else {
             match self
-                .ask_turn_content(forwarded, session_id, None, started, image)
+                .ask_turn_content(surface, forwarded, session_id, None, started, image)
                 .await
             {
                 Ok(content) => content,
@@ -919,7 +1168,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let latency_ms = (elapsed * 1000.0) as u64;
         if tools_on {
             let (calls, content) = self
-                .tool_calls_with_retry(content, retry_session, &tools, started)
+                .tool_calls_with_retry(surface, content, retry_session, &tools, started)
                 .await;
             self.client.mark_seen(&mark_session);
             if let Some(guard) = &mut volatile {
@@ -930,19 +1179,22 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     "chat ok in {elapsed:.1}s tool_calls={}",
                     calls.len()
                 ));
-                return json_response(
-                    StatusCode::OK,
-                    &tool_calls_object(&model, &calls, latency_ms),
-                );
+                return match surface {
+                    Surface::OpenAi => json_response(
+                        StatusCode::OK,
+                        &tool_calls_object(&model, &calls, latency_ms),
+                    ),
+                    Surface::Anthropic => json_response(
+                        StatusCode::OK,
+                        &anthropic::tool_message(&message_id(), &model, &calls),
+                    ),
+                };
             }
             log(&format!(
                 "chat ok in {elapsed:.1}s response_chars={}",
                 content.chars().count()
             ));
-            return json_response(
-                StatusCode::OK,
-                &completion_object(&model, &content, latency_ms),
-            );
+            return text_response(surface, &model, &content, latency_ms);
         }
         self.client.mark_seen(&mark_session);
         if let Some(guard) = &mut volatile {
@@ -952,10 +1204,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             "chat ok in {elapsed:.1}s response_chars={}",
             content.chars().count()
         ));
-        json_response(
-            StatusCode::OK,
-            &completion_object(&model, &content, latency_ms),
-        )
+        text_response(surface, &model, &content, latency_ms)
     }
 
     /// One turn and its reply text through the client send
@@ -965,6 +1214,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// is large for a `Result` error variant).
     async fn ask_turn_content(
         &self,
+        surface: Surface,
         prompt: String,
         session_id: Option<String>,
         wait_s: Option<u64>,
@@ -980,9 +1230,10 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Ok(reply) => reply,
             Err(e) => {
                 log(&format!("chat failed after {elapsed:.1}s: {e}"));
-                return Err(Box::new(json_response(
+                return Err(Box::new(fail(
+                    surface,
                     StatusCode::BAD_GATEWAY,
-                    &json!({"error": {"message": format!("musegadget unreachable: {e}")}}),
+                    &format!("musegadget unreachable: {e}"),
                 )));
             }
         };
@@ -991,9 +1242,10 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 "chat not ok after {elapsed:.1}s: {}",
                 error_or_status(&reply)
             ));
-            return Err(Box::new(json_response(
+            return Err(Box::new(fail(
+                surface,
                 StatusCode::BAD_GATEWAY,
-                &json!({"error": {"message": format!("Muse turn failed: {}", error_or_reply(&reply))}}),
+                &format!("Muse turn failed: {}", error_or_reply(&reply)),
             )));
         }
         let mut content = if wait_s.is_some() {
@@ -1041,6 +1293,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// turn: the latest reply stays plain text, as before.
     async fn tool_calls_with_retry(
         &self,
+        surface: Surface,
         content: String,
         session_id: Option<String>,
         tools: &[ToolDef],
@@ -1061,6 +1314,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             ));
             let retry = self
                 .ask_turn_content(
+                    surface,
                     Self::tool_call_retry_hint(&failed, tools, repeated),
                     session_id.clone(),
                     Some(std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S)),
@@ -1090,19 +1344,21 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// wait path returns, then emitted as a single event plus
     /// [DONE]. Live deltas would leak the tool_calls JSON as text,
     /// so a tool turn never streams incrementally.
-    async fn stream_tools_once(
-        &self,
-        prompt: String,
-        session_id: Option<String>,
-        model: String,
-        tools: &[ToolDef],
-        started: Instant,
-        image: Option<ImageInput>,
-    ) -> HttpResponse {
+    async fn stream_tools_once(&self, request: ToolsRequest<'_>) -> HttpResponse {
+        let ToolsRequest {
+            surface,
+            prompt,
+            session_id,
+            model,
+            tools,
+            started,
+            image,
+        } = request;
         let retry_session = session_id.clone();
         let mark_session = session_id.clone();
         let content = match self
             .ask_turn_content(
+                surface,
                 prompt,
                 session_id,
                 Some(std::cmp::min(self.config.reply_wait_s, MAX_WAIT_S)),
@@ -1120,9 +1376,99 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let (calls, content) = self
-            .tool_calls_with_retry(content, retry_session, tools, started)
+            .tool_calls_with_retry(surface, content, retry_session, tools, started)
             .await;
         self.client.mark_seen(&mark_session);
+        if surface == Surface::Anthropic {
+            // The buffered Anthropic sequence: message_start,
+            // one content block per call (or one text block),
+            // then the closing delta and stop events.
+            let id = message_id();
+            let mut body =
+                anthropic::sse_event("message_start", &anthropic::message_start(&id, &model));
+            let stop_reason = match &calls {
+                Some(calls) => {
+                    log(&format!(
+                        "stream tool_calls={} in {elapsed:.1}s",
+                        calls.len()
+                    ));
+                    for (index, call) in calls.iter().enumerate() {
+                        body.push_str(&anthropic::sse_event(
+                            "content_block_start",
+                            &json!({
+                                "type": "content_block_start",
+                                "index": index,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": call.id,
+                                    "name": call.name,
+                                    "input": {},
+                                },
+                            }),
+                        ));
+                        body.push_str(&anthropic::sse_event(
+                            "content_block_delta",
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": index,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": python_dumps(&call.arguments),
+                                },
+                            }),
+                        ));
+                        body.push_str(&anthropic::sse_event(
+                            "content_block_stop",
+                            &json!({"type": "content_block_stop", "index": index}),
+                        ));
+                    }
+                    "tool_use"
+                }
+                None => {
+                    body.push_str(&anthropic::sse_event(
+                        "content_block_start",
+                        &json!({
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "text", "text": ""},
+                        }),
+                    ));
+                    body.push_str(&anthropic::sse_event(
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": content},
+                        }),
+                    ));
+                    body.push_str(&anthropic::sse_event(
+                        "content_block_stop",
+                        &json!({"type": "content_block_stop", "index": 0}),
+                    ));
+                    "end_turn"
+                }
+            };
+            body.push_str(&anthropic::sse_event(
+                "message_delta",
+                &json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": Value::Null},
+                    "usage": {"output_tokens": 0},
+                }),
+            ));
+            body.push_str(&anthropic::sse_event(
+                "message_stop",
+                &json!({"type": "message_stop"}),
+            ));
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("X-Accel-Buffering", "no")
+                .header(header::CONNECTION, "close")
+                .body(Full::new(Bytes::from(body)).boxed())
+                .unwrap();
+        }
         let (delta, finish) = match calls {
             Some(calls) => {
                 log(&format!(
@@ -1166,6 +1512,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// first message: an SSE stream, or a 502 when it failed before
     /// any chunk.
     async fn stream_response(&self, request: StreamRequest<G>) -> HttpResponse {
+        let surface = request.surface;
         let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
         // The abort signal: the response body sends it when the
         // client goes away, and the flow stops waiting on it. The
@@ -1192,13 +1539,11 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     .body(body.boxed())
                     .unwrap()
             }
-            Some(StreamMsg::Fail(message)) => json_response(
+            Some(StreamMsg::Fail(message)) => fail(surface, StatusCode::BAD_GATEWAY, &message),
+            None => fail(
+                surface,
                 StatusCode::BAD_GATEWAY,
-                &json!({"error": {"message": message}}),
-            ),
-            None => json_response(
-                StatusCode::BAD_GATEWAY,
-                &json!({"error": {"message": "musegadget unreachable: stream ended"}}),
+                "musegadget unreachable: stream ended",
             ),
         }
     }
@@ -1257,6 +1602,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         abort: watch::Receiver<bool>,
     ) {
         let StreamRequest {
+            surface,
             prompt,
             forwarded,
             session_id,
@@ -1273,7 +1619,11 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut sink = SseSink {
-            comp_id: format!("chatcmpl-gadget-{now}"),
+            surface,
+            comp_id: match surface {
+                Surface::OpenAi => format!("chatcmpl-gadget-{now}"),
+                Surface::Anthropic => message_id(),
+            },
             created: now,
             model,
             sent: false,
@@ -1701,6 +2051,17 @@ struct HybridSlot {
     /// The sender started the send: an events failure after
     /// this point never falls back to another candidate.
     sent: bool,
+}
+
+fn invalid_json(surface: Surface) -> HttpResponse {
+    match surface {
+        Surface::OpenAi => error_400_invalid_json(),
+        Surface::Anthropic => fail(
+            surface,
+            StatusCode::BAD_REQUEST,
+            "request body is not a JSON object",
+        ),
+    }
 }
 
 fn error_400_invalid_json() -> HttpResponse {
@@ -2708,6 +3069,221 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&raw)
         );
+    }
+
+    async fn messages_post(
+        config: Config,
+        gadget: Arc<FakeGadget>,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        http_request(server.port, "POST", "/v1/messages", Some(body), headers).await
+    }
+
+    #[tokio::test]
+    async fn post_messages_text_turn() {
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, raw) = messages_post(
+            config_open(),
+            gadget.clone(),
+            r#"{"model": "MUSE", "max_tokens": 100, "system": "be terse",
+                "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("anthropic-version", "2023-06-01")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = json_body(&raw);
+        assert_eq!(body["type"], "message");
+        assert_eq!(body["role"], "assistant");
+        assert_eq!(body["model"], "muse");
+        assert_eq!(body["content"][0]["type"], "text");
+        assert_eq!(body["content"][0]["text"], "plain answer");
+        assert_eq!(body["stop_reason"], "end_turn");
+        assert_eq!(body["usage"]["input_tokens"], 0);
+        assert!(body["id"].as_str().unwrap().starts_with("msg_"));
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls[0].0, "system: be terse\n\nuser: hi");
+    }
+
+    #[tokio::test]
+    async fn post_messages_auth_and_model_errors() {
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        // No key: 401 authentication_error.
+        let (status, _, raw) = messages_post(
+            config_scoped(),
+            gadget.clone(),
+            r#"{"max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert_eq!(json_body(&raw)["error"]["type"], "authentication_error");
+        // x-api-key, omitted model resolves to the single
+        // reachable model.
+        let (status, _, raw) = messages_post(
+            config_scoped(),
+            gadget.clone(),
+            r#"{"max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("x-api-key", "scoped")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["model"], "alice");
+        // Scoped out: 403 permission_error. Unknown: 404.
+        let (status, _, raw) = messages_post(
+            config_scoped(),
+            gadget.clone(),
+            r#"{"model": "bob", "max_tokens": 10,
+                "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(json_body(&raw)["error"]["type"], "permission_error");
+        let (status, _, raw) = messages_post(
+            config_scoped(),
+            gadget,
+            r#"{"model": "carol", "max_tokens": 10,
+                "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("x-api-key", "scoped")],
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["type"], "not_found_error");
+    }
+
+    #[tokio::test]
+    async fn post_messages_validation_is_named_400() {
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
+        let (status, _, raw) = messages_post(
+            config_open(),
+            gadget,
+            r#"{"messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 400);
+        let body = json_body(&raw);
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_tokens")
+        );
+    }
+
+    #[tokio::test]
+    async fn post_messages_tool_round_trip() {
+        let gadget = gadget_with_reply(json!({
+            "ok": true,
+            "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17, "b": 23}}]}"#,
+            "response": "receipt",
+        }));
+        let (status, _, raw) = messages_post(
+            config_open(),
+            gadget.clone(),
+            r#"{"model": "muse", "max_tokens": 100,
+                "messages": [{"role": "user", "content": "what is 17 times 23?"}],
+                "tools": [{"name": "multiply", "description": "Multiply",
+                           "input_schema": {"type": "object"}}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = json_body(&raw);
+        assert_eq!(body["stop_reason"], "tool_use");
+        assert_eq!(body["content"][0]["type"], "tool_use");
+        assert_eq!(body["content"][0]["name"], "multiply");
+        assert_eq!(body["content"][0]["input"]["a"], 17);
+        // The result turn renders the labelled tail line.
+        let gadget = gadget_with_reply(json!({"ok": true, "response": "391"}));
+        let (status, _, raw) = messages_post(
+            config_open(),
+            gadget.clone(),
+            r#"{"model": "muse", "max_tokens": 100,
+                "messages": [
+                    {"role": "user", "content": "what is 17 times 23?"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "multiply",
+                         "input": {"a": 17, "b": 23}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1",
+                         "content": "391"}]}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["content"][0]["text"], "391");
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls[0].0, "tool multiply: 391");
+    }
+
+    #[tokio::test]
+    async fn post_messages_stream_tool_sequence() {
+        let gadget = gadget_with_reply(json!({
+            "ok": true,
+            "reply": r#"{"tool_calls": [{"name": "multiply", "arguments": {"a": 17}}]}"#,
+            "response": "receipt",
+        }));
+        let (status, content_type, raw) = messages_post(
+            config_open(),
+            gadget,
+            r#"{"model": "muse", "max_tokens": 100, "stream": true,
+                "messages": [{"role": "user", "content": "multiply"}],
+                "tools": [{"name": "multiply", "description": "Multiply",
+                           "input_schema": {"type": "object"}}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("text/event-stream"));
+        let body = String::from_utf8(raw).unwrap();
+        let events: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("event: "))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert!(body.contains("\"input_json_delta\""));
+        assert!(body.contains("\"stop_reason\": \"tool_use\""));
+    }
+
+    #[tokio::test]
+    async fn post_messages_stream_text_sequence() {
+        let gadget = hybrid_world_gadget();
+        let (status, content_type, raw) = messages_post(
+            config_open(),
+            gadget,
+            r#"{"model": "muse", "max_tokens": 100, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("text/event-stream"));
+        let body = String::from_utf8(raw).unwrap();
+        let events: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("event: "))
+            .collect();
+        assert_eq!(events.first(), Some(&"message_start"));
+        assert_eq!(events.get(1), Some(&"content_block_start"));
+        assert!(events.contains(&"content_block_delta"));
+        assert_eq!(events.last(), Some(&"message_stop"));
+        assert!(body.contains("\"text_delta\""));
+        assert!(body.contains("Wor"));
     }
 
     fn gadget_with_reply(reply: Value) -> Arc<FakeGadget> {
@@ -4783,6 +5359,7 @@ mod tests {
     async fn drain_stops_when_client_aborts() {
         let (sink_tx, _sink_rx) = mpsc::unbounded_channel::<StreamMsg>();
         let mut sink = SseSink {
+            surface: Surface::OpenAi,
             comp_id: "test".to_string(),
             created: 0,
             model: "muse".to_string(),
@@ -4853,6 +5430,7 @@ mod tests {
         let abort_rx = abort_after_50ms();
         let mut translator = StreamTranslator::new();
         let mut sink = SseSink {
+            surface: Surface::OpenAi,
             comp_id: "test".to_string(),
             created: 0,
             model: "muse".to_string(),
@@ -4999,6 +5577,7 @@ mod tests {
         let started = Instant::now();
         shim.run_stream_flow(
             StreamRequest {
+                surface: Surface::OpenAi,
                 prompt: "hi".to_string(),
                 forwarded: "hi".to_string(),
                 session_id,

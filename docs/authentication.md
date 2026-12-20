@@ -6,7 +6,9 @@ identifiers appear in logs.
 
 ## The shim API key
 
-OpenAI clients authenticate to the shim with a Bearer key. The key
+Clients authenticate to the shim with a Bearer key. The key
+The Anthropic Messages endpoint also accepts the same
+key in the `x-api-key` header.
 comes from `SHIM_API_KEYS`. The shim compares it in constant time.
 The key guards the shim. It has no relation to the Muse account.
 A key may carry a scope of models
