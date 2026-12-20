@@ -16,6 +16,8 @@
 //! owns the cookie derivation and the Noise tunnel; the
 //! gadget adapter owns the local socket to the SDK service.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -58,6 +60,7 @@ pub enum Operation {
     SessionArchive,
     SessionDelete,
     SessionsList,
+    AudioSpeech,
 }
 
 impl Operation {
@@ -74,6 +77,7 @@ impl Operation {
             Operation::SessionArchive => "session_archive",
             Operation::SessionDelete => "session_delete",
             Operation::SessionsList => "sessions_list",
+            Operation::AudioSpeech => "audio_speech",
         }
     }
 
@@ -93,6 +97,7 @@ impl Operation {
             Operation::SessionArchive => "Session archive",
             Operation::SessionDelete => "Session delete",
             Operation::SessionsList => "Session list",
+            Operation::AudioSpeech => "Audio speech",
         }
     }
 }
@@ -153,6 +158,10 @@ const SESSION_RENAME: &[Candidate] = &[candidate(Adapter::Web, "session.rename o
 const SESSION_ARCHIVE: &[Candidate] = &[candidate(Adapter::Web, "session.archive over the tunnel")];
 const SESSION_DELETE: &[Candidate] = &[candidate(Adapter::Web, "session.delete over the tunnel")];
 const SESSIONS_LIST: &[Candidate] = &[candidate(Adapter::Web, "sessions.list over the tunnel")];
+const AUDIO_SPEECH: &[Candidate] = &[candidate(
+    Adapter::Gadget,
+    "voice speak route, configured Muse voice",
+)];
 
 /// The operation registry. Turn events declares its order
 /// per session kind, so it holds two rows; every other
@@ -213,6 +222,11 @@ pub const REGISTRY: &[OperationSpec] = &[
         candidates: SESSIONS_LIST,
         degradation: "no candidate: title resolution and the sweep fail explicitly",
     },
+    OperationSpec {
+        operation: Operation::AudioSpeech,
+        candidates: AUDIO_SPEECH,
+        degradation: "no candidate: speech fails explicitly",
+    },
 ];
 
 /// The ordered candidates for one operation. `main` selects
@@ -236,6 +250,7 @@ pub fn candidates(operation: Operation, main: bool) -> &'static [Candidate] {
         Operation::SessionArchive => SESSION_ARCHIVE,
         Operation::SessionDelete => SESSION_DELETE,
         Operation::SessionsList => SESSIONS_LIST,
+        Operation::AudioSpeech => AUDIO_SPEECH,
     }
 }
 
@@ -332,6 +347,64 @@ pub fn orphan_ids(entries: &[SessionEntry], now_ms: u64) -> Vec<String> {
 struct MarkWindow {
     last: Instant,
     trailing: bool,
+}
+
+/// The audio one speech operation returns: raw bytes and
+/// the content type the HTTP layer answers with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechAudio {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+}
+
+/// The content type of one gadget speak format, when the
+/// service reply carries none.
+fn speech_content_type(format: &str) -> &'static str {
+    match format {
+        "pcm16" => "audio/L16;rate=24000;channels=1",
+        _ => "audio/mpeg",
+    }
+}
+
+/// Decode one speak socket reply into audio. A refusal
+/// carries an error string, a status, or both; a success
+/// carries base64 audio and its content type. Every
+/// failure is a named error, never empty audio.
+fn decode_speech(reply: &Value, format: &str) -> Result<SpeechAudio, String> {
+    if !is_truthy(reply.get("ok").unwrap_or(&Value::Null)) {
+        let cause = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                reply
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .map(|status| format!("status {status}"))
+            })
+            .unwrap_or_else(|| "unexpected reply".to_owned());
+        return Err(format!("audio speech failed: {cause}"));
+    }
+    let encoded = reply
+        .get("audio_base64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "audio speech reply carries no audio".to_string())?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| "audio speech reply carries no valid audio".to_string())?;
+    if bytes.is_empty() {
+        return Err("audio speech reply carries no audio".to_string());
+    }
+    let content_type = reply
+        .get("content_type")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| speech_content_type(format))
+        .to_string();
+    Ok(SpeechAudio {
+        bytes,
+        content_type,
+    })
 }
 
 /// The generic client over the web and gadget adapters.
@@ -632,6 +705,25 @@ impl<G: Gadget + 'static> Client<G> {
         });
     }
 
+    /// The audio speech operation. The gadget adapter is
+    /// the only candidate: the speak route lives on the
+    /// gadget service, and the text reaches no chat, so no
+    /// session starts and the model choice changes nothing.
+    /// `format` is the gadget format, `mp3` or `pcm16`.
+    pub async fn speak(&self, text: &str, format: &str) -> Result<SpeechAudio, String> {
+        let reply = self
+            .gadget
+            .raw(json!({"op": "speak", "text": text, "format": format}))
+            .await
+            .map_err(|err| {
+                log_failure(Operation::AudioSpeech, Adapter::Gadget, &err.to_string());
+                format!("audio speech failed: {err}")
+            })?;
+        decode_speech(&reply, format).inspect_err(|err| {
+            log_failure(Operation::AudioSpeech, Adapter::Gadget, err);
+        })
+    }
+
     /// The web adapter client for a lifecycle operation, or
     /// the explicit missing-credential error, logged in the
     /// registry shape. Lifecycle operations declare the web
@@ -868,6 +960,7 @@ mod tests {
         ] {
             assert_eq!(adapters(operation, false), [Adapter::Web]);
         }
+        assert_eq!(adapters(Operation::AudioSpeech, false), [Adapter::Gadget]);
     }
 
     #[test]
@@ -891,6 +984,7 @@ mod tests {
             Operation::SessionArchive,
             Operation::SessionDelete,
             Operation::SessionsList,
+            Operation::AudioSpeech,
         ] {
             assert!(operations.contains(&operation), "{}", operation.name());
         }
@@ -943,6 +1037,7 @@ mod tests {
             Operation::SessionArchive,
             Operation::SessionDelete,
             Operation::SessionsList,
+            Operation::AudioSpeech,
         ]
         .iter()
         .map(|operation| operation.doc_name())
@@ -1024,5 +1119,87 @@ mod tests {
             entry("other", "work notes", false, now - bound - 1),
         ];
         assert_eq!(orphan_ids(&entries, now), ["old"]);
+    }
+
+    #[test]
+    fn decode_speech_success_and_content_type() {
+        let reply = json!({
+            "ok": true,
+            "audio_base64": STANDARD.encode(b"audio-bytes"),
+            "content_type": "audio/mpeg",
+        });
+        let audio = decode_speech(&reply, "mp3").unwrap();
+        assert_eq!(audio.bytes, b"audio-bytes");
+        assert_eq!(audio.content_type, "audio/mpeg");
+        // No content type in the reply: the format names it.
+        let bare = json!({"ok": true, "audio_base64": STANDARD.encode(b"pcm")});
+        assert_eq!(
+            decode_speech(&bare, "pcm16").unwrap().content_type,
+            "audio/L16;rate=24000;channels=1"
+        );
+        assert_eq!(
+            decode_speech(&bare, "mp3").unwrap().content_type,
+            "audio/mpeg"
+        );
+    }
+
+    #[test]
+    fn decode_speech_named_errors() {
+        let refused = json!({"ok": false, "status": 403, "error": "speak refused"});
+        assert_eq!(
+            decode_speech(&refused, "mp3").unwrap_err(),
+            "audio speech failed: speak refused"
+        );
+        let status_only = json!({"ok": false, "status": 503});
+        assert_eq!(
+            decode_speech(&status_only, "mp3").unwrap_err(),
+            "audio speech failed: status 503"
+        );
+        let bare = json!({"ok": false});
+        assert_eq!(
+            decode_speech(&bare, "mp3").unwrap_err(),
+            "audio speech failed: unexpected reply"
+        );
+        let missing = json!({"ok": true});
+        assert_eq!(
+            decode_speech(&missing, "mp3").unwrap_err(),
+            "audio speech reply carries no audio"
+        );
+        let empty = json!({"ok": true, "audio_base64": ""});
+        assert_eq!(
+            decode_speech(&empty, "mp3").unwrap_err(),
+            "audio speech reply carries no audio"
+        );
+        let invalid = json!({"ok": true, "audio_base64": "not base64!"});
+        assert_eq!(
+            decode_speech(&invalid, "mp3").unwrap_err(),
+            "audio speech reply carries no valid audio"
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_rides_the_gadget_raw_op() {
+        use crate::gadget::fake::{FakeGadget, io_error};
+        let gadget = Arc::new(FakeGadget::new());
+        gadget.raw_replies.lock().unwrap().push_back(Ok(json!({
+            "ok": true,
+            "audio_base64": STANDARD.encode(b"audio-bytes"),
+            "content_type": "audio/mpeg",
+        })));
+        let client = Client::new(Arc::new(Config::test_default()), gadget.clone());
+        let audio = client.speak("hello", "mp3").await.unwrap();
+        assert_eq!(audio.bytes, b"audio-bytes");
+        assert_eq!(
+            gadget.raw_sent.lock().unwrap().as_slice(),
+            [json!({"op": "speak", "text": "hello", "format": "mp3"})]
+        );
+        // A transport failure is a named error, never empty audio.
+        gadget
+            .raw_replies
+            .lock()
+            .unwrap()
+            .push_back(Err(io_error("socket down")));
+        let err = client.speak("hello", "mp3").await.unwrap_err();
+        assert!(err.starts_with("audio speech failed: "), "{err}");
     }
 }
