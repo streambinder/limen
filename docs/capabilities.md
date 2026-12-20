@@ -77,27 +77,38 @@ happens after response bytes reached the client: a mid-stream
 failure ends the stream with an error. Every adapter failure logs
 one line with the operation, the adapter, and the cause.
 
-| Operation            | Gadget only                      | Web only                                | Both                                          |
-| -------------------- | -------------------------------- | --------------------------------------- | --------------------------------------------- |
-| Turn send            | Gadget socket (wait, image)      | Web `chat.stream`, history poll reply   | Gadget socket, web on transport failure       |
-| Turn events          | Gadget subscription, main deltas | Web per-session subscription deltas     | Web subscription for threads, gadget for main |
-| History              | Unavailable                      | Web `chat.history` over the tunnel      | Web `chat.history` over the tunnel            |
-| Cancel on disconnect | Stop wait, drop subscription     | Web `chat.cancel`, thread sessions only | Web `chat.cancel`, thread sessions only       |
-| Mark seen            | Gadget socket op (403, ignored)  | Web seen route over the tunnel          | Web seen route over the tunnel                |
-| Session start        | Unavailable                      | Web `session.start` over the tunnel     | Web `session.start` over the tunnel           |
-| Session rename       | Unavailable                      | Web `session.rename` over the tunnel    | Web `session.rename` over the tunnel          |
-| Session archive      | Unavailable                      | Web `session.archive` over the tunnel   | Web `session.archive` over the tunnel         |
-| Session delete       | Unavailable                      | Web `session.delete` over the tunnel    | Web `session.delete` over the tunnel          |
-| Session list         | Unavailable                      | Web `sessions.list` over the tunnel     | Web `sessions.list` over the tunnel           |
+The gadget token is the credential from pairing. It serves the
+gadget adapter. The web token is derived from the configured web
+session cookie. It serves the web adapter. See
+[Authentication](authentication.md#credential-scopes).
 
-Without a web credential the shim behaves as before: chat works
-through the gadget adapter, thread turns answer through the wait
-path, and a disconnect only stops the wait and drops the
-subscription. Without a gadget credential a web cookie serves
-completions end-to-end: send, live events, and the history poll as
-the reply source of last resort. With neither credential the shim
-refuses to start. An image turn rides the send operation on either
-adapter.
+### Credential capabilities matrix
+
+Each cell starts with one status. **Supported** means the
+credential serves the full operation. **Fallback** means a weaker
+form serves. **Unavailable** means no candidate serves.
+
+| Operation                    | Gadget token only                                                                  | Web token only                                                               | Both credentials                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Turn send                    | Supported: wait path, widget distillation, image input, device identity            | Fallback: `chat.stream` send, reply by history poll                          | Supported: gadget first, web after a gadget transport failure                       |
+| Turn events (main session)   | Supported: live deltas from the gadget subscription                                | Fallback: unscoped web subscription deltas                                   | Supported: gadget first, web if gadget events fail before the first byte            |
+| Turn events (side session)   | Fallback: no side deltas, the wait text is the reply                               | Supported: live deltas from a per-session web subscription                   | Supported: web first, gadget if web events fail before the first byte               |
+| History                      | Unavailable: no history candidate                                                  | Supported: `chat.history` over the tunnel                                    | Supported: web `chat.history` over the tunnel                                       |
+| Cancel on disconnect         | Fallback: local stop only, the turn may still complete                             | Supported for side sessions: `chat.cancel` over the tunnel                   | Supported for side sessions: web `chat.cancel`; main session is a local stop only   |
+| Mark seen                    | Fallback: socket op sent, scope denial ignored, session stays unread               | Supported for side sessions: seen route over the tunnel                      | Supported for side sessions: web seen route, no gadget fallback on web failure      |
+| Session start                | Unavailable                                                                        | Supported: `session.start` over the tunnel                                   | Supported: web `session.start` over the tunnel                                      |
+| Session rename               | Unavailable                                                                        | Supported: `session.rename` over the tunnel                                  | Supported: web `session.rename` over the tunnel                                     |
+| Session archive              | Unavailable                                                                        | Supported: `session.archive` over the tunnel                                 | Supported: web `session.archive` over the tunnel                                    |
+| Session delete               | Unavailable                                                                        | Supported: `session.delete` over the tunnel                                  | Supported: web `session.delete` over the tunnel                                     |
+| Session list                 | Unavailable                                                                        | Supported: `sessions.list` over the tunnel                                   | Supported: web `sessions.list` over the tunnel                                      |
+| Title resolution             | Unavailable: resolution needs the web session list, start, and rename              | Supported: newest non-archived exact-title match, or create and rename       | Supported: web resolves the title, gadget stays first for turn send                 |
+| Volatile models              | Unavailable: explicit missing-credential error, no session starts                  | Supported: start and rename per request, archive or delete at close, sweep   | Supported: web owns the lifecycle, gadget stays first for turn send                 |
+| Identity and model discovery | Supported: identity query names the default model, declared models add to the list | Fallback: no identity query and no discovered default, declared models serve | Supported: gadget identity names the default model, declared models add to the list |
+
+A deployment with one credential keeps each operation in the form
+its column states. Both credentials give the strongest candidate
+for each operation. An image turn rides the send operation on
+either adapter.
 
 The main session has no thread ID the shim can address, so a
 disconnect in the main session never cancels the turn, even with
@@ -114,8 +125,9 @@ missing-credential error and no session starts. The
 tunnel history are proven live. The image item of `chat.stream`
 is not proven live. The seen route is VM-local: plain HTTPS
 answers 404 for it (proven live, cycle 006), so the mark rides
-the tunnel like the cancel. The models list comes from explicit
-operator configuration only; no session list call feeds it.
+the tunnel like the cancel. The models list comes from identity
+discovery and explicit operator configuration. No session list
+call feeds it.
 
 ## Widget distillation
 

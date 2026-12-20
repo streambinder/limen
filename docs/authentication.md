@@ -71,6 +71,11 @@ the web adapter. See [Routing](capabilities.md#routing).
 
 ## Credential scopes
 
+The
+[credential capabilities matrix](capabilities.md#credential-capabilities-matrix)
+lists each operation for the gadget token, the web token, and
+both credentials together.
+
 The shim authenticates with a gadget credential. The gadget
 credential reaches the chat routes only: history, stream, subscribe,
 and stream events. It does not reach session management routes:

@@ -77,9 +77,10 @@ impl Operation {
         }
     }
 
-    /// The operation name in the documentation routing
-    /// table. The registry test checks the table lists
-    /// exactly these names.
+    /// The operation name in the credential capabilities
+    /// matrix. The registry test checks the matrix lists
+    /// exactly these names, with turn events split by
+    /// session kind.
     pub fn doc_name(self) -> &'static str {
         match self {
             Operation::TurnSend => "Turn send",
@@ -909,8 +910,10 @@ mod tests {
 
     #[test]
     fn docs_routing_table_matches_registry() {
-        // FR-014: the documentation routing table lists
-        // exactly the registry operations.
+        // FR-014: the credential capabilities matrix lists
+        // exactly the registry operations, with turn events
+        // split by session kind, plus the composed title,
+        // volatile, and identity capabilities.
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/capabilities.md");
         let docs = std::fs::read_to_string(&path).unwrap();
@@ -942,8 +945,21 @@ mod tests {
             Operation::SessionsList,
         ]
         .iter()
-        .map(|operation| operation.doc_name().to_string())
+        .map(|operation| operation.doc_name())
+        .filter(|name| *name != Operation::TurnEvents.doc_name())
+        .map(str::to_string)
         .collect();
+        expected.extend(
+            [
+                "Turn events (main session)",
+                "Turn events (side session)",
+                "Title resolution",
+                "Volatile models",
+                "Identity and model discovery",
+            ]
+            .iter()
+            .map(|name| name.to_string()),
+        );
         expected.sort();
         assert_eq!(rows, expected);
     }
