@@ -23,11 +23,11 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::client::{Adapter, Client, Operation, candidates, log_failure};
-use crate::config::{ApiKey, CloseStrategy, Config, KeyScope, MAX_WAIT_S, ModelKind, log};
+use crate::config::{ApiKey, CloseStrategy, Config, MAX_WAIT_S, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::json::{is_truthy, py_str, python_dumps};
-use crate::model::{declared_model_list, model_list, resolve_model};
+use crate::model::{model_list, reachable_names, resolve_session_source, select_omitted_model};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::tools::{
@@ -63,14 +63,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthOutcome {
     Open,
-    Allowed(Option<KeyScope>),
+    Allowed(Option<HashSet<String>>),
     Denied,
 }
 
 /// Check the `Authorization: Bearer <key>` header against the
 /// configured keys, in constant time. A matching key carries its
-/// scope: `None` is full access, `Some` holds the sessions or
-/// the declared models the key may use.
+/// scope: `None` is full access, `Some` holds the model
+/// names the key may use.
 pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcome {
     if api_keys.is_empty() {
         return AuthOutcome::Open;
@@ -87,22 +87,6 @@ pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcom
     {
         Some(matched) => AuthOutcome::Allowed(matched.scope.clone()),
         None => AuthOutcome::Denied,
-    }
-}
-
-/// A resolved session is in scope when the key has no scope, or
-/// the session ID is one of the legacy scope UUIDs. The main
-/// chat has no session ID, so it sits outside every scope. A
-/// model-scoped key reaches declared models only, never a
-/// legacy alias address.
-fn session_allowed(scope: &Option<KeyScope>, session_id: &Option<String>) -> bool {
-    match scope {
-        None => true,
-        Some(KeyScope::Sessions(allowed)) => match session_id {
-            Some(id) => allowed.contains(id),
-            None => false,
-        },
-        Some(KeyScope::Models(_)) => false,
     }
 }
 
@@ -473,36 +457,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             AuthOutcome::Open => None,
             AuthOutcome::Allowed(scope) => scope,
         };
-        if !self.config.models.is_empty() {
-            // Declared models are the whole list, filtered by
-            // token scope. A legacy session-scoped key sees
-            // the session-bound declarations in its scope.
-            let allowed: Option<HashSet<String>> = match &scope {
-                None => None,
-                Some(KeyScope::Models(set)) => Some(set.clone()),
-                Some(KeyScope::Sessions(set)) => Some(
-                    self.config
-                        .models
-                        .iter()
-                        .filter(|model| {
-                            matches!(&model.kind, ModelKind::Session(uuid) if set.contains(uuid))
-                        })
-                        .map(|model| model.name.clone())
-                        .collect(),
-                ),
-            };
-            return json_response(
-                StatusCode::OK,
-                &json!({"object": "list", "data": declared_model_list(&self.config.models, self.config.context_window, allowed.as_ref())}),
-            );
-        }
-        let legacy_scope = match &scope {
-            Some(KeyScope::Sessions(set)) => Some(set),
-            _ => None,
-        };
+        // The default model plus the declared models,
+        // flat and lowercase, filtered by token scope.
+        let names = reachable_names(&self.config, &scope);
         json_response(
             StatusCode::OK,
-            &json!({"object": "list", "data": model_list(&self.config.model_aliases, self.config.context_window, &self.config.session_aliases, legacy_scope)}),
+            &json!({"object": "list", "data": model_list(&names, self.config.context_window)}),
         )
     }
 
@@ -615,15 +575,44 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
             })
             .unwrap_or_default();
-        let model = model_raw.trim().to_string();
-        if model.is_empty() {
+        // Every exposed name is lowercase; the request
+        // name is lowercased and matched case-insensitively.
+        let explicit = model_raw.trim().to_ascii_lowercase();
+        let reachable = reachable_names(&self.config, &scope);
+        let model = if explicit.is_empty() {
+            // Omitted model, by precedence: the single
+            // reachable model of the token, then the
+            // default when the token reaches it.
+            match select_omitted_model(&reachable, self.config.default_model.as_deref()) {
+                Some(model) => model,
+                None => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error": {"message": "no model specified and the token does not resolve to one model"}}),
+                    );
+                }
+            }
+        } else if reachable.contains(&explicit) {
+            explicit
+        } else if crate::model::exposed_names(&self.config).contains(&explicit) {
+            // A real model outside the token scope.
+            return deny();
+        } else {
+            // Unknown names, slash forms included, do not exist.
             return json_response(
-                StatusCode::BAD_REQUEST,
-                &json!({"error": {"message": "no model specified"}}),
+                StatusCode::NOT_FOUND,
+                &json!({"error": {
+                    "message": format!("The model `{explicit}` does not exist"),
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found",
+                }}),
             );
-        }
+        };
         // The session source is the X-Session-Id header, then the
-        // session_id body field, then the user body field.
+        // session_id body field, then the user body field. It
+        // routes the default model only: a declared model owns
+        // its session.
         let session_source: Option<String> =
             session_header.filter(|h| !h.is_empty()).or_else(|| {
                 [body.get("session_id"), body.get("user")]
@@ -632,28 +621,14 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     .find(|v| is_truthy(v))
                     .map(py_str)
             });
-        // A declared model owns its session: the session
-        // source does not apply, and the declaration wins
-        // over a legacy alias of the same name. Every other
-        // model keeps the established alias addressing.
         let declared = self
             .config
             .models
             .iter()
-            .find(|decl| decl.name.eq_ignore_ascii_case(&model))
+            .find(|decl| decl.name == model)
             .cloned();
         let mut volatile: Option<VolatileGuard<G>> = None;
-        let (session_id, prompt_name) = if let Some(decl) = declared {
-            let allowed = match &scope {
-                None => true,
-                Some(KeyScope::Models(set)) => set.contains(&decl.name),
-                Some(KeyScope::Sessions(set)) => {
-                    matches!(&decl.kind, ModelKind::Session(uuid) if set.contains(uuid))
-                }
-            };
-            if !allowed {
-                return deny();
-            }
+        let (session_id, custom_prompt) = if let Some(decl) = declared {
             if listen_only && matches!(decl.kind, ModelKind::Volatile(_)) {
                 return json_response(
                     StatusCode::BAD_REQUEST,
@@ -689,7 +664,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
             };
             match resolved {
-                Ok(session_id) => (Some(session_id), Some(decl.name.clone())),
+                Ok(session_id) => {
+                    let custom = decl
+                        .prompt
+                        .clone()
+                        .or_else(|| self.config.model_prompts.get(&decl.name).cloned());
+                    (Some(session_id), custom)
+                }
                 Err(err) => {
                     return json_response(
                         StatusCode::BAD_GATEWAY,
@@ -698,33 +679,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }
             }
         } else {
-            let route = match resolve_model(
-                &model,
-                session_source.as_deref(),
-                &self.config.model_aliases,
-                &self.config.session_aliases,
-            ) {
-                Ok(route) => route,
-                Err(err) => {
-                    return json_response(
-                        StatusCode::from_u16(err.status).unwrap(),
-                        &json!({"error": {
-                            "message": err.message,
-                            "type": "invalid_request_error",
-                            "param": "model",
-                            "code": err.code,
-                        }}),
-                    );
-                }
-            };
-            // A scoped key reaches only its sessions: the check applies
-            // to the resolved session ID, so every spelling of a
-            // session (name, UUID, label, session source) passes the
-            // same check, and the main chat is denied.
-            if !session_allowed(&scope, &route.session_id) {
-                return deny();
-            }
-            (route.session_id, route.session_alias)
+            // The default model: the session source picks
+            // the session, or the main chat when there is
+            // none.
+            (
+                session_source.as_deref().and_then(resolve_session_source),
+                None,
+            )
         };
         // The session for the mark_seen call: cloned before the
         // turn moves the resolved id away. A volatile session
@@ -734,12 +695,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         } else {
             session_id.clone()
         };
-        // A named session or declared model may carry its own
-        // prompt: it goes first, as a system line, ahead of
-        // the request's own messages and of the tools appendix.
-        if let Some(name) = &prompt_name
-            && let Some(custom) = self.config.session_prompts.get(name)
-        {
+        // A declared model may carry its own prompt: the
+        // per-model prompt key first, then the JSON prompt
+        // map. It goes first, as a system line, ahead of
+        // the request's own messages and of the tools
+        // appendix.
+        if let Some(custom) = &custom_prompt {
             prompt = format!("system: {custom}\n\n{prompt}");
         }
         let cid = Uuid::new_v4().simple().to_string();
@@ -1855,7 +1816,7 @@ mod tests {
 
     fn turn_body(thread: &str) -> String {
         format!(
-            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "wait_reply": false, "model": "muse/{thread}"}}"#
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "wait_reply": false, "model": "muse", "session_id": "{thread}"}}"#
         )
     }
 
@@ -2023,41 +1984,28 @@ mod tests {
         }
     }
 
-    fn scoped_key(key: &str, sessions: &[&str]) -> ApiKey {
+    fn scoped_key(key: &str, models: &[&str]) -> ApiKey {
         ApiKey {
             key: key.to_string(),
-            scope: Some(KeyScope::Sessions(
-                sessions.iter().map(|s| s.to_string()).collect(),
-            )),
+            scope: Some(models.iter().map(|s| s.to_string()).collect()),
         }
     }
 
-    fn model_scoped_key(key: &str, models: &[&str]) -> ApiKey {
-        ApiKey {
-            key: key.to_string(),
-            scope: Some(KeyScope::Models(
-                models.iter().map(|s| s.to_string()).collect(),
-            )),
-        }
-    }
-
-    /// One full-access key, one key scoped to the `alice` session.
+    /// One key scoped to the declared `alice` model, with
+    /// a second declared model `bob` beside the default.
     fn config_scoped() -> Config {
         Config {
-            api_keys: vec![scoped_key(
-                "scoped",
-                &["12345678-1234-1234-1234-1234567890ab"],
-            )],
-            session_aliases: std::collections::HashMap::from([
-                (
-                    "alice".to_string(),
-                    "12345678-1234-1234-1234-1234567890ab".to_string(),
+            api_keys: vec![scoped_key("scoped", &["alice"])],
+            models: vec![
+                decl(
+                    "alice",
+                    ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
                 ),
-                (
-                    "bob".to_string(),
-                    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
                 ),
-            ]),
+            ],
             ..config_open()
         }
     }
@@ -2086,31 +2034,11 @@ mod tests {
             authorize(&keys, Some("Bearer k2")),
             AuthOutcome::Allowed(None)
         );
-        let scoped = vec![scoped_key("s1", &["12345678-1234-1234-1234-1234567890ab"])];
+        let scoped = vec![scoped_key("s1", &["alice"])];
         assert_eq!(
             authorize(&scoped, Some("Bearer s1")),
-            AuthOutcome::Allowed(Some(KeyScope::Sessions(HashSet::from([
-                "12345678-1234-1234-1234-1234567890ab".to_string()
-            ]))))
+            AuthOutcome::Allowed(Some(HashSet::from(["alice".to_string()])))
         );
-    }
-
-    #[test]
-    fn session_allowed_cases() {
-        assert!(session_allowed(&None, &None));
-        assert!(session_allowed(&None, &Some("x".to_string())));
-        let scope = Some(KeyScope::Sessions(HashSet::from(["a".to_string()])));
-        assert!(!session_allowed(&scope, &None));
-        assert!(session_allowed(&scope, &Some("a".to_string())));
-        assert!(!session_allowed(&scope, &Some("b".to_string())));
-        assert!(!session_allowed(
-            &Some(KeyScope::Sessions(HashSet::new())),
-            &Some("a".to_string())
-        ));
-        // A model-scoped key never reaches a legacy address.
-        let model_scope = Some(KeyScope::Models(HashSet::from(["scratch".to_string()])));
-        assert!(!session_allowed(&model_scope, &Some("a".to_string())));
-        assert!(!session_allowed(&model_scope, &None));
     }
 
     #[test]
@@ -2155,9 +2083,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_models_lists_configured_aliases() {
+    async fn get_models_lists_default_and_declared_flat() {
         let config = Config {
-            model_aliases: vec!["muse".to_string(), "other".to_string()],
+            models: vec![
+                decl("guest", ModelKind::Volatile(CloseStrategy::Delete)),
+                decl("scratch", ModelKind::Volatile(CloseStrategy::Archive)),
+            ],
             ..config_open()
         };
         let gadget = Arc::new(FakeGadget::new());
@@ -2171,31 +2102,7 @@ mod tests {
             .iter()
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["muse", "other"]);
-    }
-
-    #[tokio::test]
-    async fn get_models_lists_session_aliases() {
-        let config = Config {
-            model_aliases: vec!["muse".to_string()],
-            session_aliases: std::collections::HashMap::from([(
-                "alice".to_string(),
-                "12345678-1234-1234-1234-1234567890ab".to_string(),
-            )]),
-            ..config_open()
-        };
-        let gadget = Arc::new(FakeGadget::new());
-        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
-        let (status, _, raw) = http_request(server.port, "GET", "/v1/models", None, &[]).await;
-        assert_eq!(status, 200);
-        let body = json_body(&raw);
-        let ids: Vec<&str> = body["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| m["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["muse", "muse/alice"]);
+        assert_eq!(ids, ["muse", "guest", "scratch"]);
     }
 
     #[tokio::test]
@@ -2230,7 +2137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_models_scoped_lists_only_its_session() {
+    async fn get_models_scoped_lists_only_its_model() {
         let gadget = Arc::new(FakeGadget::new());
         let server = serve_with(config_scoped(), gadget, Arc::new(FakeReplyWait::new())).await;
         let (status, _, raw) = http_request(
@@ -2249,7 +2156,7 @@ mod tests {
             .iter()
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["muse", "muse/alice"]);
+        assert_eq!(ids, ["alice"]);
     }
 
     #[tokio::test]
@@ -2330,7 +2237,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_scoped_key_to_its_session_succeeds() {
+    async fn post_scoped_key_to_its_model_succeeds() {
         let gadget = gadget_with_reply(json!({"ok": true, "response": "plain answer"}));
         let server = serve_with(
             config_scoped(),
@@ -2340,7 +2247,7 @@ mod tests {
         .await;
         let (status, _, raw) = post(
             server.port,
-            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/alice"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "alice"}"#,
             &[("Authorization", "Bearer scoped")],
         )
         .await;
@@ -2358,19 +2265,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_scoped_key_to_its_uuid_succeeds() {
-        let (status, _) = scoped_post(
-            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/12345678-1234-1234-1234-1234567890ab"}"#,
+    async fn post_scoped_key_prefixed_address_is_404() {
+        let (status, raw) = scoped_post(
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/alice"}"#,
             &[("Authorization", "Bearer scoped")],
         )
         .await;
-        assert_eq!(status, 200);
+        assert_eq!(status, 404, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
     }
 
     #[tokio::test]
-    async fn post_scoped_key_to_other_session_is_403() {
+    async fn post_scoped_key_to_other_model_is_403() {
         let (status, raw) = scoped_post(
-            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/bob"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "bob"}"#,
             &[("Authorization", "Bearer scoped")],
         )
         .await;
@@ -2379,18 +2287,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_scoped_key_to_other_uuid_is_403() {
+    async fn post_scoped_key_uuid_address_is_404() {
         let (status, raw) = scoped_post(
             r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}"#,
             &[("Authorization", "Bearer scoped")],
         )
         .await;
-        assert_eq!(status, 403);
-        assert_denied(&raw);
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
     }
 
     #[tokio::test]
-    async fn post_scoped_key_bare_alias_is_403() {
+    async fn post_scoped_key_default_model_is_403() {
         let (status, raw) = scoped_post(
             r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
             &[("Authorization", "Bearer scoped")],
@@ -2401,21 +2309,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_scoped_key_main_is_403() {
-        let (status, raw) = scoped_post(
+    async fn post_scoped_key_main_address_is_404() {
+        let (status, _) = scoped_post(
             r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/main"}"#,
             &[("Authorization", "Bearer scoped")],
         )
         .await;
-        assert_eq!(status, 403);
-        assert_denied(&raw);
+        assert_eq!(status, 404);
     }
 
     #[tokio::test]
     async fn post_scoped_key_label_source_is_403() {
-        // A session source naming the scoped session maps to the
-        // label UUID, not to the alias UUID, so the resolved
-        // session is outside the scope.
+        // The default model sits outside the scope, with
+        // or without a session source.
         let (status, raw) = scoped_post(
             r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse"}"#,
             &[
@@ -2431,7 +2337,7 @@ mod tests {
     #[tokio::test]
     async fn post_scoped_key_model_wins_over_source() {
         let (status, _) = scoped_post(
-            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/alice"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "alice"}"#,
             &[
                 ("Authorization", "Bearer scoped"),
                 ("X-Session-Id", "bob"),
@@ -2442,7 +2348,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_full_key_reaches_any_session() {
+    async fn post_full_key_reaches_any_model() {
         let config = Config {
             api_keys: vec![api_key("full")],
             ..config_scoped()
@@ -2451,7 +2357,7 @@ mod tests {
         let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
         let (status, _, _) = post(
             server.port,
-            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "muse/bob"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "wait_reply": false, "model": "bob"}"#,
             &[("Authorization", "Bearer full")],
         )
         .await;
@@ -2636,7 +2542,7 @@ mod tests {
             gadget,
             config,
             &format!(
-                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "wait_reply": false, "model": "muse/{thread}"}}"#
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "wait_reply": false, "model": "muse", "session_id": "{thread}"}}"#
             ),
         )
         .await
@@ -2968,7 +2874,7 @@ mod tests {
             gadget.clone(),
             Arc::new(FakeReplyWait::panicking()),
             &format!(
-                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{thread}"}}"#
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse", "session_id": "{thread}"}}"#
             ),
         )
         .await;
@@ -2988,7 +2894,7 @@ mod tests {
                 .await
                 .port,
             &format!(
-                r#"{{"messages": [{{"role": "user", "content": "what is 17 times 23?"}}], "model": "muse/{thread}", "stream": true,
+                r#"{{"messages": [{{"role": "user", "content": "what is 17 times 23?"}}], "model": "muse", "session_id": "{thread}", "stream": true,
                     "tools": [{{"type": "function", "function": {{"name": "multiply", "description": "Multiply"}}}}]}}"#
             ),
             &[],
@@ -3014,7 +2920,7 @@ mod tests {
             gadget.clone(),
             Arc::new(FakeReplyWait::new()),
             &format!(
-                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{thread}", "listen_only": true}}"#
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse", "session_id": "{thread}", "listen_only": true}}"#
             ),
         )
         .await;
@@ -3093,7 +2999,7 @@ mod tests {
             gadget.clone(),
             config_no_mark_read(),
             &format!(
-                r#"{{"messages": [{{"role": "user", "content": "what is 17 times 23?"}}], "model": "muse/{thread}",
+                r#"{{"messages": [{{"role": "user", "content": "what is 17 times 23?"}}], "model": "muse", "session_id": "{thread}",
                     "tools": [{{"type": "function", "function": {{"name": "multiply", "description": "Multiply"}}}}]}}"#
             ),
         )
@@ -3122,7 +3028,7 @@ mod tests {
         let (status, content_type, _) = post(
             server.port,
             &format!(
-                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{thread}"}}"#
+                r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse", "session_id": "{thread}"}}"#
             ),
             &[],
         )
@@ -3603,7 +3509,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_model_slash_uuid_wins_over_header() {
+    async fn post_session_header_wins_over_body_field() {
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "text", "response": "r"}));
         let server = serve_with(
             config_open(),
@@ -3613,7 +3519,7 @@ mod tests {
         .await;
         let (status, _, _) = post(
             server.port,
-            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "muse/12345678-1234-1234-1234-1234567890ab"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "muse", "session_id": "12345678-1234-1234-1234-1234567890ab"}"#,
             &[("X-Session-Id", "sess-9")],
         )
         .await;
@@ -3623,7 +3529,9 @@ mod tests {
             *calls,
             vec![(
                 "user: hi".to_string(),
-                Some("12345678-1234-1234-1234-1234567890ab".to_string()),
+                // The header label maps to its UUIDv5 and
+                // wins over the body session field.
+                Some("22322fab-9225-5897-ab91-a496539de9ba".to_string()),
                 Some(30),
                 None
             )]
@@ -3669,15 +3577,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_completion_prepends_session_prompt() {
+    async fn post_completion_prepends_model_prompt() {
+        let mut alice = decl(
+            "alice",
+            ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+        );
+        alice.prompt = Some("Answer only the request.".to_string());
         let config = Config {
-            session_aliases: std::collections::HashMap::from([(
+            models: vec![alice],
+            model_prompts: std::collections::HashMap::from([(
                 "alice".to_string(),
-                "12345678-1234-1234-1234-1234567890ab".to_string(),
-            )]),
-            session_prompts: std::collections::HashMap::from([(
-                "alice".to_string(),
-                "You are talking to Alice, who likes short answers.".to_string(),
+                "The map prompt loses.".to_string(),
             )]),
             ..config_open()
         };
@@ -3685,33 +3595,46 @@ mod tests {
         let (status, _, raw) = completion_case_with_config(
             gadget.clone(),
             config,
-            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "muse/alice"}"#,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "Alice"}"#,
         )
         .await;
         assert_eq!(status, 200);
-        assert_eq!(json_body(&raw)["choices"][0]["message"]["content"], "hi");
-        let (sent_prompt, sent_session) = {
-            let calls = gadget.ask_calls.lock().unwrap();
-            assert_eq!(calls.len(), 1);
-            (calls[0].0.clone(), calls[0].1.clone())
-        };
+        assert_eq!(json_body(&raw)["model"], "alice");
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "system: Answer only the request.\n\nuser: hi");
         assert_eq!(
-            sent_prompt,
-            "system: You are talking to Alice, who likes short answers.\n\nuser: hi"
-        );
-        assert_eq!(
-            sent_session,
+            calls[0].1,
             Some("12345678-1234-1234-1234-1234567890ab".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn post_completion_json_prompt_map_still_applies() {
+        let config = Config {
+            models: vec![decl(
+                "alice",
+                ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+            )],
+            model_prompts: std::collections::HashMap::from([(
+                "alice".to_string(),
+                "You are talking to Alice, who likes short answers.".to_string(),
+            )]),
+            ..config_open()
+        };
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi", "response": "r"}));
-        let (status, _, raw) = completion_case_with_config(
+        let (status, _, _) = completion_case_with_config(
             gadget.clone(),
-            config_open(),
-            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "muse/alice"}"#,
+            config,
+            r#"{"messages": [{"role": "user", "content": "hi"}], "model": "alice"}"#,
         )
         .await;
-        assert_eq!(status, 400);
-        assert_error_contains(&raw, "Invalid model");
+        assert_eq!(status, 200);
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(
+            calls[0].0,
+            "system: You are talking to Alice, who likes short answers.\n\nuser: hi"
+        );
     }
 
     #[tokio::test]
@@ -3762,15 +3685,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_missing_model_is_400() {
-        let gadget = Arc::new(FakeGadget::new());
+    async fn post_omitted_model_uses_default() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "main answer"}));
         let (status, _, raw) = completion_case(
-            gadget,
+            gadget.clone(),
             r#"{"messages": [{"role": "user", "content": "hi"}]}"#,
         )
         .await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["model"], "muse");
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(calls[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn post_omitted_model_single_model_token() {
+        let config = Config {
+            api_keys: vec![scoped_key("scoped", &["alice"])],
+            models: vec![
+                decl(
+                    "alice",
+                    ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+                ),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_open()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi alice"}));
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["model"], "alice");
+        let calls = gadget.ask_calls.lock().unwrap();
+        assert_eq!(
+            calls[0].1,
+            Some("12345678-1234-1234-1234-1234567890ab".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn post_omitted_model_multi_scope_without_default_is_400() {
+        let config = Config {
+            api_keys: vec![scoped_key("scoped", &["alice", "bob"])],
+            models: vec![
+                decl(
+                    "alice",
+                    ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+                ),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_open()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi"}));
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
         assert_eq!(status, 400);
-        assert_error_contains(&raw, "no model specified");
+        assert_error_contains(&raw, "does not resolve to one model");
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        // A scope including the default resolves to it.
+        let config = Config {
+            api_keys: vec![scoped_key("scoped", &["alice", "muse"])],
+            models: vec![decl(
+                "alice",
+                ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+            )],
+            ..config_open()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "main answer"}));
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["model"], "muse");
     }
 
     #[tokio::test]
@@ -3787,15 +3793,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_bad_model_conversation_is_400() {
+    async fn post_prefixed_model_is_404() {
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "text"}));
         let (status, _, raw) = completion_case(
             gadget.clone(),
             r#"{"messages": [{"role": "user", "content": "hi"}], "model": "muse/not-a-uuid"}"#,
         )
         .await;
-        assert_eq!(status, 400);
-        assert_eq!(json_body(&raw)["error"]["code"], "invalid_model");
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
         assert!(gadget.ask_calls.lock().unwrap().is_empty());
     }
 
@@ -4286,7 +4292,7 @@ mod tests {
         ]));
         let (status, _, raw) = stream_case(
             gadget.clone(),
-            r#", "wait_reply": false, "model": "muse/12345678-1234-1234-1234-1234567890ab""#,
+            r#", "wait_reply": false, "model": "muse", "session_id": "12345678-1234-1234-1234-1234567890ab""#,
         )
         .await;
         assert_eq!(status, 200);
@@ -4813,7 +4819,7 @@ mod tests {
 
     fn thread_stream_body() -> String {
         format!(
-            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse/{THREAD_ID}"}}"#
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "stream": true, "model": "muse", "session_id": "{THREAD_ID}"}}"#
         )
     }
 
@@ -4908,7 +4914,7 @@ mod tests {
         ))
         .await;
         let body = format!(
-            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "model": "muse/{THREAD_ID}"}}"#
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "model": "muse", "session_id": "{THREAD_ID}"}}"#
         );
         let (status, _, raw) = post(server.port, &body, &[]).await;
         assert_eq!(status, 200);
@@ -4932,7 +4938,7 @@ mod tests {
         ))
         .await;
         let body = format!(
-            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "model": "muse/{THREAD_ID}"}}"#
+            r#"{{"messages": [{{"role": "user", "content": "hi"}}], "model": "muse", "session_id": "{THREAD_ID}"}}"#
         );
         let (status, _, _) = post(server.port, &body, &[]).await;
         assert_eq!(status, 502);
@@ -4973,6 +4979,7 @@ mod tests {
         ModelDecl {
             name: name.to_string(),
             kind,
+            prompt: None,
         }
     }
 
@@ -5220,8 +5227,8 @@ mod tests {
         let config = Config {
             api_keys: vec![
                 api_key("full"),
-                model_scoped_key("scoped", &["scratch"]),
-                scoped_key("legacy", &[THREAD_ID]),
+                scoped_key("scoped", &["scratch"]),
+                scoped_key("pair", &["alice", "work"]),
             ],
             models: vec![
                 decl("alice", ModelKind::Session(THREAD_ID.to_string())),
@@ -5249,7 +5256,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        assert_eq!(list(&raw), ["alice", "scratch", "work"]);
+        assert_eq!(list(&raw), ["muse", "alice", "scratch", "work"]);
         let (_, _, raw) = http_request(
             server.port,
             "GET",
@@ -5264,16 +5271,16 @@ mod tests {
             "GET",
             "/v1/models",
             None,
-            &[("Authorization", "Bearer legacy")],
+            &[("Authorization", "Bearer pair")],
         )
         .await;
-        assert_eq!(list(&raw), ["alice"]);
+        assert_eq!(list(&raw), ["alice", "work"]);
     }
 
     #[tokio::test]
     async fn model_scoped_key_reaches_only_its_model() {
         let config = Config {
-            api_keys: vec![model_scoped_key("scoped", &["alice"])],
+            api_keys: vec![scoped_key("scoped", &["alice"])],
             models: vec![
                 decl("alice", ModelKind::Session(THREAD_ID.to_string())),
                 decl(
@@ -5300,7 +5307,7 @@ mod tests {
         .await;
         assert_eq!(status, 403);
         assert_denied(&raw);
-        // The legacy alias address stays out of a model scope.
+        // The default model stays out of a model scope.
         let (status, _, _) = post(
             server.port,
             r#"{"model": "muse", "messages": [{"role": "user", "content": "hi"}]}"#,
@@ -5311,20 +5318,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn declared_model_wins_over_legacy_alias() {
+    async fn declared_model_wins_over_default_name() {
         let config = Config {
-            session_aliases: std::collections::HashMap::from([(
-                "alice".to_string(),
-                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
-            )]),
-            models: vec![decl("alice", ModelKind::Session(THREAD_ID.to_string()))],
+            models: vec![decl("muse", ModelKind::Session(THREAD_ID.to_string()))],
             ..config_open()
         };
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi"}));
         let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = http_request(server.port, "GET", "/v1/models", None, &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["data"].as_array().unwrap().len(), 1);
         let (status, _, _) = post(
             server.port,
-            r#"{"model": "alice", "messages": [{"role": "user", "content": "hi"}]}"#,
+            r#"{"model": "MUSE", "messages": [{"role": "user", "content": "hi"}]}"#,
             &[],
         )
         .await;

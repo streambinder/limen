@@ -165,10 +165,11 @@ the app. See [Configuration](configuration.md#web-channel).
 
 ## Models and health
 
-`GET /v1/models` lists exactly the declared models,
-filtered by the key scope. Each entry also reports
+`GET /v1/models` lists the default model plus the
+declared models, flat and lowercase, filtered by the
+key scope. Each entry also reports
 `context_window`, from `SHIM_CONTEXT_WINDOW` (default
-1000000). See [Declared models](#declared-models).
+1000000). See [Models](#models).
 `GET /healthz` returns 200 when the gadget socket exists
 and 503 when it does not. The health endpoint needs no key.
 
@@ -227,12 +228,15 @@ Rules, enforced by the shim before the turn is sent:
 A request that breaks a rule gets a 400 with the reason in the
 error message. The `detail` field, when present, is ignored.
 
-## Declared models
+## Models
 
-The operator declares the exposed models explicitly, one
-environment key per model: `SHIM_MODEL_<NAME>`. The exposed
-name is the suffix in lowercase, so a name holds letters,
-digits, and underscores. The value says what the model binds
+With no model configuration, the shim exposes one model
+bound to the main session, named with the agent name
+lowercased. The operator declares more models explicitly,
+one environment key per model: `SHIM_MODEL_<NAME>`. The
+exposed name is the suffix in lowercase, so a name holds
+letters, digits, and underscores. Declared models add to
+the default model. The value says what the model binds
 to:
 
 - `volatile`: a fresh session per request. The shim creates
@@ -268,17 +272,30 @@ history, because the created session is empty. Listen-only
 on a volatile model is a 400: a fresh session holds no turn
 to observe.
 
-Model matching is case-insensitive: `scratch` and `Scratch`
-name the same model. A client that sends no model gets a 400. An unknown model gets a 404 with code
+Model matching is case-insensitive: `scratch` and
+`Scratch` name the same model, and every exposed name is
+lowercase. An unknown model gets a 404 with code
 `model_not_found`. A key scoped with `key=model1+model2`
-reaches only those declared models. See
+reaches only those models; a scope that excludes the
+default model blocks it. A client that sends no model
+gets the single model its key reaches, or the default
+model when the key reaches it; otherwise the answer is
+a 400. See
 [Configuration](configuration.md#environment-variables).
 
-`SHIM_SESSION_PROMPTS` maps a model name to a custom prompt,
-as a JSON object. The prompt is prepended to the turn as a
-system line, ahead of the request's own messages and of the
-tools appendix. A prompt for a name with no declared model
-is a startup error, and the shim refuses to start.
+`SHIM_MODEL_<NAME>_PROMPT` declares the prompt of one
+model, beside its model key. The prompt is prepended to
+the turn as a system line, ahead of the request's own
+messages and of the tools appendix. A prompt key with
+no model key is a startup error, and the shim refuses
+to start.
+
+The default model routes through a session source: the
+`X-Session-Id` header, then the `session_id` body
+field, then the `user` body field. A UUID names that
+session, `main` names the main chat, and any other
+value is a label mapped to a stable session. Declared
+models own their session and ignore the source.
 
 To find a session UUID, create a conversation in the Muse
 app and ask the Muse in that conversation for its session

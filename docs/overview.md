@@ -46,10 +46,11 @@ redeploys.
 
 The gadget credential is narrower than a web credential. It
 cannot list conversations or resolve them by name. The
-operator declares the exposed models explicitly, and a web
+operator declares more models explicitly beside the
+default main-session model, and a web
 credential adds session lifecycle operations: volatile
 sessions, title resolution, and the orphan sweep. See
-[Declared models](capabilities.md#declared-models) and
+[Models](capabilities.md#models) and
 [Credential scopes](authentication.md#credential-scopes).
 
 The same pairing also yields a token for the web channel. The
@@ -72,7 +73,7 @@ The request path has three hops.
 
 The shim flattens each request into one user message. It joins the
 request messages as `role: text` lines. Conversation continuity lives
-in the Muse session the declared model binds to. The shim
+in the Muse session the model binds to. The shim
 keeps no conversation state. The shim never logs message contents. It logs
 lengths, timings, and event types only.
 

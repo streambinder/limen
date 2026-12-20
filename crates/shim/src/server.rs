@@ -9,32 +9,40 @@ use std::io;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
-use crate::config::{Config, log};
+use crate::config::{Config, log, validate_scopes};
 use crate::gadget::{Gadget, discover_muse_name};
 use crate::http::Shim;
 use crate::replies::ReplyWait;
 
-/// Resolve the model aliases at startup: identity discovery first
-/// (the discovered name goes first), the configured aliases as the
-/// fallback. Refuses to start with no alias, no web cookie, and
-/// no declared model: a web cookie alone lets the shim start in
-/// a web-only configuration, and declared models alone serve
-/// through the gadget adapter.
+/// Name the default model at startup: identity
+/// discovery gives the agent name, lowercased and bound
+/// to the main session. A declared model of the same
+/// name wins and logs the collision. Token scopes are
+/// validated against the exposed models here, because
+/// a scope may name the default. Refuses to start with
+/// no discovered default, no declared model, and no
+/// web credential: a web credential alone lets the
+/// shim start in a web-only configuration, and declared
+/// models alone serve through the gadget adapter.
 pub async fn startup<G: Gadget>(config: &mut Config, gadget: &G) -> Result<(), String> {
     let discovered = discover_muse_name(gadget, config.discovery_wait, config.discovery_poll).await;
     if let Some(name) = discovered {
-        if !config.model_aliases.contains(&name) {
-            config.model_aliases.insert(0, name.clone());
+        let name = name.to_ascii_lowercase();
+        if config.models.iter().any(|model| model.name == name) {
+            log(&format!(
+                "declared model `{name}` collides with the default model; the declaration wins"
+            ));
         }
         log(&format!("discovered Muse model `{name}`"));
+        config.default_model = Some(name);
     }
-    if config.model_aliases.is_empty() && config.web_cookie.is_none() && config.models.is_empty() {
+    if config.default_model.is_none() && config.web_cookie.is_none() && config.models.is_empty() {
         return Err(
-            "no Muse model found: identity discovery failed, SHIM_MODEL_ALIASES is not set, SHIM_WEB_COOKIE is not set, and no SHIM_MODEL_<NAME> model is declared"
+            "no Muse model found: identity discovery failed, SHIM_WEB_COOKIE is not set, and no SHIM_MODEL_<NAME> model is declared"
                 .to_string(),
         );
     }
-    Ok(())
+    validate_scopes(config)
 }
 
 /// Bind `addr` and serve the shim on it in the background; returns
@@ -112,82 +120,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_registers_discovered_name_first() {
+    async fn startup_names_default_model_lowercased() {
         let mut config = Config {
-            model_aliases: vec!["other".to_string()],
+            default_model: None,
             discovery_wait: Duration::from_secs(0),
             ..Config::test_default()
         };
         let gadget = fake_with_identity(Some("Muse"));
         startup(&mut config, &gadget).await.unwrap();
-        assert_eq!(config.model_aliases, ["Muse", "other"]);
+        assert_eq!(config.default_model, Some("muse".to_string()));
     }
 
     #[tokio::test]
-    async fn startup_does_not_duplicate_discovered_name() {
+    async fn startup_declared_collision_keeps_declaration() {
+        use crate::config::{CloseStrategy, ModelDecl, ModelKind};
         let mut config = Config {
-            model_aliases: vec!["Muse".to_string()],
+            default_model: None,
+            models: vec![ModelDecl {
+                name: "muse".to_string(),
+                kind: ModelKind::Volatile(CloseStrategy::Archive),
+                prompt: None,
+            }],
             discovery_wait: Duration::from_secs(0),
             ..Config::test_default()
         };
         let gadget = fake_with_identity(Some("Muse"));
         startup(&mut config, &gadget).await.unwrap();
-        assert_eq!(config.model_aliases, ["Muse"]);
+        assert_eq!(config.default_model, Some("muse".to_string()));
+        assert_eq!(config.models.len(), 1);
     }
 
     #[tokio::test]
-    async fn startup_falls_back_to_env_aliases_when_discovery_fails() {
+    async fn startup_refuses_start_without_any_model() {
         let mut config = Config {
-            model_aliases: vec!["muse".to_string()],
-            discovery_wait: Duration::from_secs(0),
-            ..Config::test_default()
-        };
-        let gadget = fake_with_identity(None);
-        startup(&mut config, &gadget).await.unwrap();
-        assert_eq!(config.model_aliases, ["muse"]);
-    }
-
-    #[tokio::test]
-    async fn startup_refuses_start_without_aliases() {
-        let mut config = Config {
-            model_aliases: vec![],
+            default_model: None,
             discovery_wait: Duration::from_secs(0),
             ..Config::test_default()
         };
         let gadget = fake_with_identity(None);
         let err = startup(&mut config, &gadget).await.unwrap_err();
-        assert!(err.contains("SHIM_MODEL_ALIASES"));
         assert!(err.contains("SHIM_WEB_COOKIE"));
+        assert!(err.contains("SHIM_MODEL_<NAME>"));
     }
 
     #[tokio::test]
     async fn startup_starts_with_web_cookie_only() {
         let mut config = Config {
-            model_aliases: vec![],
+            default_model: None,
             web_cookie: Some("hatch_sess=test-seed".to_string()),
             discovery_wait: Duration::from_secs(0),
             ..Config::test_default()
         };
         let gadget = fake_with_identity(None);
         startup(&mut config, &gadget).await.unwrap();
-        assert!(config.model_aliases.is_empty());
+        assert!(config.default_model.is_none());
     }
 
     #[tokio::test]
     async fn startup_starts_with_declared_models_only() {
         use crate::config::{CloseStrategy, ModelDecl, ModelKind};
         let mut config = Config {
-            model_aliases: vec![],
+            default_model: None,
             models: vec![ModelDecl {
                 name: "scratch".to_string(),
                 kind: ModelKind::Volatile(CloseStrategy::Archive),
+                prompt: None,
             }],
             discovery_wait: Duration::from_secs(0),
             ..Config::test_default()
         };
         let gadget = fake_with_identity(None);
         startup(&mut config, &gadget).await.unwrap();
-        assert!(config.model_aliases.is_empty());
+        assert!(config.default_model.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_validates_scopes_after_discovery() {
+        use crate::config::parse_api_keys;
+        let mut config = Config {
+            default_model: None,
+            api_keys: parse_api_keys("k1=muse").unwrap(),
+            discovery_wait: Duration::from_secs(0),
+            ..Config::test_default()
+        };
+        let gadget = fake_with_identity(Some("Muse"));
+        startup(&mut config, &gadget).await.unwrap();
+        let mut bad = Config {
+            default_model: None,
+            api_keys: parse_api_keys("k1=ghost").unwrap(),
+            discovery_wait: Duration::from_secs(0),
+            ..Config::test_default()
+        };
+        let gadget = fake_with_identity(Some("Muse"));
+        let err = startup(&mut bad, &gadget).await.unwrap_err();
+        assert!(err.contains("undeclared model"));
     }
 
     #[tokio::test]
