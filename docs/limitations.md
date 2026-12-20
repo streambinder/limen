@@ -15,7 +15,16 @@
 - **Some gateway routes refuse device credentials.** `sessions.list`
   and `session.start` return 403 for the device credential. Use a
   fresh session UUID instead. The gateway creates the session on
-  first use.
+  first use. Volatile and title models need a configured web
+  credential for the session lifecycle; without one they fail
+  with an explicit missing-credential error.
+- **Archived volatile sessions are invisible.** The session list
+  excludes archived sessions, so an archived volatile session
+  cannot be enumerated or audited later. It is clutter on the
+  server and nothing else. The `delete` close strategy removes
+  the session entirely. An active orphan from either strategy
+  stays visible under its volatile title prefix, and the hourly
+  sweep removes it after one hour.
 - **One wait per session at a time.** The service holds a
   per-session lock. A second concurrent wait on the same session is
   rejected. The shim falls back to the drop path in that case.

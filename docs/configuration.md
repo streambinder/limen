@@ -22,44 +22,43 @@ container health check tests for the gadget socket.
 
 ## Environment variables
 
-| Variable                | Default                           | Meaning                                                                                                                  |
-| ----------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `MUSEGADGET_SOCKET`     | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
-| `SHIM_PORT`             | `8001`                            | Port of the shim HTTP server                                                                                             |
-| `SHIM_TIMEOUT_S`        | `1800`                            | Socket timeout for one turn                                                                                              |
-| `SHIM_MODEL_ALIASES`    | (none)                            | Comma-separated extra Muse aliases for the same Muse; fallback when discovery fails                                      |
-| `SHIM_SESSION_ALIASES`  | (none)                            | JSON object mapping a session name to a session UUID; see [Session aliases](capabilities.md#session-aliases)             |
-| `SHIM_SESSION_PROMPTS`  | (none)                            | JSON object mapping a session name to its custom prompt; see [Session aliases](capabilities.md#session-aliases)          |
-| `SHIM_DISCOVERY_WAIT_S` | `60`                              | Seconds to wait for the service at startup while learning the Muse name                                                  |
-| `SHIM_REPLIES_DIR`      | `/workspace/replies`              | Reply drop directory                                                                                                     |
-| `SHIM_REPLY_WAIT_S`     | `600`                             | Seconds to wait for a reply                                                                                              |
-| `SHIM_API_KEYS`         | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
-| `SHIM_WEB_COOKIE`       | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
-| `SHIM_AUTO_MARK_READ`   | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
-| `SHIM_WEB_API_BASE`     | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
-| `SHIM_WEB_COOKIE_BASE`  | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
-| `SHIM_VM_ID`            | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
-| `MUSEGADGET_SDK_TOKEN`  | (none)                            | SDK token, written to the state directory at start                                                                       |
-| `MUSEGADGET_STATE_DIR`  | `/var/lib/musegadget`             | State directory                                                                                                          |
-| `MUSEGADGET_RUN_AS`     | `gadget`                          | Account that runs gadget commands                                                                                        |
+| Variable                 | Default                           | Meaning                                                                                                                  |
+| ------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `MUSEGADGET_SOCKET`      | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
+| `SHIM_PORT`              | `8001`                            | Port of the shim HTTP server                                                                                             |
+| `SHIM_TIMEOUT_S`         | `1800`                            | Socket timeout for one turn                                                                                              |
+| `SHIM_SESSION_PROMPTS`   | (none)                            | JSON object mapping a model name to its custom prompt; see [Declared models](capabilities.md#declared-models)            |
+| `SHIM_MODEL_<NAME>`      | (none)                            | One declared model per key; see [Declared models](capabilities.md#declared-models)                                       |
+| `SHIM_VOLATILE_STRATEGY` | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                    |
+| `SHIM_REPLIES_DIR`       | `/workspace/replies`              | Reply drop directory                                                                                                     |
+| `SHIM_REPLY_WAIT_S`      | `600`                             | Seconds to wait for a reply                                                                                              |
+| `SHIM_API_KEYS`          | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
+| `SHIM_WEB_COOKIE`        | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
+| `SHIM_AUTO_MARK_READ`    | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
+| `SHIM_WEB_API_BASE`      | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
+| `SHIM_WEB_COOKIE_BASE`   | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
+| `SHIM_VM_ID`             | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
+| `MUSEGADGET_SDK_TOKEN`   | (none)                            | SDK token, written to the state directory at start                                                                       |
+| `MUSEGADGET_STATE_DIR`   | `/var/lib/musegadget`             | State directory                                                                                                          |
+| `MUSEGADGET_RUN_AS`      | `gadget`                          | Account that runs gadget commands                                                                                        |
 
 With no `SHIM_API_KEYS` set, the shim is open. Use that mode on
 trusted networks only. With keys set, every `/v1/*` request needs a
 matching `Authorization: Bearer` header. A missing or wrong key gets
 a 403 with `invalid_api_key`. `/healthz` stays open.
 
-A key may carry a scope: `key:session1;session2` limits the key to
-the named sessions, and `key:` authorizes nothing. Scope names are
-session alias names. A scope name that is not a configured session
-alias fails startup, as does a duplicate key-value. The scope check
-applies to the resolved session ID, so a scoped key never reaches
-the main chat and creates no session.
+A key may carry a scope: `key=model1+model2` limits the key
+to those declared models, and `key=` authorizes nothing. A
+scope name that is not a declared model fails startup, as
+does a duplicate key-value. A scoped key never reaches a
+model outside its scope.
 
 Example: one key with full access and one key limited to a
-single session. The session name must be a configured alias:
+declared model. The model name must be declared:
 
 ```sh
-SHIM_API_KEYS=EXAMPLE-KEY-1,EXAMPLE-KEY-2:alice
+SHIM_MODEL_SCRATCH=volatile
+SHIM_API_KEYS=EXAMPLE-KEY-1,EXAMPLE-KEY-2=scratch
 ```
 
 ### Web channel
@@ -196,13 +195,7 @@ A client needs three values.
 
 - `baseUrl`: the URL where you expose the shim, with the `/v1`
   path.
-- `model`: a Muse address. See
-  [Model addressing](capabilities.md#model-addressing).
-- Session: a real Muse session UUID, sent as the `X-Session-Id`
-  header. The shim also accepts `session_id` or `user` in the
-  request body.
-
-The session ID must be a real Muse session UUID. A non-UUID value
-is rejected by the service. With no session source the turn goes to
-the main chat. A named session from `SHIM_SESSION_ALIASES` needs
-no header at all: use the model `<alias>/<name>` instead.
+- `model`: a declared model name. See
+  [Declared models](capabilities.md#declared-models).
+- The API key, when `SHIM_API_KEYS` is set, as an
+  `Authorization: Bearer` header.

@@ -9,9 +9,10 @@ identifiers appear in logs.
 OpenAI clients authenticate to the shim with a Bearer key. The key
 comes from `SHIM_API_KEYS`. The shim compares it in constant time.
 The key guards the shim. It has no relation to the Muse account.
-A key may carry a scope of named sessions, and a scoped key never
-reaches the main chat. Rotate it by changing the environment and
-restarting the container.
+A key may carry a scope of declared models
+(`key=model1+model2`). A scoped key reaches only its scope. Rotate it by changing the
+environment and restarting the container. See
+[Configuration](configuration.md#environment-variables).
 
 ## The gadget channel
 
@@ -76,10 +77,10 @@ archive, or turn cancel. The server refuses those routes with a 403
 for this credential.
 
 A user credential reaches the session management routes. The web
-client uses a user credential, so it lists sessions by name. The shim
-cannot list sessions by name. A configured alias resolves from static
-configuration; any other label maps deterministically to a session
-UUID. See [Model addressing](capabilities.md#model-addressing).
+client uses a user credential, so it lists sessions by name. With
+a configured web credential the shim lists sessions too, for
+title resolution and the orphan sweep. See
+[Declared models](capabilities.md#declared-models).
 
 The gadget credential keeps its scope: it reaches the chat routes
 only, and a configured web credential does not widen it. The

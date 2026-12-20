@@ -780,6 +780,17 @@ fn forward_rows(
     true
 }
 
+/// One entry of `sessions.list`: the fields title
+/// resolution and the orphan sweep read. The list excludes
+/// archived sessions; the flag stays for completeness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEntry {
+    pub session_id: String,
+    pub title: String,
+    pub archived: bool,
+    pub updated_at_ms: u64,
+}
+
 /// The Noise client: the shared web credential for the
 /// tunnel URL token and `vm_id`, and the gateway base.
 #[derive(Clone)]
@@ -1252,6 +1263,155 @@ impl NoiseClient {
             Ok(ExchangeOutcome::TimedOut) => Err("web chat.mark_seen timed out".to_string()),
             Err(err) => Err(err),
         }
+    }
+
+    /// One session lifecycle call over the tunnel. Unlike
+    /// the best-effort operations, a denied or refused call
+    /// is an error: the caller asked for a session change
+    /// and must know it did not happen. The routes and body
+    /// shapes are the proven probe shapes (cycle 008).
+    async fn lifecycle(
+        &self,
+        operation: &str,
+        verb: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut tunnel = self.connect().await.map_err(|failure| match failure {
+            TunnelFailure::Denied => format!(
+                "web channel degraded: the gateway refused the tunnel for {operation} \
+                (status 401 or 403); the web token may be expired or lack scope"
+            ),
+            TunnelFailure::Failed(err) => err,
+        })?;
+        let outcome = tunnel
+            .exchange(verb, path, body, self.exchange_timeout)
+            .await;
+        tunnel.close().await;
+        match outcome {
+            Ok(ExchangeOutcome::Completed(status, body)) => {
+                log(&format!("noise {operation} status={status}"));
+                if !(200..300).contains(&status) {
+                    return Err(format!("web {operation} failed with status {status}"));
+                }
+                if body.is_empty() {
+                    return Ok(json!({}));
+                }
+                serde_json::from_slice(&body)
+                    .map_err(|err| format!("web {operation} body is not JSON: {err}"))
+            }
+            Ok(ExchangeOutcome::TimedOut) => Err(format!("web {operation} timed out")),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Start a fresh side session through `session.start`.
+    /// The server ignores a title on start; the caller
+    /// renames after. Returns the new session id.
+    pub async fn session_start(&self) -> Result<String, String> {
+        let body = self
+            .lifecycle(
+                "session.start",
+                "POST",
+                "/session/start",
+                Some(json!({
+                    "method": "/api/session/start",
+                    "params": {"origin": "fresh", "lifecycle": "persistent"},
+                })),
+            )
+            .await?;
+        body.get("session_id")
+            .or_else(|| body.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "web session.start returned no session id".to_string())
+    }
+
+    /// Rename a session through `session.rename`. The body
+    /// carries no `method` field, unlike the other session
+    /// operations: the proven probe shape.
+    pub async fn session_rename(&self, thread_id: &str, title: &str) -> Result<(), String> {
+        self.lifecycle(
+            "session.rename",
+            "POST",
+            "/session/rename",
+            Some(json!({"session_id": thread_id, "title": title})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Archive a session through `session.archive`. The
+    /// archived session leaves `sessions.list`.
+    pub async fn session_archive(&self, thread_id: &str) -> Result<(), String> {
+        let body = self
+            .lifecycle(
+                "session.archive",
+                "POST",
+                "/session/archive",
+                Some(json!({
+                    "method": "/api/session/archive",
+                    "session_id": thread_id,
+                })),
+            )
+            .await?;
+        if body.get("archived") == Some(&Value::Bool(false)) {
+            return Err("web session.archive did not archive the session".to_string());
+        }
+        Ok(())
+    }
+
+    /// Delete a session through `session.delete`, active or
+    /// archived. The deleted session leaves `sessions.list`.
+    pub async fn session_delete(&self, thread_id: &str) -> Result<(), String> {
+        let body = self
+            .lifecycle(
+                "session.delete",
+                "POST",
+                "/session/delete",
+                Some(json!({
+                    "method": "/api/session/delete",
+                    "session_id": thread_id,
+                })),
+            )
+            .await?;
+        if body.get("deleted") == Some(&Value::Bool(false)) {
+            return Err("web session.delete did not delete the session".to_string());
+        }
+        Ok(())
+    }
+
+    /// List sessions through `sessions.list`. The list
+    /// excludes archived sessions. Entries without a session
+    /// id are skipped; a missing title reads as empty and a
+    /// missing update time as zero.
+    pub async fn sessions_list(&self) -> Result<Vec<SessionEntry>, String> {
+        let body = self
+            .lifecycle("sessions.list", "GET", "/api/session/list", None)
+            .await?;
+        let sessions = body
+            .get("sessions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "web sessions.list returned no sessions array".to_string())?;
+        Ok(sessions
+            .iter()
+            .filter_map(|entry| {
+                let session_id = entry.get("session_id")?.as_str()?.to_string();
+                Some(SessionEntry {
+                    session_id,
+                    title: entry
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    archived: entry.get("archived") == Some(&Value::Bool(true)),
+                    updated_at_ms: entry
+                        .get("updated_at_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                })
+            })
+            .collect())
     }
 }
 
@@ -2465,5 +2625,152 @@ pub(crate) mod tests {
             json!({"event": "delta.text_append", "text": "y"})
         );
         assert!(normalize_row(&json!({"payload": {}}), None).is_none());
+    }
+
+    // -- session lifecycle -------------------------------------------------
+
+    #[tokio::test]
+    async fn session_start_sends_proven_shape() {
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"session_id": THREAD_ID}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert_eq!(client.session_start().await.unwrap(), THREAD_ID);
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.verb, "POST");
+        assert_eq!(request.path, "/session/start");
+        assert_eq!(request.body["method"], "/api/session/start");
+        assert_eq!(request.body["params"]["origin"], "fresh");
+        assert_eq!(request.body["params"]["lifecycle"], "persistent");
+    }
+
+    #[tokio::test]
+    async fn session_start_reads_id_field_and_refuses_missing() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(200, json!({"id": THREAD_ID}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert_eq!(client.session_start().await.unwrap(), THREAD_ID);
+        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"ok": true}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert!(
+            client
+                .session_start()
+                .await
+                .unwrap_err()
+                .contains("no session id")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_rename_sends_proven_shape() {
+        let (gateway_url, recorded) =
+            start_fake_noise(json_responder(200, json!({"ok": true}))).await;
+        let client = noise_client_for(&gateway_url);
+        client.session_rename(THREAD_ID, "work").await.unwrap();
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.verb, "POST");
+        assert_eq!(request.path, "/session/rename");
+        assert_eq!(request.body["session_id"], THREAD_ID);
+        assert_eq!(request.body["title"], "work");
+        assert!(request.body.get("method").is_none());
+    }
+
+    #[tokio::test]
+    async fn session_archive_and_delete_send_proven_shapes() {
+        let (gateway_url, recorded) = start_fake_noise(json_responder(
+            200,
+            json!({"archived": true, "deleted": true}),
+        ))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        client.session_archive(THREAD_ID).await.unwrap();
+        client.session_delete(THREAD_ID).await.unwrap();
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded[0].path, "/session/archive");
+        assert_eq!(recorded[0].body["method"], "/api/session/archive");
+        assert_eq!(recorded[0].body["session_id"], THREAD_ID);
+        assert_eq!(recorded[1].path, "/session/delete");
+        assert_eq!(recorded[1].body["method"], "/api/session/delete");
+        assert_eq!(recorded[1].body["session_id"], THREAD_ID);
+    }
+
+    #[tokio::test]
+    async fn session_archive_false_is_an_error() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(200, json!({"archived": false}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert!(
+            client
+                .session_archive(THREAD_ID)
+                .await
+                .unwrap_err()
+                .contains("did not archive")
+        );
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(200, json!({"deleted": false}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert!(
+            client
+                .session_delete(THREAD_ID)
+                .await
+                .unwrap_err()
+                .contains("did not delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_list_parses_entries() {
+        let (gateway_url, recorded) = start_fake_noise(json_responder(
+            200,
+            json!({"sessions": [
+                {"session_id": THREAD_ID, "title": "work", "archived": false,
+                 "updated_at_ms": 1700000000000u64},
+                {"session_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},
+                {"title": "no id"},
+            ]}),
+        ))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        let entries = client.sessions_list().await.unwrap();
+        assert_eq!(
+            entries,
+            [
+                SessionEntry {
+                    session_id: THREAD_ID.to_string(),
+                    title: "work".to_string(),
+                    archived: false,
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                SessionEntry {
+                    session_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
+                    title: String::new(),
+                    archived: false,
+                    updated_at_ms: 0,
+                },
+            ]
+        );
+        let request = recorded.lock().unwrap().first().unwrap().clone();
+        assert_eq!(request.verb, "GET");
+        assert_eq!(request.path, "/api/session/list");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_denied_is_an_error_not_a_miss() {
+        let (gateway_url, _) =
+            start_fake_noise(json_responder(403, json!({"error": "no scope"}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert!(
+            client
+                .session_start()
+                .await
+                .unwrap_err()
+                .contains("status 403")
+        );
+        assert!(
+            client
+                .sessions_list()
+                .await
+                .unwrap_err()
+                .contains("status 403")
+        );
     }
 }

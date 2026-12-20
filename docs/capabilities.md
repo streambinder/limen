@@ -84,6 +84,11 @@ one line with the operation, the adapter, and the cause.
 | History              | Unavailable                      | Web `chat.history` over the tunnel      | Web `chat.history` over the tunnel            |
 | Cancel on disconnect | Stop wait, drop subscription     | Web `chat.cancel`, thread sessions only | Web `chat.cancel`, thread sessions only       |
 | Mark seen            | Gadget socket op (403, ignored)  | Web seen route over the tunnel          | Web seen route over the tunnel                |
+| Session start        | Unavailable                      | Web `session.start` over the tunnel     | Web `session.start` over the tunnel           |
+| Session rename       | Unavailable                      | Web `session.rename` over the tunnel    | Web `session.rename` over the tunnel          |
+| Session archive      | Unavailable                      | Web `session.archive` over the tunnel   | Web `session.archive` over the tunnel         |
+| Session delete       | Unavailable                      | Web `session.delete` over the tunnel    | Web `session.delete` over the tunnel          |
+| Session list         | Unavailable                      | Web `sessions.list` over the tunnel     | Web `sessions.list` over the tunnel           |
 
 Without a web credential the shim behaves as before: chat works
 through the gadget adapter, thread turns answer through the wait
@@ -99,7 +104,13 @@ disconnect in the main session never cancels the turn, even with
 a web credential configured. The cancel is best-effort and
 fire-and-forget: a failure never delays the disconnect handling.
 
-The `chat.cancel` body, the per-session subscription, and the
+The session lifecycle operations serve the declared models:
+volatile creation and close, title resolution, and the orphan
+sweep. They declare the web adapter as the only candidate. The
+gadget credential cannot run them, so with no web credential a
+volatile or title request fails with an explicit
+missing-credential error and no session starts. The
+`chat.cancel` body, the per-session subscription, and the
 tunnel history are proven live. The image item of `chat.stream`
 is not proven live. The seen route is VM-local: plain HTTPS
 answers 404 for it (proven live, cycle 006), so the mark rides
@@ -154,8 +165,10 @@ the app. See [Configuration](configuration.md#web-channel).
 
 ## Models and health
 
-`GET /v1/models` lists the discovered Muse name first, then the configured aliases.
-Each entry also reports `context_window`, from `SHIM_CONTEXT_WINDOW` (default 1000000).
+`GET /v1/models` lists exactly the declared models,
+filtered by the key scope. Each entry also reports
+`context_window`, from `SHIM_CONTEXT_WINDOW` (default
+1000000). See [Declared models](#declared-models).
 `GET /healthz` returns 200 when the gadget socket exists
 and 503 when it does not. The health endpoint needs no key.
 
@@ -214,73 +227,59 @@ Rules, enforced by the shim before the turn is sent:
 A request that breaks a rule gets a 400 with the reason in the
 error message. The `detail` field, when present, is ignored.
 
-## Model addressing
+## Declared models
 
-The model in a completion request names a Muse and, optionally, a
-conversation inside it. There is no default model: at startup the
-shim learns the attached Muse's name from the gadget service and
-serves it as its model. `SHIM_MODEL_ALIASES` adds further names for
-the same Muse and is the fallback when discovery fails; with
-neither the shim refuses to start.
+The operator declares the exposed models explicitly, one
+environment key per model: `SHIM_MODEL_<NAME>`. The exposed
+name is the suffix in lowercase, so a name holds letters,
+digits, and underscores. The value says what the model binds
+to:
 
-Discovery asks the service for the Muse name (`{"op": "muse_name"}`)
-through the local socket. The service may not be registered yet
-when the shim starts, so discovery retries for up to
-`SHIM_DISCOVERY_WAIT_S` seconds.
+- `volatile`: a fresh session per request. The shim creates
+  the session, runs the turn with the full request history,
+  and archives the session before the response completes.
+  `volatile:archive` and `volatile:delete` pick the close
+  per model; `SHIM_VOLATILE_STRATEGY` sets the global
+  default, `archive` unless set to `delete`.
+- `session:<uuid>`, or a bare uuid: that conversation, every
+  turn.
+- `title:<session title>`: the session with that exact
+  title, resolved at request time through the session list.
+  Titles are not unique: the most recently updated
+  non-archived match wins, and the choice logs. With no
+  match the shim creates the session and renames it to the
+  title, so the next request reuses it. An archived session
+  never resolves: the list excludes archived sessions, so
+  archiving the session by hand makes the next request
+  create a fresh one.
 
-A model value has one of these forms:
+A volatile session title carries the prefix
+`limen-volatile-`, the model name, and a short random
+suffix. If the shim dies between creation and close, the
+session stays active as an orphan. A sweep runs shortly
+after startup and then hourly: it removes active sessions
+under the volatile prefix whose last update is older than
+one hour, with the global close strategy, and logs each
+removal. Without a web credential no sweep runs.
 
-- `<alias>`: that Muse, main chat.
-- `<alias>/main`: that Muse, main chat, spelled out.
-- `<alias>/<uuid>`: that conversation inside that Muse.
-- `<alias>/<name>`: the named session inside that Muse, from
-  `SHIM_SESSION_ALIASES`. See [Session aliases](#session-aliases).
+Streaming, tool calls, and image input work on every
+declared model. A volatile turn sends the full request
+history, because the created session is empty. Listen-only
+on a volatile model is a 400: a fresh session holds no turn
+to observe.
 
-`<uuid>` is a Muse session UUID. The part after the slash must be
-`main`, a valid UUID, or a configured session name. Any other value
-gets a 400. Alias matching is case-insensitive: `muse` and `Muse`
-name the same Muse.
+Model matching is case-insensitive: `scratch` and `Scratch`
+name the same model. A client that sends no model gets a 400. An unknown model gets a 404 with code
+`model_not_found`. A key scoped with `key=model1+model2`
+reaches only those declared models. See
+[Configuration](configuration.md#environment-variables).
 
-The conversation in the model wins over the session source. The
-session source is the `X-Session-Id` header, then the `session_id`
-body field, then the `user` body field. With a bare model the session
-source wins. With neither the turn goes to the main chat. A client
-that sends no model gets a 400. A client that sends no
-session source and a bare model lands on the main chat.
-
-A session source that is not a UUID is a label. It maps
-deterministically to a UUIDv5 under the fixed namespace
-`72c95acd-7e31-4346-8908-04acb3deba44`. Labels are lowercased
-first, so `Alice` and `alice` name the same conversation. The
-gateway refuses non-UUID session IDs with HTTP 400, so a label
-sent as-is would fail every turn. The mapping is what makes the
-standard `user` field usable as a session label. `main` as a
-session source means the main chat.
-
-An unknown alias gets a 404 with code `model_not_found`.
-
-## Session aliases
-
-A client that cannot send a session header can still reach a
-specific conversation by name. `SHIM_SESSION_ALIASES` maps a
-session name to a Muse session UUID, as a JSON object:
-
-`{"alice": "12345678-1234-1234-1234-1234567890ab"}`
-
-With that mapping the model `muse/alice` reaches that
-conversation, and `GET /v1/models` lists `muse/alice` next to the
-bare aliases. Names are matched case-insensitively; `main` is
-reserved. An unknown name gets a 400.
-
-`SHIM_SESSION_PROMPTS` maps a session name to a custom prompt,
+`SHIM_SESSION_PROMPTS` maps a model name to a custom prompt,
 as a JSON object. The prompt is prepended to the turn as a
 system line, ahead of the request's own messages and of the
-tools appendix. A prompt for a name with no session alias is a
-startup error, and the shim refuses to start.
+tools appendix. A prompt for a name with no declared model
+is a startup error, and the shim refuses to start.
 
-To find a session UUID, create a conversation in the Muse app
-and ask the Muse in that conversation for its session ID.
-
-A label needs no configuration: any session source value that is
-not a UUID maps to a conversation by itself. See
-[Model addressing](#model-addressing).
+To find a session UUID, create a conversation in the Muse
+app and ask the Muse in that conversation for its session
+ID.
