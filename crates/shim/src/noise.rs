@@ -114,6 +114,24 @@ fn is_scope_denied(status: u16) -> bool {
     status == 401 || status == 403
 }
 
+/// Unwrap the gateway result envelope: a successful call
+/// carries the payload under `result`, a refused call
+/// carries `ok: false` with an `error`. A body without an
+/// envelope passes through unchanged.
+fn unwrap_result_envelope(operation: &str, value: Value) -> Result<Value, String> {
+    if value.get("ok") == Some(&Value::Bool(false)) {
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no error detail");
+        return Err(format!("web {operation} failed: {error}"));
+    }
+    match value.get("result") {
+        Some(result) => Ok(result.clone()),
+        None => Ok(value),
+    }
+}
+
 /// Percent-encode a query value: only unreserved bytes pass
 /// through unchanged.
 fn url_encode(raw: &str) -> String {
@@ -1297,8 +1315,9 @@ impl NoiseClient {
                 if body.is_empty() {
                     return Ok(json!({}));
                 }
-                serde_json::from_slice(&body)
-                    .map_err(|err| format!("web {operation} body is not JSON: {err}"))
+                let value: Value = serde_json::from_slice(&body)
+                    .map_err(|err| format!("web {operation} body is not JSON: {err}"))?;
+                unwrap_result_envelope(operation, value)
             }
             Ok(ExchangeOutcome::TimedOut) => Err(format!("web {operation} timed out")),
             Err(err) => Err(err),
@@ -2771,6 +2790,51 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err()
                 .contains("status 403")
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_unwraps_result_envelope() {
+        let (gateway_url, _) = start_fake_noise(json_responder(
+            200,
+            json!({"result": {"session_id": THREAD_ID}}),
+        ))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        assert_eq!(client.session_start().await.unwrap(), THREAD_ID);
+        let (gateway_url, _) = start_fake_noise(json_responder(
+            200,
+            json!({"result": {"sessions": [
+                {"session_id": THREAD_ID, "title": "work"},
+            ]}}),
+        ))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        let entries = client.sessions_list().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id, THREAD_ID);
+        assert_eq!(entries[0].title, "work");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_ok_false_is_a_named_failure() {
+        let (gateway_url, _) = start_fake_noise(json_responder(
+            200,
+            json!({"ok": false, "error": "session limit reached"}),
+        ))
+        .await;
+        let client = noise_client_for(&gateway_url);
+        let err = client.session_start().await.unwrap_err();
+        assert!(err.contains("session.start"), "{err}");
+        assert!(err.contains("session limit reached"), "{err}");
+        let (gateway_url, _) = start_fake_noise(json_responder(200, json!({"ok": false}))).await;
+        let client = noise_client_for(&gateway_url);
+        assert!(
+            client
+                .sessions_list()
+                .await
+                .unwrap_err()
+                .contains("sessions.list failed")
         );
     }
 }
