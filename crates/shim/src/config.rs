@@ -36,11 +36,15 @@ pub struct Config {
     pub socket_path: String,
     pub port: u16,
     pub timeout: Duration,
-    pub model_aliases: Vec<String>,
-    /// Named sessions: lowercase name to session UUID.
-    pub session_aliases: HashMap<String, String>,
-    /// Custom prompt per named session, keyed by lowercase name.
-    pub session_prompts: HashMap<String, String>,
+    /// The default model name: the discovered agent name
+    /// lowercased, bound to the main session. `None` until
+    /// startup discovery sets it, and stays `None` when
+    /// discovery fails.
+    pub default_model: Option<String>,
+    /// Custom prompt per declared model from the JSON
+    /// prompt map, keyed by lowercase name. A per-model
+    /// prompt key wins over this map.
+    pub model_prompts: HashMap<String, String>,
     pub context_window: u64,
     pub discovery_wait: Duration,
     pub discovery_poll: Duration,
@@ -70,8 +74,8 @@ pub struct Config {
     /// covers both channels, web and gadget.
     pub auto_mark_read: bool,
     /// Models the operator declares through `SHIM_MODEL_<NAME>`
-    /// keys, sorted by exposed name. Empty keeps the legacy
-    /// alias surface exactly as before.
+    /// keys, sorted by exposed name. They add to the
+    /// default model.
     pub models: Vec<ModelDecl>,
     /// The global volatile close default from
     /// `SHIM_VOLATILE_STRATEGY`; a per-model suffix overrides
@@ -113,6 +117,8 @@ pub enum ModelKind {
 pub struct ModelDecl {
     pub name: String,
     pub kind: ModelKind,
+    /// The prompt from `SHIM_MODEL_<NAME>_PROMPT`, if set.
+    pub prompt: Option<String>,
 }
 
 impl Default for Config {
@@ -121,9 +127,8 @@ impl Default for Config {
             socket_path: DEFAULT_SOCKET_PATH.to_string(),
             port: DEFAULT_PORT,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_S),
-            model_aliases: Vec::new(),
-            session_aliases: HashMap::new(),
-            session_prompts: HashMap::new(),
+            default_model: None,
+            model_prompts: HashMap::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             discovery_wait: Duration::from_secs(DEFAULT_DISCOVERY_WAIT_S),
             discovery_poll: DEFAULT_DISCOVERY_POLL,
@@ -165,58 +170,12 @@ fn env_u16(name: &str, default: u16) -> Result<u16, String> {
     }
 }
 
-fn env_list(name: &str) -> Vec<String> {
-    env::var(name)
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Parse `SHIM_SESSION_ALIASES`: a JSON object mapping a session
-/// name to a session UUID, for example
-/// `{"alice": "12345678-1234-1234-1234-1234567890ab"}`. Names are
-/// matched case-insensitively; `main` is reserved and rejected.
-pub fn parse_session_aliases(raw: &str) -> Result<HashMap<String, String>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let parsed: HashMap<String, String> = serde_json::from_str(trimmed)
-        .map_err(|err| format!("SHIM_SESSION_ALIASES is not a JSON object: {err}"))?;
-    let mut out = HashMap::new();
-    for (name, uuid) in parsed {
-        let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() || name.contains('/') || name.contains(char::is_whitespace) {
-            return Err(format!(
-                "SHIM_SESSION_ALIASES has an invalid session name {name:?}"
-            ));
-        }
-        if name == "main" {
-            return Err("SHIM_SESSION_ALIASES must not define \"main\"".to_string());
-        }
-        let uuid = uuid.trim().to_ascii_lowercase();
-        if !is_uuid(&uuid) {
-            return Err(format!(
-                "SHIM_SESSION_ALIASES[{name}] is not a UUID: {uuid:?}"
-            ));
-        }
-        if out.insert(name.clone(), uuid).is_some() {
-            return Err(format!("SHIM_SESSION_ALIASES defines {name:?} twice"));
-        }
-    }
-    Ok(out)
-}
-
-/// Parse `SHIM_SESSION_PROMPTS`: a JSON object mapping a session
-/// name to its custom prompt. Every name must have a session alias
-/// or a declared model; prompts are empty when unset. One prompt
-/// surface serves both configuration forms.
-pub fn parse_session_prompts(
+/// Parse `SHIM_SESSION_PROMPTS`: a JSON object mapping a
+/// declared model name to its custom prompt. Every name
+/// must be a declared model; prompts are empty when
+/// unset. A per-model prompt key wins over this map.
+pub fn parse_model_prompts(
     raw: &str,
-    aliases: &HashMap<String, String>,
     models: &[ModelDecl],
 ) -> Result<HashMap<String, String>, String> {
     let trimmed = raw.trim();
@@ -228,8 +187,10 @@ pub fn parse_session_prompts(
     let mut out = HashMap::new();
     for (name, prompt) in parsed {
         let name = name.trim().to_ascii_lowercase();
-        if !aliases.contains_key(&name) && !models.iter().any(|model| model.name == name) {
-            return Err(format!("SHIM_SESSION_PROMPTS[{name}] has no session alias"));
+        if !models.iter().any(|model| model.name == name) {
+            return Err(format!(
+                "SHIM_SESSION_PROMPTS[{name}] has no declared model"
+            ));
         }
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
@@ -240,35 +201,26 @@ pub fn parse_session_prompts(
     Ok(out)
 }
 
-/// The scope of one API key: the session UUIDs of the legacy
-/// `key:session1;session2` form, or the declared model names
-/// of the `key=model1+model2` form. An empty set authorizes
-/// nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyScope {
-    Sessions(HashSet<String>),
-    Models(HashSet<String>),
-}
-
-/// One API key with its optional scope: `None` is full access.
+/// One API key with its optional scope: `None` is full
+/// access, `Some` holds the model names the key may
+/// reach. An empty set authorizes nothing.
 #[derive(Debug, Clone)]
 pub struct ApiKey {
     pub key: String,
-    pub scope: Option<KeyScope>,
+    pub scope: Option<HashSet<String>>,
 }
 
-/// Parse `SHIM_API_KEYS`: comma-separated items, each a key or a
-/// key with a scope. The model form `key=model1+model2` limits
-/// the key to declared models; the legacy form
-/// `key:session1;session2` limits it to named sessions,
-/// resolved to session UUIDs here. An unknown scope name, a
-/// duplicate key value, or an empty key fails startup, so a
-/// misconfigured scope never silently opens or closes access.
-pub fn parse_api_keys(
-    raw: &str,
-    session_aliases: &HashMap<String, String>,
-    models: &[ModelDecl],
-) -> Result<Vec<ApiKey>, String> {
+/// Parse `SHIM_API_KEYS`: comma-separated items, each a
+/// key or a key with a model scope. The scope form
+/// `key=model1+model2` limits the key to those models;
+/// the default model is named like any other. Scope
+/// names are lowercased. A colon scope, a duplicate key
+/// value, or an empty key fails startup, so a
+/// misconfigured scope never silently opens or closes
+/// access. Scope names are validated against the
+/// exposed models at startup, after discovery names
+/// the default model.
+pub fn parse_api_keys(raw: &str) -> Result<Vec<ApiKey>, String> {
     let mut keys = Vec::new();
     for item in raw.split(',') {
         let item = item.trim();
@@ -276,35 +228,17 @@ pub fn parse_api_keys(
             continue;
         }
         let (key, scope) = if let Some((key, scope_raw)) = item.split_once('=') {
-            let mut set = HashSet::new();
-            for name in scope_raw.split('+') {
-                let name = name.trim().to_ascii_lowercase();
-                if name.is_empty() {
-                    continue;
-                }
-                if !models.iter().any(|model| model.name == name) {
-                    return Err(format!(
-                        "SHIM_API_KEYS scope names an undeclared model {name:?}"
-                    ));
-                }
-                set.insert(name);
-            }
-            (key.trim(), Some(KeyScope::Models(set)))
-        } else if let Some((key, scope_raw)) = item.split_once(':') {
-            let mut set = HashSet::new();
-            for name in scope_raw.split(';') {
-                let name = name.trim().to_ascii_lowercase();
-                if name.is_empty() {
-                    continue;
-                }
-                let Some(uuid) = session_aliases.get(&name) else {
-                    return Err(format!(
-                        "SHIM_API_KEYS scope names an unknown session {name:?}"
-                    ));
-                };
-                set.insert(uuid.clone());
-            }
-            (key.trim(), Some(KeyScope::Sessions(set)))
+            let set: HashSet<String> = scope_raw
+                .split('+')
+                .map(|name| name.trim().to_ascii_lowercase())
+                .filter(|name| !name.is_empty())
+                .collect();
+            (key.trim(), Some(set))
+        } else if item.contains(':') {
+            return Err(
+                "SHIM_API_KEYS colon scope is not supported; scope by model as key=model1+model2"
+                    .to_string(),
+            );
         } else {
             (item, None)
         };
@@ -320,6 +254,27 @@ pub fn parse_api_keys(
         });
     }
     Ok(keys)
+}
+
+/// Validate every token scope against the exposed
+/// models: the declared names plus the default model
+/// when discovery named it. A scope naming anything
+/// else refuses startup, so a typo cannot silently
+/// widen or narrow access.
+pub fn validate_scopes(config: &Config) -> Result<(), String> {
+    for key in &config.api_keys {
+        let Some(scope) = &key.scope else { continue };
+        for name in scope {
+            let declared = config.models.iter().any(|model| &model.name == name);
+            let default = config.default_model.as_deref() == Some(name.as_str());
+            if !declared && !default {
+                return Err(format!(
+                    "SHIM_API_KEYS scope names an undeclared model {name:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Parse `SHIM_VOLATILE_STRATEGY`: the global volatile close
@@ -375,21 +330,21 @@ fn parse_model_value(
 }
 
 /// Parse the `SHIM_MODEL_<NAME>` declarations from an
-/// environment iterator. `SHIM_MODEL_ALIASES` is the legacy
-/// alias variable, never a declaration. The exposed name is
-/// the suffix in lowercase; letters, digits, and underscores
-/// only. Declarations come back sorted by name, so the
-/// models list is deterministic. A duplicate name, an
-/// invalid name, or an invalid value fails startup.
+/// environment iterator. The exposed name is the suffix
+/// in lowercase; letters, digits, and underscores only.
+/// A `SHIM_MODEL_<NAME>_PROMPT` key carries the prompt
+/// of the named model: the model must be declared, the
+/// prompt non-empty. Declarations come back sorted by
+/// name, so the models list is deterministic. A
+/// duplicate name, an invalid name, or an invalid value
+/// fails startup.
 pub fn parse_model_declarations(
     vars: impl Iterator<Item = (String, String)>,
     default_strategy: CloseStrategy,
 ) -> Result<Vec<ModelDecl>, String> {
     let mut models: Vec<ModelDecl> = Vec::new();
+    let mut prompts: Vec<(String, String, String)> = Vec::new();
     for (key, value) in vars {
-        if key == "SHIM_MODEL_ALIASES" {
-            continue;
-        }
         let Some(suffix) = key.strip_prefix("SHIM_MODEL_") else {
             continue;
         };
@@ -400,48 +355,40 @@ pub fn parse_model_declarations(
         {
             return Err(format!("{key} is not a valid model declaration name"));
         }
+        if let Some(base) = suffix.strip_suffix("_PROMPT") {
+            if base.is_empty() {
+                return Err(format!("{key} is not a valid model declaration name"));
+            }
+            let prompt = value.trim().to_string();
+            if prompt.is_empty() {
+                return Err(format!("{key} prompt is empty"));
+            }
+            let name = base.to_ascii_lowercase();
+            prompts.push((key, name, prompt));
+            continue;
+        }
         let name = suffix.to_ascii_lowercase();
         if models.iter().any(|model| model.name == name) {
             return Err(format!("SHIM_MODEL_ declares {name:?} twice"));
         }
         let kind = parse_model_value(&key, &value, default_strategy)?;
-        models.push(ModelDecl { name, kind });
+        models.push(ModelDecl {
+            name,
+            kind,
+            prompt: None,
+        });
+    }
+    for (key, name, prompt) in prompts {
+        let Some(model) = models.iter_mut().find(|model| model.name == name) else {
+            return Err(format!("{key} has no declared model {name:?}"));
+        };
+        if model.prompt.is_some() {
+            return Err(format!("{key} declares the prompt of {name:?} twice"));
+        }
+        model.prompt = Some(prompt);
     }
     models.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(models)
-}
-
-/// The startup warning lines for the configuration: one
-/// deprecation line when legacy alias or session-scope
-/// configuration is present, and one line per declared
-/// model name that collides with a legacy alias. The model
-/// wins over the alias.
-pub fn startup_warnings(config: &Config) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let legacy_scope = config
-        .api_keys
-        .iter()
-        .any(|key| matches!(key.scope, Some(KeyScope::Sessions(_))));
-    if !config.model_aliases.is_empty() || !config.session_aliases.is_empty() || legacy_scope {
-        warnings.push(
-            "legacy alias configuration is deprecated; declare models with SHIM_MODEL_<NAME>"
-                .to_string(),
-        );
-    }
-    for model in &config.models {
-        let collides = config.session_aliases.contains_key(&model.name)
-            || config
-                .model_aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(&model.name));
-        if collides {
-            warnings.push(format!(
-                "declared model {:?} collides with a legacy alias; the model wins",
-                model.name
-            ));
-        }
-    }
-    warnings
 }
 
 /// Parse `SHIM_WEB_COOKIE`: trim the value; an empty value means
@@ -511,26 +458,18 @@ impl Config {
         let volatile_strategy =
             parse_volatile_strategy(&env::var("SHIM_VOLATILE_STRATEGY").unwrap_or_default())?;
         let models = parse_model_declarations(env::vars(), volatile_strategy)?;
-        let session_aliases =
-            parse_session_aliases(&env::var("SHIM_SESSION_ALIASES").unwrap_or_default())?;
-        let session_prompts = parse_session_prompts(
+        let model_prompts = parse_model_prompts(
             &env::var("SHIM_SESSION_PROMPTS").unwrap_or_default(),
-            &session_aliases,
             &models,
         )?;
-        let api_keys = parse_api_keys(
-            &env::var("SHIM_API_KEYS").unwrap_or_default(),
-            &session_aliases,
-            &models,
-        )?;
+        let api_keys = parse_api_keys(&env::var("SHIM_API_KEYS").unwrap_or_default())?;
         let config = Config {
             socket_path: env::var("MUSEGADGET_SOCKET")
                 .unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string()),
             port: env_u16("SHIM_PORT", DEFAULT_PORT)?,
             timeout: Duration::from_secs(env_u64("SHIM_TIMEOUT_S", DEFAULT_TIMEOUT_S)?),
-            model_aliases: env_list("SHIM_MODEL_ALIASES"),
-            session_aliases,
-            session_prompts,
+            default_model: None,
+            model_prompts,
             context_window: env_u64("SHIM_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW)?,
             discovery_wait: Duration::from_secs(env_u64(
                 "SHIM_DISCOVERY_WAIT_S",
@@ -561,18 +500,16 @@ impl Config {
             models,
             volatile_strategy,
         };
-        for warning in startup_warnings(&config) {
-            log(&warning);
-        }
         Ok(config)
     }
 
-    /// A config for tests: one alias, no keys, tiny waits.
+    /// A config for tests: the default model, no keys,
+    /// tiny waits.
     pub fn test_default() -> Config {
         Config {
             socket_path: "/nonexistent/gadget.sock".to_string(),
             port: 0,
-            model_aliases: vec!["muse".to_string()],
+            default_model: Some("muse".to_string()),
             discovery_wait: Duration::from_secs(0),
             discovery_poll: Duration::from_millis(0),
             reply_wait_s: 30,
@@ -617,8 +554,8 @@ mod tests {
         assert_eq!(config.reply_wait_s, 600);
         assert_eq!(config.context_window, 1_000_000);
         assert_eq!(MAX_WAIT_S, 600);
-        assert!(config.session_aliases.is_empty());
-        assert!(config.session_prompts.is_empty());
+        assert!(config.default_model.is_none());
+        assert!(config.model_prompts.is_empty());
         assert!(config.web_cookie.is_none());
         assert_eq!(config.web_api_base, "https://api.muse.ai");
         assert_eq!(config.web_cookie_base, "https://muse.ai");
@@ -700,116 +637,90 @@ mod tests {
     }
 
     #[test]
-    fn parse_session_aliases_cases() {
-        assert!(parse_session_aliases("").unwrap().is_empty());
-        assert!(parse_session_aliases("  ").unwrap().is_empty());
-        let one =
-            parse_session_aliases(r#"{"Alice": "12345678-1234-1234-1234-1234567890AB"}"#).unwrap();
-        assert_eq!(
-            one.get("alice"),
-            Some(&"12345678-1234-1234-1234-1234567890ab".to_string())
-        );
-        assert!(parse_session_aliases("not json").is_err());
-        assert!(parse_session_aliases(r#"["alice"]"#).is_err());
-        assert!(
-            parse_session_aliases(r#"{"alice": "not-a-uuid"}"#)
-                .unwrap_err()
-                .contains("is not a UUID")
-        );
-        assert!(
-            parse_session_aliases(r#"{"main": "12345678-1234-1234-1234-1234567890ab"}"#)
-                .unwrap_err()
-                .contains("must not define")
-        );
-        assert!(
-            parse_session_aliases(r#"{"a/b": "12345678-1234-1234-1234-1234567890ab"}"#).is_err()
-        );
-        assert!(
-            parse_session_aliases(
-                r#"{"Alice": "12345678-1234-1234-1234-1234567890ab", "alice": "12345678-1234-1234-1234-1234567890ab"}"#
-            )
-            .unwrap_err()
-            .contains("twice")
-        );
-    }
-
-    #[test]
-    fn parse_session_prompts_cases() {
-        let aliases =
-            parse_session_aliases(r#"{"alice": "12345678-1234-1234-1234-1234567890ab"}"#).unwrap();
-        assert!(parse_session_prompts("", &aliases, &[]).unwrap().is_empty());
-        let one = parse_session_prompts(
-            r#"{"Alice": "  You are talking to Alice.  "}"#,
-            &aliases,
-            &[],
+    fn parse_model_prompts_cases() {
+        let models = parse_model_declarations(
+            env_vars(&[("SHIM_MODEL_ALICE", "volatile")]).into_iter(),
+            CloseStrategy::Archive,
         )
         .unwrap();
-        assert_eq!(
-            one.get("alice"),
-            Some(&"You are talking to Alice.".to_string())
-        );
+        assert!(parse_model_prompts("", &models).unwrap().is_empty());
+        let one = parse_model_prompts(r#"{"Alice": "  Be brief.  "}"#, &models).unwrap();
+        assert_eq!(one.get("alice"), Some(&"Be brief.".to_string()));
         assert!(
-            parse_session_prompts(r#"{"bob": "hi"}"#, &aliases, &[])
+            parse_model_prompts(r#"{"bob": "hi"}"#, &models)
                 .unwrap_err()
-                .contains("has no session alias")
+                .contains("has no declared model")
         );
         assert!(
-            parse_session_prompts(r#"{"alice": "  "}"#, &aliases, &[])
+            parse_model_prompts(r#"{"alice": "  "}"#, &models)
                 .unwrap_err()
                 .contains("is empty")
         );
-        assert!(parse_session_prompts("not json", &aliases, &[]).is_err());
+        assert!(parse_model_prompts("not json", &models).is_err());
     }
 
     #[test]
     fn parse_api_keys_cases() {
-        let aliases = parse_session_aliases(
-            r#"{"alice": "12345678-1234-1234-1234-1234567890ab", "bob": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}"#,
-        )
-        .unwrap();
-        assert!(parse_api_keys("", &aliases, &[]).unwrap().is_empty());
-        assert!(parse_api_keys("  ", &aliases, &[]).unwrap().is_empty());
-        let one = parse_api_keys("k1", &aliases, &[]).unwrap();
+        assert!(parse_api_keys("").unwrap().is_empty());
+        assert!(parse_api_keys("  ").unwrap().is_empty());
+        let one = parse_api_keys("k1").unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].key, "k1");
         assert!(one[0].scope.is_none());
-        let one = parse_api_keys("k1:alice", &aliases, &[]).unwrap();
+        let keys = parse_api_keys("k1=scratch+WORK,k2,k3=").unwrap();
         assert_eq!(
-            one[0].scope,
-            Some(KeyScope::Sessions(HashSet::from([
-                "12345678-1234-1234-1234-1234567890ab".to_string()
-            ])))
+            keys[0].scope,
+            Some(HashSet::from(["scratch".to_string(), "work".to_string()]))
         );
-        let one = parse_api_keys("k1:Alice;BOB", &aliases, &[]).unwrap();
-        assert_eq!(
-            one[0].scope,
-            Some(KeyScope::Sessions(HashSet::from([
-                "12345678-1234-1234-1234-1234567890ab".to_string(),
-                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
-            ])))
-        );
-        let one = parse_api_keys("k1:", &aliases, &[]).unwrap();
-        assert_eq!(one[0].scope, Some(KeyScope::Sessions(HashSet::new())));
-        let two = parse_api_keys(" k1 , k2:alice ", &aliases, &[]).unwrap();
-        assert_eq!(two.len(), 2);
-        assert_eq!(two[0].key, "k1");
-        assert!(two[0].scope.is_none());
-        assert_eq!(two[1].key, "k2");
+        assert!(keys[1].scope.is_none());
+        assert_eq!(keys[2].scope, Some(HashSet::new()));
         assert!(
-            parse_api_keys("k1:mallory", &aliases, &[])
+            parse_api_keys("k1:alice")
                 .unwrap_err()
-                .contains("unknown session")
+                .contains("colon scope")
         );
         assert!(
-            parse_api_keys("k1,k1:alice", &aliases, &[])
+            parse_api_keys("k1,k1=scratch")
                 .unwrap_err()
                 .contains("twice")
         );
         assert!(
-            parse_api_keys(":alice", &aliases, &[])
+            parse_api_keys("=scratch")
                 .unwrap_err()
                 .contains("empty key")
         );
+    }
+
+    #[test]
+    fn validate_scopes_cases() {
+        let config = Config {
+            default_model: Some("muse".to_string()),
+            models: vec![ModelDecl {
+                name: "scratch".to_string(),
+                kind: ModelKind::Volatile(CloseStrategy::Archive),
+                prompt: None,
+            }],
+            api_keys: parse_api_keys("k1=muse+scratch,k2=scratch,k3").unwrap(),
+            ..Config::default()
+        };
+        assert!(validate_scopes(&config).is_ok());
+        let bad = Config {
+            api_keys: parse_api_keys("k1=ghost").unwrap(),
+            ..config.clone()
+        };
+        assert!(
+            validate_scopes(&bad)
+                .unwrap_err()
+                .contains("undeclared model")
+        );
+        // Without discovery the default name is unknown,
+        // so a scope naming it refuses.
+        let undiscovered = Config {
+            default_model: None,
+            api_keys: parse_api_keys("k1=muse").unwrap(),
+            ..config
+        };
+        assert!(validate_scopes(&undiscovered).is_err());
     }
 
     fn env_vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -830,7 +741,6 @@ mod tests {
                     "session:12345678-1234-1234-1234-1234567890AB",
                 ),
                 ("SHIM_MODEL_BOB", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
-                ("SHIM_MODEL_ALIASES", "muse,other"),
                 ("UNRELATED", "volatile"),
             ])
             .into_iter(),
@@ -843,18 +753,22 @@ mod tests {
                 ModelDecl {
                     name: "alice".to_string(),
                     kind: ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+                    prompt: None,
                 },
                 ModelDecl {
                     name: "bob".to_string(),
                     kind: ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                    prompt: None,
                 },
                 ModelDecl {
                     name: "scratch".to_string(),
                     kind: ModelKind::Volatile(CloseStrategy::Archive),
+                    prompt: None,
                 },
                 ModelDecl {
                     name: "work".to_string(),
                     kind: ModelKind::Title("work notes".to_string()),
+                    prompt: None,
                 },
             ]
         );
@@ -919,81 +833,37 @@ mod tests {
     }
 
     #[test]
-    fn parse_api_keys_model_scope_cases() {
+    fn parse_model_prompt_key_cases() {
         let models = parse_model_declarations(
             env_vars(&[
+                ("SHIM_MODEL_GUEST", "volatile:delete"),
+                ("SHIM_MODEL_GUEST_PROMPT", "  Answer only the request.  "),
                 ("SHIM_MODEL_SCRATCH", "volatile"),
-                ("SHIM_MODEL_WORK", "title:work"),
             ])
             .into_iter(),
             CloseStrategy::Archive,
         )
         .unwrap();
-        let none: HashMap<String, String> = HashMap::new();
-        let keys = parse_api_keys("k1=scratch+WORK,k2,k3=", &none, &models).unwrap();
+        assert_eq!(models[0].name, "guest");
         assert_eq!(
-            keys[0].scope,
-            Some(KeyScope::Models(HashSet::from([
-                "scratch".to_string(),
-                "work".to_string(),
-            ])))
+            models[0].prompt,
+            Some("Answer only the request.".to_string())
         );
-        assert!(keys[1].scope.is_none());
-        assert_eq!(keys[2].scope, Some(KeyScope::Models(HashSet::new())));
-        assert!(
-            parse_api_keys("k1=ghost", &none, &models)
-                .unwrap_err()
-                .contains("undeclared model")
-        );
-        assert!(
-            parse_api_keys("=scratch", &none, &models)
-                .unwrap_err()
-                .contains("empty key")
-        );
-    }
-
-    #[test]
-    fn parse_session_prompts_accepts_declared_model() {
-        let models = parse_model_declarations(
-            env_vars(&[("SHIM_MODEL_SCRATCH", "volatile")]).into_iter(),
-            CloseStrategy::Archive,
-        )
-        .unwrap();
-        let none: HashMap<String, String> = HashMap::new();
-        let prompts = parse_session_prompts(r#"{"scratch": "Be brief."}"#, &none, &models).unwrap();
-        assert_eq!(prompts.get("scratch"), Some(&"Be brief.".to_string()));
-    }
-
-    #[test]
-    fn startup_warnings_cases() {
-        assert!(startup_warnings(&Config::default()).is_empty());
-        let legacy = Config {
-            session_aliases: HashMap::from([(
-                "alice".to_string(),
-                "12345678-1234-1234-1234-1234567890ab".to_string(),
-            )]),
-            ..Config::default()
-        };
-        let warnings = startup_warnings(&legacy);
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("deprecated"));
-        let colliding = Config {
-            model_aliases: vec!["muse".to_string()],
-            models: vec![
-                ModelDecl {
-                    name: "muse".to_string(),
-                    kind: ModelKind::Volatile(CloseStrategy::Archive),
-                },
-                ModelDecl {
-                    name: "scratch".to_string(),
-                    kind: ModelKind::Volatile(CloseStrategy::Archive),
-                },
+        assert_eq!(models[1].prompt, None);
+        for pairs in [
+            vec![("SHIM_MODEL_GHOST_PROMPT", "hi")],
+            vec![("SHIM_MODEL_X", "volatile"), ("SHIM_MODEL_X_PROMPT", "  ")],
+            vec![
+                ("SHIM_MODEL_X", "volatile"),
+                ("SHIM_MODEL_X_PROMPT", "one"),
+                ("SHIM_MODEL_x_PROMPT", "two"),
             ],
-            ..Config::default()
-        };
-        let warnings = startup_warnings(&colliding);
-        assert_eq!(warnings.len(), 2);
-        assert!(warnings[1].contains("collides"));
-        assert!(warnings[1].contains("muse"));
+            vec![("SHIM_MODEL__PROMPT", "hi")],
+        ] {
+            let err =
+                parse_model_declarations(env_vars(&pairs).into_iter(), CloseStrategy::Archive)
+                    .unwrap_err();
+            assert!(err.contains("SHIM_MODEL"), "{err}");
+        }
     }
 }

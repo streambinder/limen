@@ -22,25 +22,25 @@ container health check tests for the gadget socket.
 
 ## Environment variables
 
-| Variable                 | Default                           | Meaning                                                                                                                  |
-| ------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `MUSEGADGET_SOCKET`      | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
-| `SHIM_PORT`              | `8001`                            | Port of the shim HTTP server                                                                                             |
-| `SHIM_TIMEOUT_S`         | `1800`                            | Socket timeout for one turn                                                                                              |
-| `SHIM_SESSION_PROMPTS`   | (none)                            | JSON object mapping a model name to its custom prompt; see [Declared models](capabilities.md#declared-models)            |
-| `SHIM_MODEL_<NAME>`      | (none)                            | One declared model per key; see [Declared models](capabilities.md#declared-models)                                       |
-| `SHIM_VOLATILE_STRATEGY` | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                    |
-| `SHIM_REPLIES_DIR`       | `/workspace/replies`              | Reply drop directory                                                                                                     |
-| `SHIM_REPLY_WAIT_S`      | `600`                             | Seconds to wait for a reply                                                                                              |
-| `SHIM_API_KEYS`          | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
-| `SHIM_WEB_COOKIE`        | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
-| `SHIM_AUTO_MARK_READ`    | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
-| `SHIM_WEB_API_BASE`      | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
-| `SHIM_WEB_COOKIE_BASE`   | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
-| `SHIM_VM_ID`             | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
-| `MUSEGADGET_SDK_TOKEN`   | (none)                            | SDK token, written to the state directory at start                                                                       |
-| `MUSEGADGET_STATE_DIR`   | `/var/lib/musegadget`             | State directory                                                                                                          |
-| `MUSEGADGET_RUN_AS`      | `gadget`                          | Account that runs gadget commands                                                                                        |
+| Variable                   | Default                           | Meaning                                                                                                                  |
+| -------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `MUSEGADGET_SOCKET`        | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
+| `SHIM_PORT`                | `8001`                            | Port of the shim HTTP server                                                                                             |
+| `SHIM_TIMEOUT_S`           | `1800`                            | Socket timeout for one turn                                                                                              |
+| `SHIM_MODEL_<NAME>`        | (none)                            | One declared model per key; see [Models](capabilities.md#models)                                                         |
+| `SHIM_MODEL_<NAME>_PROMPT` | (none)                            | Prompt of the named declared model; see [Models](capabilities.md#models)                                                 |
+| `SHIM_VOLATILE_STRATEGY`   | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                    |
+| `SHIM_REPLIES_DIR`         | `/workspace/replies`              | Reply drop directory                                                                                                     |
+| `SHIM_REPLY_WAIT_S`        | `600`                             | Seconds to wait for a reply                                                                                              |
+| `SHIM_API_KEYS`            | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
+| `SHIM_WEB_COOKIE`          | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
+| `SHIM_AUTO_MARK_READ`      | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
+| `SHIM_WEB_API_BASE`        | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
+| `SHIM_WEB_COOKIE_BASE`     | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
+| `SHIM_VM_ID`               | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
+| `MUSEGADGET_SDK_TOKEN`     | (none)                            | SDK token, written to the state directory at start                                                                       |
+| `MUSEGADGET_STATE_DIR`     | `/var/lib/musegadget`             | State directory                                                                                                          |
+| `MUSEGADGET_RUN_AS`        | `gadget`                          | Account that runs gadget commands                                                                                        |
 
 With no `SHIM_API_KEYS` set, the shim is open. Use that mode on
 trusted networks only. With keys set, every `/v1/*` request needs a
@@ -48,10 +48,14 @@ matching `Authorization: Bearer` header. A missing or wrong key gets
 a 403 with `invalid_api_key`. `/healthz` stays open.
 
 A key may carry a scope: `key=model1+model2` limits the key
-to those declared models, and `key=` authorizes nothing. A
-scope name that is not a declared model fails startup, as
-does a duplicate key-value. A scoped key never reaches a
-model outside its scope.
+to those models, and `key=` authorizes nothing. The
+default model is named in a scope like any other model;
+a scope that excludes it blocks it. A scope name that is
+not an exposed model fails startup, as does a duplicate
+key-value. A scoped key never reaches a model outside
+its scope. A client that sends no model gets the single
+model its key reaches, or the default model when the key
+reaches it.
 
 Example: one key with full access and one key limited to a
 declared model. The model name must be declared:
@@ -195,7 +199,8 @@ A client needs three values.
 
 - `baseUrl`: the URL where you expose the shim, with the `/v1`
   path.
-- `model`: a declared model name. See
-  [Declared models](capabilities.md#declared-models).
+- `model`: an exposed model name, or omitted when the
+  key reaches one model or the default model. See
+  [Models](capabilities.md#models).
 - The API key, when `SHIM_API_KEYS` is set, as an
   `Authorization: Bearer` header.
