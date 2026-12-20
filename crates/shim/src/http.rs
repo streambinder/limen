@@ -42,6 +42,10 @@ use crate::widgets::distill;
 /// outcome still has to reach the drain.
 const STREAM_DRAIN_SLACK: Duration = Duration::from_secs(5);
 
+/// The speech input bound, in characters: the OpenAI
+/// speech limit, enforced before the service sees text.
+const MAX_SPEECH_INPUT_CHARS: usize = 4096;
+
 /// The response body type: JSON bodies and SSE streams alike.
 pub type Body = BoxBody<Bytes, Infallible>;
 pub type HttpResponse = Response<Body>;
@@ -110,6 +114,44 @@ fn unsupported_method() -> HttpResponse {
         StatusCode::NOT_IMPLEMENTED,
         &json!({"error": {"message": "unsupported method"}}),
     )
+}
+
+/// One named 400 in the OpenAI error shape: message,
+/// type, the offending parameter, and a stable code.
+fn invalid_request(message: &str, param: &str, code: &str) -> HttpResponse {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        &json!({"error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": param,
+            "code": code,
+        }}),
+    )
+}
+
+/// Read one request body as a JSON object. An empty
+/// body is an empty object; invalid JSON and non-object
+/// bodies answer the same 400 on every endpoint.
+async fn read_json_object(
+    req: Request<Incoming>,
+) -> Result<serde_json::Map<String, Value>, Box<HttpResponse>> {
+    let body_bytes = match req.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => return Err(Box::new(error_400_invalid_json())),
+    };
+    let body: Value = if body_bytes.is_empty() {
+        Value::Object(Default::default())
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(body) => body,
+            Err(_) => return Err(Box::new(error_400_invalid_json())),
+        }
+    };
+    match body {
+        Value::Object(map) => Ok(map),
+        _ => Err(Box::new(error_400_invalid_json())),
+    }
 }
 
 fn deny() -> HttpResponse {
@@ -440,22 +482,170 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             },
             Method::POST => match target.as_str() {
                 "/v1/chat/completions" => self.post_completions(req).await,
+                "/v1/audio/speech" => self.post_speech(req).await,
                 _ => not_found(),
             },
             _ => unsupported_method(),
         }
     }
 
-    fn get_models(&self, req: &Request<Incoming>) -> HttpResponse {
-        let scope = match authorize(
+    /// The token scope of one request, or the denial
+    /// response. Every authenticated endpoint reads its
+    /// scope here, so the key check cannot drift.
+    fn auth_scope(
+        &self,
+        req: &Request<Incoming>,
+    ) -> Result<Option<HashSet<String>>, Box<HttpResponse>> {
+        match authorize(
             &self.config.api_keys,
             req.headers()
                 .get(header::AUTHORIZATION)
                 .and_then(|h| h.to_str().ok()),
         ) {
-            AuthOutcome::Denied => return deny(),
-            AuthOutcome::Open => None,
-            AuthOutcome::Allowed(scope) => scope,
+            AuthOutcome::Denied => Err(Box::new(deny())),
+            AuthOutcome::Open => Ok(None),
+            AuthOutcome::Allowed(scope) => Ok(scope),
+        }
+    }
+
+    /// Resolve the request model exactly as completions
+    /// does: an explicit name lowercased and matched
+    /// case-insensitively, an omitted model by precedence
+    /// (the single reachable model of the token, then the
+    /// default when the token reaches it). A real model
+    /// outside the token scope is denied; an unknown name,
+    /// slash forms included, is 404 `model_not_found`.
+    fn resolve_model(
+        &self,
+        body: &serde_json::Map<String, Value>,
+        scope: &Option<HashSet<String>>,
+    ) -> Result<String, Box<HttpResponse>> {
+        let model_raw = body
+            .get("model")
+            .map(|v| {
+                if is_truthy(v) {
+                    py_str(v)
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        // Every exposed name is lowercase; the request
+        // name is lowercased and matched case-insensitively.
+        let explicit = model_raw.trim().to_ascii_lowercase();
+        let reachable = reachable_names(&self.config, scope);
+        if explicit.is_empty() {
+            // Omitted model, by precedence: the single
+            // reachable model of the token, then the
+            // default when the token reaches it.
+            match select_omitted_model(&reachable, self.config.default_model.as_deref()) {
+                Some(model) => Ok(model),
+                None => Err(Box::new(json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"error": {"message": "no model specified and the token does not resolve to one model"}}),
+                ))),
+            }
+        } else if reachable.contains(&explicit) {
+            Ok(explicit)
+        } else if crate::model::exposed_names(&self.config).contains(&explicit) {
+            // A real model outside the token scope.
+            Err(Box::new(deny()))
+        } else {
+            // Unknown names, slash forms included, do not exist.
+            Err(Box::new(json_response(
+                StatusCode::NOT_FOUND,
+                &json!({"error": {
+                    "message": format!("The model `{explicit}` does not exist"),
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found",
+                }}),
+            )))
+        }
+    }
+
+    /// The audio speech endpoint: OpenAI shape in, raw
+    /// audio bytes out. Auth and model resolution match
+    /// completions exactly. The model choice starts no
+    /// session and changes nothing: the speak text reaches
+    /// no chat, so volatile, title, and session models all
+    /// serve identically. `voice` and `speed` are accepted
+    /// and ignored: the backend speaks with the configured
+    /// Muse voice at its own pace.
+    async fn post_speech(&self, req: Request<Incoming>) -> HttpResponse {
+        let scope = match self.auth_scope(&req) {
+            Ok(scope) => scope,
+            Err(response) => return *response,
+        };
+        let body = match read_json_object(req).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        let body = &body;
+        let input = match body.get("input").and_then(Value::as_str) {
+            Some(input) if !input.trim().is_empty() => input,
+            _ => {
+                return invalid_request(
+                    "input must be a non-empty string",
+                    "input",
+                    "invalid_input",
+                );
+            }
+        };
+        if input.chars().count() > MAX_SPEECH_INPUT_CHARS {
+            return invalid_request(
+                &format!("input exceeds {MAX_SPEECH_INPUT_CHARS} characters"),
+                "input",
+                "input_too_long",
+            );
+        }
+        // mp3 is the default; pcm maps to the gadget pcm16
+        // stream. Every other OpenAI format is a named 400:
+        // the backend produces these two only.
+        let format = match body.get("response_format") {
+            None | Some(Value::Null) => "mp3",
+            Some(Value::String(value)) if value.eq_ignore_ascii_case("mp3") => "mp3",
+            Some(Value::String(value)) if value.eq_ignore_ascii_case("pcm") => "pcm16",
+            Some(Value::String(value)) if value.len() <= 32 => {
+                return invalid_request(
+                    &format!("response_format `{value}` is not supported: use mp3 or pcm"),
+                    "response_format",
+                    "unsupported_response_format",
+                );
+            }
+            Some(_) => {
+                return invalid_request(
+                    "response_format is not supported: use mp3 or pcm",
+                    "response_format",
+                    "unsupported_response_format",
+                );
+            }
+        };
+        let model = match self.resolve_model(body, &scope) {
+            Ok(model) => model,
+            Err(response) => return *response,
+        };
+        match self.client.speak(input, format).await {
+            Ok(audio) => {
+                log(&format!(
+                    "speech model={model} format={format} input_chars={} audio_bytes={}",
+                    input.chars().count(),
+                    audio.bytes.len(),
+                ));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, audio.content_type)
+                    .body(Full::new(Bytes::from(audio.bytes)).boxed())
+                    .unwrap()
+            }
+            Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": err}})),
+        }
+    }
+
+    fn get_models(&self, req: &Request<Incoming>) -> HttpResponse {
+        let scope = match self.auth_scope(req) {
+            Ok(scope) => scope,
+            Err(response) => return *response,
         };
         // The default model plus the declared models,
         // flat and lowercase, filtered by token scope.
@@ -480,36 +670,20 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
 
     async fn post_completions(&self, req: Request<Incoming>) -> HttpResponse {
         let started = Instant::now();
-        let scope = match authorize(
-            &self.config.api_keys,
-            req.headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|h| h.to_str().ok()),
-        ) {
-            AuthOutcome::Denied => return deny(),
-            AuthOutcome::Open => None,
-            AuthOutcome::Allowed(scope) => scope,
+        let scope = match self.auth_scope(&req) {
+            Ok(scope) => scope,
+            Err(response) => return *response,
         };
         let session_header = req
             .headers()
             .get("X-Session-Id")
             .and_then(|h| h.to_str().ok())
             .map(str::to_string);
-        let body_bytes = match req.collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(_) => return error_400_invalid_json(),
+        let body = match read_json_object(req).await {
+            Ok(body) => body,
+            Err(response) => return *response,
         };
-        let body: Value = if body_bytes.is_empty() {
-            Value::Object(Default::default())
-        } else {
-            match serde_json::from_slice(&body_bytes) {
-                Ok(body) => body,
-                Err(_) => return error_400_invalid_json(),
-            }
-        };
-        let Some(body) = body.as_object() else {
-            return error_400_invalid_json();
-        };
+        let body = &body;
         let listen_only = body.get("listen_only") == Some(&Value::Bool(true));
         if listen_only && !is_truthy(body.get("stream").unwrap_or(&Value::Null)) {
             return json_response(
@@ -565,49 +739,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             prompt.push_str("\n\n");
             prompt.push_str(&tool_appendix(&tools, &tool_choice));
         }
-        let model_raw = body
-            .get("model")
-            .map(|v| {
-                if is_truthy(v) {
-                    py_str(v)
-                } else {
-                    String::new()
-                }
-            })
-            .unwrap_or_default();
-        // Every exposed name is lowercase; the request
-        // name is lowercased and matched case-insensitively.
-        let explicit = model_raw.trim().to_ascii_lowercase();
-        let reachable = reachable_names(&self.config, &scope);
-        let model = if explicit.is_empty() {
-            // Omitted model, by precedence: the single
-            // reachable model of the token, then the
-            // default when the token reaches it.
-            match select_omitted_model(&reachable, self.config.default_model.as_deref()) {
-                Some(model) => model,
-                None => {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        &json!({"error": {"message": "no model specified and the token does not resolve to one model"}}),
-                    );
-                }
-            }
-        } else if reachable.contains(&explicit) {
-            explicit
-        } else if crate::model::exposed_names(&self.config).contains(&explicit) {
-            // A real model outside the token scope.
-            return deny();
-        } else {
-            // Unknown names, slash forms included, do not exist.
-            return json_response(
-                StatusCode::NOT_FOUND,
-                &json!({"error": {
-                    "message": format!("The model `{explicit}` does not exist"),
-                    "type": "invalid_request_error",
-                    "param": "model",
-                    "code": "model_not_found",
-                }}),
-            );
+        let model = match self.resolve_model(body, &scope) {
+            Ok(model) => model,
+            Err(response) => return *response,
         };
         // The session source is the X-Session-Id header, then the
         // session_id body field, then the user body field. It
@@ -2362,6 +2496,218 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+    }
+
+    /// A fake gadget whose speak op answers fixed audio
+    /// bytes, with the content type of the format asked.
+    fn gadget_with_speech(content_type: &str) -> Arc<FakeGadget> {
+        let gadget = FakeGadget::new();
+        gadget.raw_replies.lock().unwrap().push_back(Ok(json!({
+            "ok": true,
+            "audio_base64": "YXVkaW8tYnl0ZXM=",
+            "content_type": content_type,
+        })));
+        Arc::new(gadget)
+    }
+
+    async fn speech_post(
+        config: Config,
+        gadget: Arc<FakeGadget>,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        http_request(server.port, "POST", "/v1/audio/speech", Some(body), headers).await
+    }
+
+    #[tokio::test]
+    async fn post_speech_returns_mp3_bytes() {
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, content_type, raw) = speech_post(
+            config_open(),
+            gadget.clone(),
+            r#"{"model": "Muse", "input": "hello", "voice": "alloy", "speed": 1.5}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(content_type.as_deref(), Some("audio/mpeg"));
+        assert_eq!(raw, b"audio-bytes");
+        // Voice and speed are accepted and ignored: the
+        // socket op carries text and format only, and no
+        // turn is sent, so no session starts.
+        assert_eq!(
+            gadget.raw_sent.lock().unwrap().as_slice(),
+            [json!({"op": "speak", "text": "hello", "format": "mp3"})]
+        );
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_speech_pcm_maps_to_pcm16() {
+        let gadget = gadget_with_speech("audio/L16;rate=24000;channels=1");
+        let (status, content_type, raw) = speech_post(
+            config_open(),
+            gadget.clone(),
+            r#"{"model": "muse", "input": "hello", "response_format": "pcm"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(
+            content_type.as_deref(),
+            Some("audio/L16;rate=24000;channels=1")
+        );
+        assert_eq!(
+            gadget.raw_sent.lock().unwrap().as_slice(),
+            [json!({"op": "speak", "text": "hello", "format": "pcm16"})]
+        );
+    }
+
+    #[tokio::test]
+    async fn post_speech_denied_without_key() {
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, _, raw) = speech_post(
+            config_scoped(),
+            gadget.clone(),
+            r#"{"model": "alice", "input": "hello"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        assert!(gadget.raw_sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_speech_scoped_key_to_other_model_is_403() {
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, _, raw) = speech_post(
+            config_scoped(),
+            gadget.clone(),
+            r#"{"model": "bob", "input": "hello"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        assert!(gadget.raw_sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_speech_unknown_model_is_404() {
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, _, raw) = speech_post(
+            config_open(),
+            gadget.clone(),
+            r#"{"model": "nope", "input": "hello"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
+        assert!(gadget.raw_sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_speech_omitted_model_single_reachable() {
+        // The scoped key reaches exactly one model: the
+        // omitted model resolves to it, as in completions.
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, _, raw) = speech_post(
+            config_scoped(),
+            gadget.clone(),
+            r#"{"input": "hello"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(raw, b"audio-bytes");
+    }
+
+    #[tokio::test]
+    async fn post_speech_omitted_model_default() {
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, _, raw) =
+            speech_post(config_open(), gadget.clone(), r#"{"input": "hello"}"#, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(raw, b"audio-bytes");
+    }
+
+    #[tokio::test]
+    async fn post_speech_unsupported_format_is_named_400() {
+        for body in [
+            r#"{"model": "muse", "input": "hello", "response_format": "opus"}"#,
+            r#"{"model": "muse", "input": "hello", "response_format": "wav"}"#,
+            r#"{"model": "muse", "input": "hello", "response_format": 7}"#,
+        ] {
+            let gadget = gadget_with_speech("audio/mpeg");
+            let (status, _, raw) = speech_post(config_open(), gadget.clone(), body, &[]).await;
+            assert_eq!(status, 400, "{body}");
+            let error = &json_body(&raw)["error"];
+            assert_eq!(error["code"], "unsupported_response_format");
+            assert_eq!(error["param"], "response_format");
+            assert_eq!(error["type"], "invalid_request_error");
+            assert!(gadget.raw_sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn post_speech_input_required_and_bounded() {
+        for body in [
+            r#"{"model": "muse"}"#,
+            r#"{"model": "muse", "input": ""}"#,
+            r#"{"model": "muse", "input": "   "}"#,
+            r#"{"model": "muse", "input": 7}"#,
+        ] {
+            let gadget = gadget_with_speech("audio/mpeg");
+            let (status, _, raw) = speech_post(config_open(), gadget.clone(), body, &[]).await;
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(json_body(&raw)["error"]["code"], "invalid_input");
+            assert_eq!(json_body(&raw)["error"]["param"], "input");
+            assert!(gadget.raw_sent.lock().unwrap().is_empty());
+        }
+        let long = format!(
+            r#"{{"model": "muse", "input": "{}"}}"#,
+            "a".repeat(MAX_SPEECH_INPUT_CHARS + 1)
+        );
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, _, raw) = speech_post(config_open(), gadget.clone(), &long, &[]).await;
+        assert_eq!(status, 400);
+        assert_eq!(json_body(&raw)["error"]["code"], "input_too_long");
+        assert!(gadget.raw_sent.lock().unwrap().is_empty());
+        // Exactly at the bound speaks.
+        let at_bound = format!(
+            r#"{{"model": "muse", "input": "{}"}}"#,
+            "a".repeat(MAX_SPEECH_INPUT_CHARS)
+        );
+        let gadget = gadget_with_speech("audio/mpeg");
+        let (status, _, _) = speech_post(config_open(), gadget, &at_bound, &[]).await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn post_speech_backend_failure_is_502() {
+        let gadget = FakeGadget::new();
+        gadget.raw_replies.lock().unwrap().push_back(Ok(json!({
+            "ok": false, "status": 403, "error": "speak refused with status 403",
+        })));
+        let (status, _, raw) = speech_post(
+            config_open(),
+            Arc::new(gadget),
+            r#"{"model": "muse", "input": "hello"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("speak refused"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
     }
 
     fn gadget_with_reply(reply: Value) -> Arc<FakeGadget> {

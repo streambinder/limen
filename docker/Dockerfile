@@ -92,6 +92,17 @@ RUN python3 /tmp/patch_mark_seen.py \
         /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
     && rm /tmp/patch_mark_seen.py
 
+# Patch: speak text on the local socket, so the shim can serve
+# POST /v1/audio/speech. stream_http gains the service parameter
+# the gadget voice route needs; the speak op collects the audio.
+COPY src/limen/patch_speak.py /tmp/patch_speak.py
+RUN python3 /tmp/patch_speak.py \
+    && grep -n '_local_speak' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/service.py \
+    && grep -n 'service: str = "daemon"' \
+        /opt/musegadget/venv/lib/python3.11/site-packages/musegadget/link_client.py \
+    && rm /tmp/patch_speak.py
+
 # Patch: let the phone bond during BLE setup (limen#42). Upstream sets
 # the adapter Pairable to False and registers no pairing agent, so the
 # iPhone's SMP bonding request dies with "Pairing not supported".

@@ -104,6 +104,7 @@ form serves. **Unavailable** means no candidate serves.
 | Title resolution             | Unavailable: resolution needs the web session list, start, and rename              | Supported: newest non-archived exact-title match, or create and rename       | Supported: web resolves the title, gadget stays first for turn send                 |
 | Volatile models              | Unavailable: explicit missing-credential error, no session starts                  | Supported: start and rename per request, archive or delete at close, sweep   | Supported: web owns the lifecycle, gadget stays first for turn send                 |
 | Identity and model discovery | Supported: identity query names the default model, declared models add to the list | Fallback: no identity query and no discovered default, declared models serve | Supported: gadget identity names the default model, declared models add to the list |
+| Audio speech                 | Supported: voice speak route, configured Muse voice                                | Unavailable: no speech candidate                                             | Supported: gadget voice speak route                                                 |
 
 A deployment with one credential keeps each operation in the form
 its column states. Both credentials give the strongest candidate
@@ -239,6 +240,29 @@ Rules, enforced by the shim before the turn is sent:
 
 A request that breaks a rule gets a 400 with the reason in the
 error message. The `detail` field, when present, is ignored.
+
+## Audio speech
+
+`POST /v1/audio/speech` speaks text and answers raw audio
+bytes. The body takes the OpenAI shape: `model`, `input`,
+`voice`, `response_format`, and `speed`. Auth and model
+resolution match completions exactly, the omitted-model
+precedence included: a key scoped to one model needs no
+model field, and a model outside the key scope is refused.
+
+`input` is required, non-empty, and at most 4096
+characters. `response_format` defaults to `mp3` and also
+accepts `pcm`, answered as `audio/L16;rate=24000;channels=1`;
+every other format is a named 400. `voice` is accepted and
+ignored, any value: the backend speaks with the configured
+Muse voice. `speed` is accepted and ignored the same way.
+
+The speak text reaches no chat. The model choice starts no
+session and changes nothing: volatile, title, and session
+models all serve identically, and no turn lands in any
+conversation. Speech rides the gadget credential only; a
+web credential alone cannot serve it. See
+[Routing](#routing).
 
 ## Models
 
