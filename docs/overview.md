@@ -45,11 +45,12 @@ the Muse. Pairings made after the upgrade keep working across
 redeploys.
 
 The gadget credential is narrower than a web credential. It
-cannot list conversations or resolve them by name: sessions are
-UUIDs, and names come only from static configuration. See
-[Credential scopes](authentication.md#credential-scopes). That
-limit does not stop Limen from serving as the backend model of
-any OpenAI-compatible harness.
+cannot list conversations or resolve them by name. The
+operator declares the exposed models explicitly, and a web
+credential adds session lifecycle operations: volatile
+sessions, title resolution, and the orphan sweep. See
+[Declared models](capabilities.md#declared-models) and
+[Credential scopes](authentication.md#credential-scopes).
 
 The same pairing also yields a token for the web channel. The
 shim derives it from the gadget access token, so it needs no
@@ -71,8 +72,8 @@ The request path has three hops.
 
 The shim flattens each request into one user message. It joins the
 request messages as `role: text` lines. Conversation continuity lives
-in the Muse session named by `session_id`. The shim keeps no
-conversation state. The shim never logs message contents. It logs
+in the Muse session the declared model binds to. The shim
+keeps no conversation state. The shim never logs message contents. It logs
 lengths, timings, and event types only.
 
 ## Routing between the two adapters

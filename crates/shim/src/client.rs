@@ -22,11 +22,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-use crate::config::{Config, log};
+use crate::config::{CloseStrategy, Config, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::ImageInput;
 use crate::json::is_truthy;
-use crate::noise::{GATEWAY_NOISE_URL, NoiseClient};
+use crate::noise::{GATEWAY_NOISE_URL, NoiseClient, SessionEntry};
 use crate::webcred::WebChannel;
 
 /// One adapter: a credential and transport pair.
@@ -53,6 +53,11 @@ pub enum Operation {
     History,
     Cancel,
     MarkSeen,
+    SessionStart,
+    SessionRename,
+    SessionArchive,
+    SessionDelete,
+    SessionsList,
 }
 
 impl Operation {
@@ -64,6 +69,11 @@ impl Operation {
             Operation::History => "history",
             Operation::Cancel => "cancel",
             Operation::MarkSeen => "mark_seen",
+            Operation::SessionStart => "session_start",
+            Operation::SessionRename => "session_rename",
+            Operation::SessionArchive => "session_archive",
+            Operation::SessionDelete => "session_delete",
+            Operation::SessionsList => "sessions_list",
         }
     }
 
@@ -77,6 +87,11 @@ impl Operation {
             Operation::History => "History",
             Operation::Cancel => "Cancel on disconnect",
             Operation::MarkSeen => "Mark seen",
+            Operation::SessionStart => "Session start",
+            Operation::SessionRename => "Session rename",
+            Operation::SessionArchive => "Session archive",
+            Operation::SessionDelete => "Session delete",
+            Operation::SessionsList => "Session list",
         }
     }
 }
@@ -132,6 +147,11 @@ const MARK_SEEN: &[Candidate] = &[
     candidate(Adapter::Web, "seen route over the tunnel"),
     candidate(Adapter::Gadget, "socket op, scope denial ignored"),
 ];
+const SESSION_START: &[Candidate] = &[candidate(Adapter::Web, "session.start over the tunnel")];
+const SESSION_RENAME: &[Candidate] = &[candidate(Adapter::Web, "session.rename over the tunnel")];
+const SESSION_ARCHIVE: &[Candidate] = &[candidate(Adapter::Web, "session.archive over the tunnel")];
+const SESSION_DELETE: &[Candidate] = &[candidate(Adapter::Web, "session.delete over the tunnel")];
+const SESSIONS_LIST: &[Candidate] = &[candidate(Adapter::Web, "sessions.list over the tunnel")];
 
 /// The operation registry. Turn events declares its order
 /// per session kind, so it holds two rows; every other
@@ -167,6 +187,31 @@ pub const REGISTRY: &[OperationSpec] = &[
         candidates: MARK_SEEN,
         degradation: "best-effort miss; the session stays unread",
     },
+    OperationSpec {
+        operation: Operation::SessionStart,
+        candidates: SESSION_START,
+        degradation: "no candidate: volatile and title models fail explicitly",
+    },
+    OperationSpec {
+        operation: Operation::SessionRename,
+        candidates: SESSION_RENAME,
+        degradation: "no candidate: the created session closes unnamed",
+    },
+    OperationSpec {
+        operation: Operation::SessionArchive,
+        candidates: SESSION_ARCHIVE,
+        degradation: "no candidate: the volatile session stays for the sweep",
+    },
+    OperationSpec {
+        operation: Operation::SessionDelete,
+        candidates: SESSION_DELETE,
+        degradation: "no candidate: the volatile session stays for the sweep",
+    },
+    OperationSpec {
+        operation: Operation::SessionsList,
+        candidates: SESSIONS_LIST,
+        degradation: "no candidate: title resolution and the sweep fail explicitly",
+    },
 ];
 
 /// The ordered candidates for one operation. `main` selects
@@ -185,6 +230,11 @@ pub fn candidates(operation: Operation, main: bool) -> &'static [Candidate] {
         Operation::History => HISTORY,
         Operation::Cancel => CANCEL,
         Operation::MarkSeen => MARK_SEEN,
+        Operation::SessionStart => SESSION_START,
+        Operation::SessionRename => SESSION_RENAME,
+        Operation::SessionArchive => SESSION_ARCHIVE,
+        Operation::SessionDelete => SESSION_DELETE,
+        Operation::SessionsList => SESSIONS_LIST,
     }
 }
 
@@ -210,6 +260,72 @@ pub fn log_failure(operation: Operation, adapter: Adapter, cause: &str) {
 /// mark when turns complete inside the window.
 const MARK_WINDOW: Duration = Duration::from_secs(10);
 
+/// The title prefix every volatile session carries, before
+/// the model name and a short random suffix. The orphan
+/// sweep recognizes its sessions by this prefix alone.
+pub const VOLATILE_TITLE_PREFIX: &str = "limen-volatile-";
+
+/// The explicit error a lifecycle operation answers with
+/// when no web credential is configured. The gadget
+/// credential cannot run session lifecycle operations, so
+/// there is no weaker candidate to degrade to.
+pub const MISSING_WEB_CREDENTIAL: &str =
+    "web credential not configured: this model needs the web adapter";
+
+/// The orphan age bound: an active volatile session whose
+/// last update is older than this is an orphan. One hour
+/// sits safely past any single request.
+pub const ORPHAN_AGE_BOUND: Duration = Duration::from_secs(3600);
+
+/// The delay before the first orphan sweep after startup,
+/// so credential derivation settles first.
+const SWEEP_FIRST_DELAY: Duration = Duration::from_secs(30);
+
+/// The orphan sweep period after the first run.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The volatile title for one request: the prefix, the
+/// model name, and a short random suffix.
+pub fn volatile_title(model_name: &str) -> String {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    format!("{VOLATILE_TITLE_PREFIX}{model_name}-{}", &suffix[..8])
+}
+
+/// Pick the session a title model resolves to: the most
+/// recently updated non-archived exact-title match. Titles
+/// are not unique, so duplicates resolve to the newest.
+/// Returns the match and the match count.
+pub fn pick_title_match<'a>(
+    entries: &'a [SessionEntry],
+    title: &str,
+) -> Option<(&'a SessionEntry, usize)> {
+    let matches: Vec<&SessionEntry> = entries
+        .iter()
+        .filter(|entry| !entry.archived && entry.title == title)
+        .collect();
+    let count = matches.len();
+    matches
+        .into_iter()
+        .max_by_key(|entry| entry.updated_at_ms)
+        .map(|entry| (entry, count))
+}
+
+/// The orphan session ids in one list: active sessions
+/// under the volatile title prefix whose last update is
+/// older than the age bound. Nothing else is selected.
+pub fn orphan_ids(entries: &[SessionEntry], now_ms: u64) -> Vec<String> {
+    let bound_ms = ORPHAN_AGE_BOUND.as_millis() as u64;
+    entries
+        .iter()
+        .filter(|entry| {
+            !entry.archived
+                && entry.title.starts_with(VOLATILE_TITLE_PREFIX)
+                && entry.updated_at_ms.saturating_add(bound_ms) < now_ms
+        })
+        .map(|entry| entry.session_id.clone())
+        .collect()
+}
+
 /// Per-session mark state: when the last mark sent, and
 /// whether a trailing mark is already scheduled.
 struct MarkWindow {
@@ -226,6 +342,11 @@ pub struct Client<G: Gadget> {
     pub noise_gateway_url: String,
     /// The mark coalescing window; tests shorten it.
     pub mark_window: Duration,
+    /// The delay before the first orphan sweep; tests
+    /// shorten it.
+    pub sweep_first_delay: Duration,
+    /// The orphan sweep period; tests shorten it.
+    pub sweep_interval: Duration,
     marks: Arc<Mutex<HashMap<String, MarkWindow>>>,
 }
 
@@ -239,6 +360,8 @@ impl<G: Gadget> Clone for Client<G> {
             web: self.web.clone(),
             noise_gateway_url: self.noise_gateway_url.clone(),
             mark_window: self.mark_window,
+            sweep_first_delay: self.sweep_first_delay,
+            sweep_interval: self.sweep_interval,
             marks: self.marks.clone(),
         }
     }
@@ -251,19 +374,29 @@ impl<G: Gadget + 'static> Client<G> {
         // (unit tests of pure paths) the loop simply does not
         // spawn; web operations derive on demand instead.
         let web = WebChannel::from_config(&config);
+        let runtime = tokio::runtime::Handle::try_current().is_ok();
         if let Some(channel) = &web
-            && tokio::runtime::Handle::try_current().is_ok()
+            && runtime
         {
             channel.spawn_refresh_loop();
         }
-        Client {
+        let client = Client {
             config,
             gadget,
             web,
             noise_gateway_url: GATEWAY_NOISE_URL.to_string(),
             mark_window: MARK_WINDOW,
+            sweep_first_delay: SWEEP_FIRST_DELAY,
+            sweep_interval: SWEEP_INTERVAL,
             marks: Arc::new(Mutex::new(HashMap::new())),
+        };
+        // The orphan sweep runs beside the refresh loop,
+        // only with a web credential: without one there is
+        // no list to read and no error repeats.
+        if client.web.is_some() && runtime {
+            client.spawn_orphan_sweep();
         }
+        client
     }
 
     /// Whether the web adapter is configured. The gadget
@@ -498,6 +631,178 @@ impl<G: Gadget + 'static> Client<G> {
         });
     }
 
+    /// The web adapter client for a lifecycle operation, or
+    /// the explicit missing-credential error, logged in the
+    /// registry shape. Lifecycle operations declare the web
+    /// adapter as the only candidate.
+    fn lifecycle_client(&self, operation: Operation) -> Result<NoiseClient, String> {
+        match self.noise_client() {
+            Some(client) => Ok(client),
+            None => {
+                log_failure(operation, Adapter::Web, MISSING_WEB_CREDENTIAL);
+                Err(MISSING_WEB_CREDENTIAL.to_string())
+            }
+        }
+    }
+
+    /// Run one lifecycle operation on the web adapter,
+    /// logging the failure line in the registry shape.
+    async fn lifecycle_op<T, F, Fut>(&self, operation: Operation, call: F) -> Result<T, String>
+    where
+        F: FnOnce(NoiseClient) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        let client = self.lifecycle_client(operation)?;
+        call(client).await.inspect_err(|err| {
+            log_failure(operation, Adapter::Web, err);
+        })
+    }
+
+    /// The session start operation.
+    pub async fn session_start(&self) -> Result<String, String> {
+        self.lifecycle_op(Operation::SessionStart, |client| async move {
+            client.session_start().await
+        })
+        .await
+    }
+
+    /// The session rename operation.
+    pub async fn session_rename(&self, session_id: &str, title: &str) -> Result<(), String> {
+        let (session_id, title) = (session_id.to_string(), title.to_string());
+        self.lifecycle_op(Operation::SessionRename, |client| async move {
+            client.session_rename(&session_id, &title).await
+        })
+        .await
+    }
+
+    /// The session archive operation.
+    pub async fn session_archive(&self, session_id: &str) -> Result<(), String> {
+        let session_id = session_id.to_string();
+        self.lifecycle_op(Operation::SessionArchive, |client| async move {
+            client.session_archive(&session_id).await
+        })
+        .await
+    }
+
+    /// The session delete operation.
+    pub async fn session_delete(&self, session_id: &str) -> Result<(), String> {
+        let session_id = session_id.to_string();
+        self.lifecycle_op(Operation::SessionDelete, |client| async move {
+            client.session_delete(&session_id).await
+        })
+        .await
+    }
+
+    /// The session list operation.
+    pub async fn sessions_list(&self) -> Result<Vec<SessionEntry>, String> {
+        self.lifecycle_op(Operation::SessionsList, |client| async move {
+            client.sessions_list().await
+        })
+        .await
+    }
+
+    /// Resolve a title model to its session: the most
+    /// recently updated non-archived exact-title match, or
+    /// a created and renamed session when no match exists.
+    /// A duplicate choice logs one line.
+    pub async fn resolve_title(&self, title: &str) -> Result<String, String> {
+        let entries = self.sessions_list().await?;
+        if let Some((entry, count)) = pick_title_match(&entries, title) {
+            if count > 1 {
+                log(&format!(
+                    "title resolution picked the newest of {count} sessions with the title"
+                ));
+            }
+            return Ok(entry.session_id.clone());
+        }
+        let session_id = self.session_start().await?;
+        if let Err(err) = self.session_rename(&session_id, title).await {
+            // The unnamed session would never resolve again:
+            // close it and fail, so no orphan hides behind a
+            // title nobody can find.
+            let _ = self.session_archive(&session_id).await;
+            return Err(err);
+        }
+        Ok(session_id)
+    }
+
+    /// Create the volatile session for one request: start,
+    /// then rename to the volatile title. A rename failure
+    /// closes the session with the request strategy and
+    /// fails, so every live volatile session carries the
+    /// title the sweep recognizes.
+    pub async fn create_volatile(
+        &self,
+        model_name: &str,
+        strategy: CloseStrategy,
+    ) -> Result<String, String> {
+        let session_id = self.session_start().await?;
+        let title = volatile_title(model_name);
+        if let Err(err) = self.session_rename(&session_id, &title).await {
+            self.close_volatile(&session_id, strategy).await;
+            return Err(err);
+        }
+        Ok(session_id)
+    }
+
+    /// Close a volatile session per strategy. A failure
+    /// logs one line with operation, adapter, and cause,
+    /// and leaves the session to the orphan sweep; it never
+    /// fails a completed reply.
+    pub async fn close_volatile(&self, session_id: &str, strategy: CloseStrategy) {
+        let outcome = match strategy {
+            CloseStrategy::Archive => self.session_archive(session_id).await,
+            CloseStrategy::Delete => self.session_delete(session_id).await,
+        };
+        if outcome.is_ok() {
+            log(&format!(
+                "volatile session closed strategy={} session={session_id}",
+                strategy.name()
+            ));
+        }
+    }
+
+    /// One orphan sweep: list sessions, remove the orphans
+    /// with the global close strategy, log each removal.
+    /// A list failure logs through the operation and ends
+    /// the sweep; the next period retries.
+    pub async fn sweep_orphans(&self) {
+        let entries = match self.sessions_list().await {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        for session_id in orphan_ids(&entries, now_ms) {
+            let strategy = self.config.volatile_strategy;
+            let outcome = match strategy {
+                CloseStrategy::Archive => self.session_archive(&session_id).await,
+                CloseStrategy::Delete => self.session_delete(&session_id).await,
+            };
+            if outcome.is_ok() {
+                log(&format!(
+                    "orphan sweep removed session={session_id} strategy={}",
+                    strategy.name()
+                ));
+            }
+        }
+    }
+
+    /// Spawn the orphan sweep task: a first run after the
+    /// startup delay, then one run per interval.
+    fn spawn_orphan_sweep(&self) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(client.sweep_first_delay).await;
+            loop {
+                client.sweep_orphans().await;
+                tokio::time::sleep(client.sweep_interval).await;
+            }
+        });
+    }
+
     /// Send one tunnel mark on a detached task. Every failure
     /// is logged and ignored: the mark never fails the turn.
     fn spawn_mark(&self, thread_id: String) {
@@ -553,6 +858,15 @@ mod tests {
             adapters(Operation::MarkSeen, false),
             [Adapter::Web, Adapter::Gadget]
         );
+        for operation in [
+            Operation::SessionStart,
+            Operation::SessionRename,
+            Operation::SessionArchive,
+            Operation::SessionDelete,
+            Operation::SessionsList,
+        ] {
+            assert_eq!(adapters(operation, false), [Adapter::Web]);
+        }
     }
 
     #[test]
@@ -571,6 +885,11 @@ mod tests {
             Operation::History,
             Operation::Cancel,
             Operation::MarkSeen,
+            Operation::SessionStart,
+            Operation::SessionRename,
+            Operation::SessionArchive,
+            Operation::SessionDelete,
+            Operation::SessionsList,
         ] {
             assert!(operations.contains(&operation), "{}", operation.name());
         }
@@ -616,11 +935,78 @@ mod tests {
             Operation::History,
             Operation::Cancel,
             Operation::MarkSeen,
+            Operation::SessionStart,
+            Operation::SessionRename,
+            Operation::SessionArchive,
+            Operation::SessionDelete,
+            Operation::SessionsList,
         ]
         .iter()
         .map(|operation| operation.doc_name().to_string())
         .collect();
         expected.sort();
         assert_eq!(rows, expected);
+    }
+
+    fn entry(id: &str, title: &str, archived: bool, updated_at_ms: u64) -> SessionEntry {
+        SessionEntry {
+            session_id: id.to_string(),
+            title: title.to_string(),
+            archived,
+            updated_at_ms,
+        }
+    }
+
+    #[test]
+    fn volatile_title_shape() {
+        let title = volatile_title("scratch");
+        assert!(title.starts_with("limen-volatile-scratch-"), "{title}");
+        assert_eq!(title.len(), "limen-volatile-scratch-".len() + 8);
+        assert_ne!(volatile_title("scratch"), volatile_title("scratch"));
+    }
+
+    #[test]
+    fn pick_title_match_cases() {
+        let entries = vec![
+            entry("a", "work", false, 100),
+            entry("b", "work", false, 300),
+            entry("c", "work", true, 400),
+            entry("d", "other", false, 500),
+        ];
+        let (picked, count) = pick_title_match(&entries, "work").unwrap();
+        assert_eq!(picked.session_id, "b");
+        assert_eq!(count, 2);
+        assert!(pick_title_match(&entries, "missing").is_none());
+        let archived_only = vec![entry("c", "work", true, 400)];
+        assert!(pick_title_match(&archived_only, "work").is_none());
+    }
+
+    #[test]
+    fn orphan_ids_cases() {
+        let now = 10_000_000_000;
+        let bound = ORPHAN_AGE_BOUND.as_millis() as u64;
+        let entries = vec![
+            entry(
+                "old",
+                "limen-volatile-scratch-aaaa1111",
+                false,
+                now - bound - 1,
+            ),
+            entry(
+                "young",
+                "limen-volatile-scratch-bbbb2222",
+                false,
+                now - 1000,
+            ),
+            entry("edge", "limen-volatile-work-cccc3333", false, now - bound),
+            entry(
+                "archived",
+                "limen-volatile-scratch-dddd4444",
+                true,
+                now - bound - 1,
+            ),
+            entry("other", "work notes", false, now - bound - 1),
+        ];
+        assert_eq!(orphan_ids(&entries, now), ["old"]);
     }
 }

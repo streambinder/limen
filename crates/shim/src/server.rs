@@ -16,9 +16,10 @@ use crate::replies::ReplyWait;
 
 /// Resolve the model aliases at startup: identity discovery first
 /// (the discovered name goes first), the configured aliases as the
-/// fallback. Refuses to start with no alias at all and no web
-/// cookie: a web cookie alone lets the shim start in a web-only
-/// configuration.
+/// fallback. Refuses to start with no alias, no web cookie, and
+/// no declared model: a web cookie alone lets the shim start in
+/// a web-only configuration, and declared models alone serve
+/// through the gadget adapter.
 pub async fn startup<G: Gadget>(config: &mut Config, gadget: &G) -> Result<(), String> {
     let discovered = discover_muse_name(gadget, config.discovery_wait, config.discovery_poll).await;
     if let Some(name) = discovered {
@@ -27,9 +28,9 @@ pub async fn startup<G: Gadget>(config: &mut Config, gadget: &G) -> Result<(), S
         }
         log(&format!("discovered Muse model `{name}`"));
     }
-    if config.model_aliases.is_empty() && config.web_cookie.is_none() {
+    if config.model_aliases.is_empty() && config.web_cookie.is_none() && config.models.is_empty() {
         return Err(
-            "no Muse model found: identity discovery failed, SHIM_MODEL_ALIASES is not set, and SHIM_WEB_COOKIE is not set"
+            "no Muse model found: identity discovery failed, SHIM_MODEL_ALIASES is not set, SHIM_WEB_COOKIE is not set, and no SHIM_MODEL_<NAME> model is declared"
                 .to_string(),
         );
     }
@@ -164,6 +165,23 @@ mod tests {
         let mut config = Config {
             model_aliases: vec![],
             web_cookie: Some("hatch_sess=test-seed".to_string()),
+            discovery_wait: Duration::from_secs(0),
+            ..Config::test_default()
+        };
+        let gadget = fake_with_identity(None);
+        startup(&mut config, &gadget).await.unwrap();
+        assert!(config.model_aliases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_starts_with_declared_models_only() {
+        use crate::config::{CloseStrategy, ModelDecl, ModelKind};
+        let mut config = Config {
+            model_aliases: vec![],
+            models: vec![ModelDecl {
+                name: "scratch".to_string(),
+                kind: ModelKind::Volatile(CloseStrategy::Archive),
+            }],
             discovery_wait: Duration::from_secs(0),
             ..Config::test_default()
         };

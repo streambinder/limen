@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::config::ModelDecl;
+
 /// The UUIDv5 namespace for deterministic session labels. A
 /// session source value that is not a UUID maps to
 /// `Uuid::new_v5(&LABEL_NAMESPACE, label)`, so the same label
@@ -179,6 +181,31 @@ pub fn model_list(
         }
     }
     Value::Array(entries)
+}
+
+/// The `/v1/models` entries for the declared models, in
+/// declaration order. `allowed` holds the model names a
+/// scoped key may reach; `None` lists every declaration.
+pub fn declared_model_list(
+    models: &[ModelDecl],
+    context_window: u64,
+    allowed: Option<&HashSet<String>>,
+) -> Value {
+    Value::Array(
+        models
+            .iter()
+            .filter(|model| allowed.is_none_or(|allowed| allowed.contains(&model.name)))
+            .map(|model| {
+                json!({
+                    "id": model.name,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "musegadget-shim",
+                    "context_window": context_window,
+                })
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -468,5 +495,44 @@ mod tests {
             .map(|m| m["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["muse"]);
+    }
+
+    #[test]
+    fn declared_model_list_filters_by_scope() {
+        use crate::config::{CloseStrategy, ModelKind};
+        let models = vec![
+            ModelDecl {
+                name: "scratch".to_string(),
+                kind: ModelKind::Volatile(CloseStrategy::Archive),
+            },
+            ModelDecl {
+                name: "work".to_string(),
+                kind: ModelKind::Title("work".to_string()),
+            },
+        ];
+        let ids = |list: &Value| -> Vec<String> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids(&declared_model_list(&models, 1_000_000, None)),
+            ["scratch", "work"]
+        );
+        let allowed = HashSet::from(["work".to_string()]);
+        assert_eq!(
+            ids(&declared_model_list(&models, 1_000_000, Some(&allowed))),
+            ["work"]
+        );
+        assert_eq!(
+            ids(&declared_model_list(
+                &models,
+                1_000_000,
+                Some(&HashSet::new())
+            )),
+            Vec::<String>::new()
+        );
     }
 }

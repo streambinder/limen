@@ -69,6 +69,50 @@ pub struct Config {
     /// `true` unless `SHIM_AUTO_MARK_READ=false`: the opt-out
     /// covers both channels, web and gadget.
     pub auto_mark_read: bool,
+    /// Models the operator declares through `SHIM_MODEL_<NAME>`
+    /// keys, sorted by exposed name. Empty keeps the legacy
+    /// alias surface exactly as before.
+    pub models: Vec<ModelDecl>,
+    /// The global volatile close default from
+    /// `SHIM_VOLATILE_STRATEGY`; a per-model suffix overrides
+    /// it at parse time. The orphan sweep closes with it.
+    pub volatile_strategy: CloseStrategy,
+}
+
+/// How a volatile session closes at the end of its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseStrategy {
+    Archive,
+    Delete,
+}
+
+impl CloseStrategy {
+    pub fn name(self) -> &'static str {
+        match self {
+            CloseStrategy::Archive => "archive",
+            CloseStrategy::Delete => "delete",
+        }
+    }
+}
+
+/// What one declared model binds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelKind {
+    /// A fresh session per request, closed at the end of
+    /// the request with the carried strategy.
+    Volatile(CloseStrategy),
+    /// One configured session, by UUID.
+    Session(String),
+    /// A session resolved by exact title at runtime.
+    Title(String),
+}
+
+/// One model the operator declares: the exposed name and
+/// what it binds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDecl {
+    pub name: String,
+    pub kind: ModelKind,
 }
 
 impl Default for Config {
@@ -93,6 +137,8 @@ impl Default for Config {
             vm_id: None,
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
             auto_mark_read: true,
+            models: Vec::new(),
+            volatile_strategy: CloseStrategy::Archive,
         }
     }
 }
@@ -165,11 +211,13 @@ pub fn parse_session_aliases(raw: &str) -> Result<HashMap<String, String>, Strin
 }
 
 /// Parse `SHIM_SESSION_PROMPTS`: a JSON object mapping a session
-/// name to its custom prompt. Every name must have a session alias;
-/// prompts are empty when unset.
+/// name to its custom prompt. Every name must have a session alias
+/// or a declared model; prompts are empty when unset. One prompt
+/// surface serves both configuration forms.
 pub fn parse_session_prompts(
     raw: &str,
     aliases: &HashMap<String, String>,
+    models: &[ModelDecl],
 ) -> Result<HashMap<String, String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -180,7 +228,7 @@ pub fn parse_session_prompts(
     let mut out = HashMap::new();
     for (name, prompt) in parsed {
         let name = name.trim().to_ascii_lowercase();
-        if !aliases.contains_key(&name) {
+        if !aliases.contains_key(&name) && !models.iter().any(|model| model.name == name) {
             return Err(format!("SHIM_SESSION_PROMPTS[{name}] has no session alias"));
         }
         let prompt = prompt.trim().to_string();
@@ -192,24 +240,34 @@ pub fn parse_session_prompts(
     Ok(out)
 }
 
-/// One API key with its optional scope: `None` is full access,
-/// `Some` holds the session UUIDs the key may use. An empty set
-/// authorizes nothing.
+/// The scope of one API key: the session UUIDs of the legacy
+/// `key:session1;session2` form, or the declared model names
+/// of the `key=model1+model2` form. An empty set authorizes
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyScope {
+    Sessions(HashSet<String>),
+    Models(HashSet<String>),
+}
+
+/// One API key with its optional scope: `None` is full access.
 #[derive(Debug, Clone)]
 pub struct ApiKey {
     pub key: String,
-    pub scope: Option<HashSet<String>>,
+    pub scope: Option<KeyScope>,
 }
 
 /// Parse `SHIM_API_KEYS`: comma-separated items, each a key or a
-/// key with a scope, `key:session1;session2`. Scope names are
-/// session alias names, resolved to session UUIDs here. An unknown
-/// scope name, a duplicate key value, or an empty key fails
-/// startup, so a misconfigured scope never silently opens or
-/// closes a session.
+/// key with a scope. The model form `key=model1+model2` limits
+/// the key to declared models; the legacy form
+/// `key:session1;session2` limits it to named sessions,
+/// resolved to session UUIDs here. An unknown scope name, a
+/// duplicate key value, or an empty key fails startup, so a
+/// misconfigured scope never silently opens or closes access.
 pub fn parse_api_keys(
     raw: &str,
     session_aliases: &HashMap<String, String>,
+    models: &[ModelDecl],
 ) -> Result<Vec<ApiKey>, String> {
     let mut keys = Vec::new();
     for item in raw.split(',') {
@@ -217,9 +275,38 @@ pub fn parse_api_keys(
         if item.is_empty() {
             continue;
         }
-        let (key, scope_raw) = match item.split_once(':') {
-            Some((key, scope)) => (key.trim(), Some(scope)),
-            None => (item, None),
+        let (key, scope) = if let Some((key, scope_raw)) = item.split_once('=') {
+            let mut set = HashSet::new();
+            for name in scope_raw.split('+') {
+                let name = name.trim().to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                if !models.iter().any(|model| model.name == name) {
+                    return Err(format!(
+                        "SHIM_API_KEYS scope names an undeclared model {name:?}"
+                    ));
+                }
+                set.insert(name);
+            }
+            (key.trim(), Some(KeyScope::Models(set)))
+        } else if let Some((key, scope_raw)) = item.split_once(':') {
+            let mut set = HashSet::new();
+            for name in scope_raw.split(';') {
+                let name = name.trim().to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                let Some(uuid) = session_aliases.get(&name) else {
+                    return Err(format!(
+                        "SHIM_API_KEYS scope names an unknown session {name:?}"
+                    ));
+                };
+                set.insert(uuid.clone());
+            }
+            (key.trim(), Some(KeyScope::Sessions(set)))
+        } else {
+            (item, None)
         };
         if key.is_empty() {
             return Err("SHIM_API_KEYS has an empty key".to_string());
@@ -227,31 +314,134 @@ pub fn parse_api_keys(
         if keys.iter().any(|k: &ApiKey| k.key == key) {
             return Err(format!("SHIM_API_KEYS defines {key:?} twice"));
         }
-        let scope = match scope_raw {
-            None => None,
-            Some(scope_raw) => {
-                let mut set = HashSet::new();
-                for name in scope_raw.split(';') {
-                    let name = name.trim().to_ascii_lowercase();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let Some(uuid) = session_aliases.get(&name) else {
-                        return Err(format!(
-                            "SHIM_API_KEYS scope names an unknown session {name:?}"
-                        ));
-                    };
-                    set.insert(uuid.clone());
-                }
-                Some(set)
-            }
-        };
         keys.push(ApiKey {
             key: key.to_string(),
             scope,
         });
     }
     Ok(keys)
+}
+
+/// Parse `SHIM_VOLATILE_STRATEGY`: the global volatile close
+/// default. An empty value means `archive`; `archive` and
+/// `delete` are the only accepted values, strict lowercase
+/// after trimming, like `SHIM_AUTO_MARK_READ`.
+pub fn parse_volatile_strategy(raw: &str) -> Result<CloseStrategy, String> {
+    match raw.trim() {
+        "" | "archive" => Ok(CloseStrategy::Archive),
+        "delete" => Ok(CloseStrategy::Delete),
+        _ => Err(format!(
+            "SHIM_VOLATILE_STRATEGY={raw:?} is not archive or delete"
+        )),
+    }
+}
+
+/// Parse one `SHIM_MODEL_<NAME>` value: `volatile` with an
+/// optional close suffix, `session:<uuid>`, a bare uuid, or
+/// `title:<session title>`. Anything else is a named error.
+fn parse_model_value(
+    key: &str,
+    raw: &str,
+    default_strategy: CloseStrategy,
+) -> Result<ModelKind, String> {
+    let value = raw.trim();
+    match value {
+        "volatile" => return Ok(ModelKind::Volatile(default_strategy)),
+        "volatile:archive" => return Ok(ModelKind::Volatile(CloseStrategy::Archive)),
+        "volatile:delete" => return Ok(ModelKind::Volatile(CloseStrategy::Delete)),
+        _ => {}
+    }
+    if let Some(uuid) = value.strip_prefix("session:") {
+        let uuid = uuid.trim().to_ascii_lowercase();
+        if is_uuid(&uuid) {
+            return Ok(ModelKind::Session(uuid));
+        }
+        return Err(format!("{key} session value is not a UUID: {uuid:?}"));
+    }
+    if let Some(title) = value.strip_prefix("title:") {
+        let title = title.trim();
+        if !title.is_empty() {
+            return Ok(ModelKind::Title(title.to_string()));
+        }
+        return Err(format!("{key} title value is empty"));
+    }
+    let uuid = value.to_ascii_lowercase();
+    if is_uuid(&uuid) {
+        return Ok(ModelKind::Session(uuid));
+    }
+    Err(format!(
+        "{key}={value:?} is not volatile, session:<uuid>, a uuid, or title:<title>"
+    ))
+}
+
+/// Parse the `SHIM_MODEL_<NAME>` declarations from an
+/// environment iterator. `SHIM_MODEL_ALIASES` is the legacy
+/// alias variable, never a declaration. The exposed name is
+/// the suffix in lowercase; letters, digits, and underscores
+/// only. Declarations come back sorted by name, so the
+/// models list is deterministic. A duplicate name, an
+/// invalid name, or an invalid value fails startup.
+pub fn parse_model_declarations(
+    vars: impl Iterator<Item = (String, String)>,
+    default_strategy: CloseStrategy,
+) -> Result<Vec<ModelDecl>, String> {
+    let mut models: Vec<ModelDecl> = Vec::new();
+    for (key, value) in vars {
+        if key == "SHIM_MODEL_ALIASES" {
+            continue;
+        }
+        let Some(suffix) = key.strip_prefix("SHIM_MODEL_") else {
+            continue;
+        };
+        if suffix.is_empty()
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!("{key} is not a valid model declaration name"));
+        }
+        let name = suffix.to_ascii_lowercase();
+        if models.iter().any(|model| model.name == name) {
+            return Err(format!("SHIM_MODEL_ declares {name:?} twice"));
+        }
+        let kind = parse_model_value(&key, &value, default_strategy)?;
+        models.push(ModelDecl { name, kind });
+    }
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(models)
+}
+
+/// The startup warning lines for the configuration: one
+/// deprecation line when legacy alias or session-scope
+/// configuration is present, and one line per declared
+/// model name that collides with a legacy alias. The model
+/// wins over the alias.
+pub fn startup_warnings(config: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let legacy_scope = config
+        .api_keys
+        .iter()
+        .any(|key| matches!(key.scope, Some(KeyScope::Sessions(_))));
+    if !config.model_aliases.is_empty() || !config.session_aliases.is_empty() || legacy_scope {
+        warnings.push(
+            "legacy alias configuration is deprecated; declare models with SHIM_MODEL_<NAME>"
+                .to_string(),
+        );
+    }
+    for model in &config.models {
+        let collides = config.session_aliases.contains_key(&model.name)
+            || config
+                .model_aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&model.name));
+        if collides {
+            warnings.push(format!(
+                "declared model {:?} collides with a legacy alias; the model wins",
+                model.name
+            ));
+        }
+    }
+    warnings
 }
 
 /// Parse `SHIM_WEB_COOKIE`: trim the value; an empty value means
@@ -318,17 +508,22 @@ impl Config {
     /// Read the configuration from the environment, like the Python
     /// shim's module-level `os.environ.get` calls.
     pub fn from_env() -> Result<Config, String> {
+        let volatile_strategy =
+            parse_volatile_strategy(&env::var("SHIM_VOLATILE_STRATEGY").unwrap_or_default())?;
+        let models = parse_model_declarations(env::vars(), volatile_strategy)?;
         let session_aliases =
             parse_session_aliases(&env::var("SHIM_SESSION_ALIASES").unwrap_or_default())?;
         let session_prompts = parse_session_prompts(
             &env::var("SHIM_SESSION_PROMPTS").unwrap_or_default(),
             &session_aliases,
+            &models,
         )?;
         let api_keys = parse_api_keys(
             &env::var("SHIM_API_KEYS").unwrap_or_default(),
             &session_aliases,
+            &models,
         )?;
-        Ok(Config {
+        let config = Config {
             socket_path: env::var("MUSEGADGET_SOCKET")
                 .unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string()),
             port: env_u16("SHIM_PORT", DEFAULT_PORT)?,
@@ -363,7 +558,13 @@ impl Config {
             auto_mark_read: parse_auto_mark_read(
                 &env::var("SHIM_AUTO_MARK_READ").unwrap_or_default(),
             )?,
-        })
+            models,
+            volatile_strategy,
+        };
+        for warning in startup_warnings(&config) {
+            log(&warning);
+        }
+        Ok(config)
     }
 
     /// A config for tests: one alias, no keys, tiny waits.
@@ -424,6 +625,8 @@ mod tests {
         assert!(config.vm_id.is_none());
         assert_eq!(config.state_dir, PathBuf::from("/var/lib/musegadget"));
         assert!(config.auto_mark_read);
+        assert!(config.models.is_empty());
+        assert_eq!(config.volatile_strategy, CloseStrategy::Archive);
     }
 
     #[test]
@@ -534,24 +737,28 @@ mod tests {
     fn parse_session_prompts_cases() {
         let aliases =
             parse_session_aliases(r#"{"alice": "12345678-1234-1234-1234-1234567890ab"}"#).unwrap();
-        assert!(parse_session_prompts("", &aliases).unwrap().is_empty());
-        let one = parse_session_prompts(r#"{"Alice": "  You are talking to Alice.  "}"#, &aliases)
-            .unwrap();
+        assert!(parse_session_prompts("", &aliases, &[]).unwrap().is_empty());
+        let one = parse_session_prompts(
+            r#"{"Alice": "  You are talking to Alice.  "}"#,
+            &aliases,
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             one.get("alice"),
             Some(&"You are talking to Alice.".to_string())
         );
         assert!(
-            parse_session_prompts(r#"{"bob": "hi"}"#, &aliases)
+            parse_session_prompts(r#"{"bob": "hi"}"#, &aliases, &[])
                 .unwrap_err()
                 .contains("has no session alias")
         );
         assert!(
-            parse_session_prompts(r#"{"alice": "  "}"#, &aliases)
+            parse_session_prompts(r#"{"alice": "  "}"#, &aliases, &[])
                 .unwrap_err()
                 .contains("is empty")
         );
-        assert!(parse_session_prompts("not json", &aliases).is_err());
+        assert!(parse_session_prompts("not json", &aliases, &[]).is_err());
     }
 
     #[test]
@@ -560,48 +767,233 @@ mod tests {
             r#"{"alice": "12345678-1234-1234-1234-1234567890ab", "bob": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}"#,
         )
         .unwrap();
-        assert!(parse_api_keys("", &aliases).unwrap().is_empty());
-        assert!(parse_api_keys("  ", &aliases).unwrap().is_empty());
-        let one = parse_api_keys("k1", &aliases).unwrap();
+        assert!(parse_api_keys("", &aliases, &[]).unwrap().is_empty());
+        assert!(parse_api_keys("  ", &aliases, &[]).unwrap().is_empty());
+        let one = parse_api_keys("k1", &aliases, &[]).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].key, "k1");
         assert!(one[0].scope.is_none());
-        let one = parse_api_keys("k1:alice", &aliases).unwrap();
+        let one = parse_api_keys("k1:alice", &aliases, &[]).unwrap();
         assert_eq!(
             one[0].scope,
-            Some(HashSet::from([
+            Some(KeyScope::Sessions(HashSet::from([
                 "12345678-1234-1234-1234-1234567890ab".to_string()
-            ]))
+            ])))
         );
-        let one = parse_api_keys("k1:Alice;BOB", &aliases).unwrap();
+        let one = parse_api_keys("k1:Alice;BOB", &aliases, &[]).unwrap();
         assert_eq!(
             one[0].scope,
-            Some(HashSet::from([
+            Some(KeyScope::Sessions(HashSet::from([
                 "12345678-1234-1234-1234-1234567890ab".to_string(),
                 "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
-            ]))
+            ])))
         );
-        let one = parse_api_keys("k1:", &aliases).unwrap();
-        assert_eq!(one[0].scope, Some(HashSet::new()));
-        let two = parse_api_keys(" k1 , k2:alice ", &aliases).unwrap();
+        let one = parse_api_keys("k1:", &aliases, &[]).unwrap();
+        assert_eq!(one[0].scope, Some(KeyScope::Sessions(HashSet::new())));
+        let two = parse_api_keys(" k1 , k2:alice ", &aliases, &[]).unwrap();
         assert_eq!(two.len(), 2);
         assert_eq!(two[0].key, "k1");
         assert!(two[0].scope.is_none());
         assert_eq!(two[1].key, "k2");
         assert!(
-            parse_api_keys("k1:mallory", &aliases)
+            parse_api_keys("k1:mallory", &aliases, &[])
                 .unwrap_err()
                 .contains("unknown session")
         );
         assert!(
-            parse_api_keys("k1,k1:alice", &aliases)
+            parse_api_keys("k1,k1:alice", &aliases, &[])
                 .unwrap_err()
                 .contains("twice")
         );
         assert!(
-            parse_api_keys(":alice", &aliases)
+            parse_api_keys(":alice", &aliases, &[])
                 .unwrap_err()
                 .contains("empty key")
         );
+    }
+
+    fn env_vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_model_declarations_cases() {
+        let models = parse_model_declarations(
+            env_vars(&[
+                ("SHIM_MODEL_SCRATCH", "volatile"),
+                ("SHIM_MODEL_WORK", "title:work notes"),
+                (
+                    "SHIM_MODEL_ALICE",
+                    "session:12345678-1234-1234-1234-1234567890AB",
+                ),
+                ("SHIM_MODEL_BOB", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                ("SHIM_MODEL_ALIASES", "muse,other"),
+                ("UNRELATED", "volatile"),
+            ])
+            .into_iter(),
+            CloseStrategy::Archive,
+        )
+        .unwrap();
+        assert_eq!(
+            models,
+            [
+                ModelDecl {
+                    name: "alice".to_string(),
+                    kind: ModelKind::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+                },
+                ModelDecl {
+                    name: "bob".to_string(),
+                    kind: ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                },
+                ModelDecl {
+                    name: "scratch".to_string(),
+                    kind: ModelKind::Volatile(CloseStrategy::Archive),
+                },
+                ModelDecl {
+                    name: "work".to_string(),
+                    kind: ModelKind::Title("work notes".to_string()),
+                },
+            ]
+        );
+        assert!(
+            parse_model_declarations(env_vars(&[]).into_iter(), CloseStrategy::Archive)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn parse_model_declarations_strategy_override() {
+        let models = parse_model_declarations(
+            env_vars(&[
+                ("SHIM_MODEL_ONE", "volatile"),
+                ("SHIM_MODEL_TWO", "volatile:archive"),
+                ("SHIM_MODEL_THREE", "volatile:delete"),
+            ])
+            .into_iter(),
+            CloseStrategy::Delete,
+        )
+        .unwrap();
+        assert_eq!(models[0].kind, ModelKind::Volatile(CloseStrategy::Delete));
+        assert_eq!(models[1].kind, ModelKind::Volatile(CloseStrategy::Delete));
+        assert_eq!(models[2].kind, ModelKind::Volatile(CloseStrategy::Archive));
+    }
+
+    #[test]
+    fn parse_model_declarations_rejects_bad_input() {
+        for pairs in [
+            vec![("SHIM_MODEL_X", "sometimes")],
+            vec![("SHIM_MODEL_X", "volatile:keep")],
+            vec![("SHIM_MODEL_X", "session:not-a-uuid")],
+            vec![("SHIM_MODEL_X", "title:  ")],
+            vec![("SHIM_MODEL_X", "")],
+            vec![("SHIM_MODEL_", "volatile")],
+            vec![("SHIM_MODEL_A-B", "volatile")],
+            vec![("SHIM_MODEL_X", "volatile"), ("SHIM_MODEL_x", "volatile")],
+        ] {
+            let err =
+                parse_model_declarations(env_vars(&pairs).into_iter(), CloseStrategy::Archive)
+                    .unwrap_err();
+            assert!(err.contains("SHIM_MODEL"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_volatile_strategy_cases() {
+        assert_eq!(parse_volatile_strategy(""), Ok(CloseStrategy::Archive));
+        assert_eq!(
+            parse_volatile_strategy(" archive "),
+            Ok(CloseStrategy::Archive)
+        );
+        assert_eq!(parse_volatile_strategy("delete"), Ok(CloseStrategy::Delete));
+        for raw in ["DELETE", "keep", "true"] {
+            assert!(
+                parse_volatile_strategy(raw)
+                    .unwrap_err()
+                    .contains("SHIM_VOLATILE_STRATEGY")
+            );
+        }
+    }
+
+    #[test]
+    fn parse_api_keys_model_scope_cases() {
+        let models = parse_model_declarations(
+            env_vars(&[
+                ("SHIM_MODEL_SCRATCH", "volatile"),
+                ("SHIM_MODEL_WORK", "title:work"),
+            ])
+            .into_iter(),
+            CloseStrategy::Archive,
+        )
+        .unwrap();
+        let none: HashMap<String, String> = HashMap::new();
+        let keys = parse_api_keys("k1=scratch+WORK,k2,k3=", &none, &models).unwrap();
+        assert_eq!(
+            keys[0].scope,
+            Some(KeyScope::Models(HashSet::from([
+                "scratch".to_string(),
+                "work".to_string(),
+            ])))
+        );
+        assert!(keys[1].scope.is_none());
+        assert_eq!(keys[2].scope, Some(KeyScope::Models(HashSet::new())));
+        assert!(
+            parse_api_keys("k1=ghost", &none, &models)
+                .unwrap_err()
+                .contains("undeclared model")
+        );
+        assert!(
+            parse_api_keys("=scratch", &none, &models)
+                .unwrap_err()
+                .contains("empty key")
+        );
+    }
+
+    #[test]
+    fn parse_session_prompts_accepts_declared_model() {
+        let models = parse_model_declarations(
+            env_vars(&[("SHIM_MODEL_SCRATCH", "volatile")]).into_iter(),
+            CloseStrategy::Archive,
+        )
+        .unwrap();
+        let none: HashMap<String, String> = HashMap::new();
+        let prompts = parse_session_prompts(r#"{"scratch": "Be brief."}"#, &none, &models).unwrap();
+        assert_eq!(prompts.get("scratch"), Some(&"Be brief.".to_string()));
+    }
+
+    #[test]
+    fn startup_warnings_cases() {
+        assert!(startup_warnings(&Config::default()).is_empty());
+        let legacy = Config {
+            session_aliases: HashMap::from([(
+                "alice".to_string(),
+                "12345678-1234-1234-1234-1234567890ab".to_string(),
+            )]),
+            ..Config::default()
+        };
+        let warnings = startup_warnings(&legacy);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("deprecated"));
+        let colliding = Config {
+            model_aliases: vec!["muse".to_string()],
+            models: vec![
+                ModelDecl {
+                    name: "muse".to_string(),
+                    kind: ModelKind::Volatile(CloseStrategy::Archive),
+                },
+                ModelDecl {
+                    name: "scratch".to_string(),
+                    kind: ModelKind::Volatile(CloseStrategy::Archive),
+                },
+            ],
+            ..Config::default()
+        };
+        let warnings = startup_warnings(&colliding);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[1].contains("collides"));
+        assert!(warnings[1].contains("muse"));
     }
 }

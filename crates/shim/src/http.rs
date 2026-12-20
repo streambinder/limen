@@ -23,11 +23,11 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::client::{Adapter, Client, Operation, candidates, log_failure};
-use crate::config::{ApiKey, Config, MAX_WAIT_S, log};
+use crate::config::{ApiKey, CloseStrategy, Config, KeyScope, MAX_WAIT_S, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::json::{is_truthy, py_str, python_dumps};
-use crate::model::{model_list, resolve_model};
+use crate::model::{declared_model_list, model_list, resolve_model};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::tools::{
@@ -63,14 +63,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthOutcome {
     Open,
-    Allowed(Option<HashSet<String>>),
+    Allowed(Option<KeyScope>),
     Denied,
 }
 
 /// Check the `Authorization: Bearer <key>` header against the
 /// configured keys, in constant time. A matching key carries its
-/// scope: `None` is full access, `Some` holds the session UUIDs
-/// the key may use.
+/// scope: `None` is full access, `Some` holds the sessions or
+/// the declared models the key may use.
 pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcome {
     if api_keys.is_empty() {
         return AuthOutcome::Open;
@@ -91,15 +91,18 @@ pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcom
 }
 
 /// A resolved session is in scope when the key has no scope, or
-/// the session ID is one of the scope UUIDs. The main chat has no
-/// session ID, so it sits outside every scope.
-fn session_allowed(scope: &Option<HashSet<String>>, session_id: &Option<String>) -> bool {
+/// the session ID is one of the legacy scope UUIDs. The main
+/// chat has no session ID, so it sits outside every scope. A
+/// model-scoped key reaches declared models only, never a
+/// legacy alias address.
+fn session_allowed(scope: &Option<KeyScope>, session_id: &Option<String>) -> bool {
     match scope {
         None => true,
-        Some(allowed) => match session_id {
+        Some(KeyScope::Sessions(allowed)) => match session_id {
             Some(id) => allowed.contains(id),
             None => false,
         },
+        Some(KeyScope::Models(_)) => false,
     }
 }
 
@@ -334,7 +337,7 @@ impl SseSink {
 
 /// The parameters of one streaming request, bundled so the flow
 /// functions stay under clippy's argument limit.
-struct StreamRequest {
+struct StreamRequest<G: Gadget + 'static> {
     prompt: String,
     forwarded: String,
     session_id: Option<String>,
@@ -344,6 +347,41 @@ struct StreamRequest {
     listen: bool,
     image: Option<ImageInput>,
     started: Instant,
+    /// The volatile close guard, when the model is volatile:
+    /// the flow closes the session on every exit.
+    volatile: Option<VolatileGuard<G>>,
+}
+
+/// The close guard of one volatile request. The explicit
+/// close runs before the response completes; the drop is
+/// the backstop for a flow that ends without it, spawning
+/// the close on the current runtime.
+struct VolatileGuard<G: Gadget + 'static> {
+    client: Client<G>,
+    session_id: Option<String>,
+    strategy: CloseStrategy,
+}
+
+impl<G: Gadget + 'static> VolatileGuard<G> {
+    async fn close(&mut self) {
+        if let Some(session_id) = self.session_id.take() {
+            self.client.close_volatile(&session_id, self.strategy).await;
+        }
+    }
+}
+
+impl<G: Gadget + 'static> Drop for VolatileGuard<G> {
+    fn drop(&mut self) {
+        if let Some(session_id) = self.session_id.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let client = self.client.clone();
+            let strategy = self.strategy;
+            handle.spawn(async move {
+                client.close_volatile(&session_id, strategy).await;
+            });
+        }
+    }
 }
 
 /// The turn the hybrid sender task sends: its text, its session,
@@ -435,9 +473,36 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             AuthOutcome::Open => None,
             AuthOutcome::Allowed(scope) => scope,
         };
+        if !self.config.models.is_empty() {
+            // Declared models are the whole list, filtered by
+            // token scope. A legacy session-scoped key sees
+            // the session-bound declarations in its scope.
+            let allowed: Option<HashSet<String>> = match &scope {
+                None => None,
+                Some(KeyScope::Models(set)) => Some(set.clone()),
+                Some(KeyScope::Sessions(set)) => Some(
+                    self.config
+                        .models
+                        .iter()
+                        .filter(|model| {
+                            matches!(&model.kind, ModelKind::Session(uuid) if set.contains(uuid))
+                        })
+                        .map(|model| model.name.clone())
+                        .collect(),
+                ),
+            };
+            return json_response(
+                StatusCode::OK,
+                &json!({"object": "list", "data": declared_model_list(&self.config.models, self.config.context_window, allowed.as_ref())}),
+            );
+        }
+        let legacy_scope = match &scope {
+            Some(KeyScope::Sessions(set)) => Some(set),
+            _ => None,
+        };
         json_response(
             StatusCode::OK,
-            &json!({"object": "list", "data": model_list(&self.config.model_aliases, self.config.context_window, &self.config.session_aliases, scope.as_ref())}),
+            &json!({"object": "list", "data": model_list(&self.config.model_aliases, self.config.context_window, &self.config.session_aliases, legacy_scope)}),
         )
     }
 
@@ -567,40 +632,112 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     .find(|v| is_truthy(v))
                     .map(py_str)
             });
-        let route = match resolve_model(
-            &model,
-            session_source.as_deref(),
-            &self.config.model_aliases,
-            &self.config.session_aliases,
-        ) {
-            Ok(route) => route,
-            Err(err) => {
+        // A declared model owns its session: the session
+        // source does not apply, and the declaration wins
+        // over a legacy alias of the same name. Every other
+        // model keeps the established alias addressing.
+        let declared = self
+            .config
+            .models
+            .iter()
+            .find(|decl| decl.name.eq_ignore_ascii_case(&model))
+            .cloned();
+        let mut volatile: Option<VolatileGuard<G>> = None;
+        let (session_id, prompt_name) = if let Some(decl) = declared {
+            let allowed = match &scope {
+                None => true,
+                Some(KeyScope::Models(set)) => set.contains(&decl.name),
+                Some(KeyScope::Sessions(set)) => {
+                    matches!(&decl.kind, ModelKind::Session(uuid) if set.contains(uuid))
+                }
+            };
+            if !allowed {
+                return deny();
+            }
+            if listen_only && matches!(decl.kind, ModelKind::Volatile(_)) {
                 return json_response(
-                    StatusCode::from_u16(err.status).unwrap(),
-                    &json!({"error": {
-                        "message": err.message,
-                        "type": "invalid_request_error",
-                        "param": "model",
-                        "code": err.code,
-                    }}),
+                    StatusCode::BAD_REQUEST,
+                    &json!({"error": {"message": "listen_only needs a session model"}}),
                 );
             }
+            let resolved = match &decl.kind {
+                ModelKind::Session(uuid) => Ok(uuid.clone()),
+                ModelKind::Title(title) => self.client.resolve_title(title).await,
+                ModelKind::Volatile(strategy) => {
+                    // The created session is empty, so the turn
+                    // carries the full request history, not the
+                    // incremental tail.
+                    prompt = build_prompt(messages);
+                    if prompt.is_empty() && image.is_some() {
+                        prompt = "user: Image uploaded".to_string();
+                    }
+                    if tools_on {
+                        prompt.push_str("\n\n");
+                        prompt.push_str(&tool_appendix(&tools, &tool_choice));
+                    }
+                    match self.client.create_volatile(&decl.name, *strategy).await {
+                        Ok(session_id) => {
+                            volatile = Some(VolatileGuard {
+                                client: self.client.clone(),
+                                session_id: Some(session_id.clone()),
+                                strategy: *strategy,
+                            });
+                            Ok(session_id)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            };
+            match resolved {
+                Ok(session_id) => (Some(session_id), Some(decl.name.clone())),
+                Err(err) => {
+                    return json_response(
+                        StatusCode::BAD_GATEWAY,
+                        &json!({"error": {"message": err}}),
+                    );
+                }
+            }
+        } else {
+            let route = match resolve_model(
+                &model,
+                session_source.as_deref(),
+                &self.config.model_aliases,
+                &self.config.session_aliases,
+            ) {
+                Ok(route) => route,
+                Err(err) => {
+                    return json_response(
+                        StatusCode::from_u16(err.status).unwrap(),
+                        &json!({"error": {
+                            "message": err.message,
+                            "type": "invalid_request_error",
+                            "param": "model",
+                            "code": err.code,
+                        }}),
+                    );
+                }
+            };
+            // A scoped key reaches only its sessions: the check applies
+            // to the resolved session ID, so every spelling of a
+            // session (name, UUID, label, session source) passes the
+            // same check, and the main chat is denied.
+            if !session_allowed(&scope, &route.session_id) {
+                return deny();
+            }
+            (route.session_id, route.session_alias)
         };
-        // A scoped key reaches only its sessions: the check applies
-        // to the resolved session ID, so every spelling of a
-        // session (name, UUID, label, session source) passes the
-        // same check, and the main chat is denied.
-        if !session_allowed(&scope, &route.session_id) {
-            return deny();
-        }
-        let session_id = route.session_id;
         // The session for the mark_seen call: cloned before the
-        // turn moves the resolved id away.
-        let mark_session = session_id.clone();
-        // A named session may carry its own prompt: it goes first,
-        // as a system line, ahead of the request's own messages and
-        // of the tools appendix.
-        if let Some(name) = &route.session_alias
+        // turn moves the resolved id away. A volatile session
+        // closes with the request, so nothing is marked.
+        let mark_session = if volatile.is_some() {
+            None
+        } else {
+            session_id.clone()
+        };
+        // A named session or declared model may carry its own
+        // prompt: it goes first, as a system line, ahead of
+        // the request's own messages and of the tools appendix.
+        if let Some(name) = &prompt_name
             && let Some(custom) = self.config.session_prompts.get(name)
         {
             prompt = format!("system: {custom}\n\n{prompt}");
@@ -624,9 +761,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         ));
         if is_truthy(body.get("stream").unwrap_or(&Value::Null)) {
             if tools_on && wait {
-                return self
+                let response = self
                     .stream_tools_once(prompt, session_id, model, &tools, started, image)
                     .await;
+                if let Some(guard) = &mut volatile {
+                    guard.close().await;
+                }
+                return response;
             }
             return self
                 .stream_response(StreamRequest {
@@ -639,6 +780,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     listen: listen_only,
                     image,
                     started,
+                    volatile,
                 })
                 .await;
         }
@@ -655,7 +797,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 .await
             {
                 Ok(content) => content,
-                Err(response) => return *response,
+                Err(response) => {
+                    if let Some(guard) = &mut volatile {
+                        guard.close().await;
+                    }
+                    return *response;
+                }
             }
         } else {
             match self
@@ -663,7 +810,12 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 .await
             {
                 Ok(content) => content,
-                Err(response) => return *response,
+                Err(response) => {
+                    if let Some(guard) = &mut volatile {
+                        guard.close().await;
+                    }
+                    return *response;
+                }
             }
         };
         let elapsed = started.elapsed().as_secs_f32();
@@ -675,6 +827,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 .tool_calls_with_retry(content, retry_session, &tools, started)
                 .await;
             self.client.mark_seen(&mark_session);
+            if let Some(guard) = &mut volatile {
+                guard.close().await;
+            }
             if let Some(calls) = calls {
                 log(&format!(
                     "chat ok in {elapsed:.1}s tool_calls={}",
@@ -695,6 +850,9 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             );
         }
         self.client.mark_seen(&mark_session);
+        if let Some(guard) = &mut volatile {
+            guard.close().await;
+        }
         log(&format!(
             "chat ok in {elapsed:.1}s response_chars={}",
             content.chars().count()
@@ -912,7 +1070,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// Start the streaming flow in the background and answer from its
     /// first message: an SSE stream, or a 502 when it failed before
     /// any chunk.
-    async fn stream_response(&self, request: StreamRequest) -> HttpResponse {
+    async fn stream_response(&self, request: StreamRequest<G>) -> HttpResponse {
         let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
         // The abort signal: the response body sends it when the
         // client goes away, and the flow stops waiting on it. The
@@ -977,13 +1135,29 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         Duration::from_secs(secs)
     }
 
+    /// The streaming flow wrapper: run the flow, then close
+    /// the volatile session when the model is volatile, on
+    /// success, failure, and client disconnect alike.
+    async fn run_stream_flow(
+        &self,
+        mut request: StreamRequest<G>,
+        tx: mpsc::UnboundedSender<StreamMsg>,
+        abort: watch::Receiver<bool>,
+    ) {
+        let mut volatile = request.volatile.take();
+        self.run_stream_flow_inner(request, tx, abort).await;
+        if let Some(guard) = &mut volatile {
+            guard.close().await;
+        }
+    }
+
     /// The streaming flow: listen-only, hybrid, or legacy, then the
     /// reply-drop fallback. Emits SSE frames (or one failure) on `tx`.
     /// `abort` fires when the client goes away: the flow then stops
     /// waiting and ends silently, without a finish frame.
-    async fn run_stream_flow(
+    async fn run_stream_flow_inner(
         &self,
-        request: StreamRequest,
+        request: StreamRequest<G>,
         tx: mpsc::UnboundedSender<StreamMsg>,
         abort: watch::Receiver<bool>,
     ) {
@@ -997,6 +1171,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             listen,
             image,
             started,
+            volatile: _,
         } = request;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1599,7 +1774,7 @@ impl Stream for FrameStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, ModelDecl};
     use crate::gadget::fake::{FakeGadget, io_error};
     use crate::gadget::{GadgetError, SocketItem};
     use crate::noise::tests::{
@@ -1851,7 +2026,18 @@ mod tests {
     fn scoped_key(key: &str, sessions: &[&str]) -> ApiKey {
         ApiKey {
             key: key.to_string(),
-            scope: Some(sessions.iter().map(|s| s.to_string()).collect()),
+            scope: Some(KeyScope::Sessions(
+                sessions.iter().map(|s| s.to_string()).collect(),
+            )),
+        }
+    }
+
+    fn model_scoped_key(key: &str, models: &[&str]) -> ApiKey {
+        ApiKey {
+            key: key.to_string(),
+            scope: Some(KeyScope::Models(
+                models.iter().map(|s| s.to_string()).collect(),
+            )),
         }
     }
 
@@ -1903,9 +2089,9 @@ mod tests {
         let scoped = vec![scoped_key("s1", &["12345678-1234-1234-1234-1234567890ab"])];
         assert_eq!(
             authorize(&scoped, Some("Bearer s1")),
-            AuthOutcome::Allowed(Some(HashSet::from([
+            AuthOutcome::Allowed(Some(KeyScope::Sessions(HashSet::from([
                 "12345678-1234-1234-1234-1234567890ab".to_string()
-            ])))
+            ]))))
         );
     }
 
@@ -1913,14 +2099,18 @@ mod tests {
     fn session_allowed_cases() {
         assert!(session_allowed(&None, &None));
         assert!(session_allowed(&None, &Some("x".to_string())));
-        let scope = Some(HashSet::from(["a".to_string()]));
+        let scope = Some(KeyScope::Sessions(HashSet::from(["a".to_string()])));
         assert!(!session_allowed(&scope, &None));
         assert!(session_allowed(&scope, &Some("a".to_string())));
         assert!(!session_allowed(&scope, &Some("b".to_string())));
         assert!(!session_allowed(
-            &Some(HashSet::new()),
+            &Some(KeyScope::Sessions(HashSet::new())),
             &Some("a".to_string())
         ));
+        // A model-scoped key never reaches a legacy address.
+        let model_scope = Some(KeyScope::Models(HashSet::from(["scratch".to_string()])));
+        assert!(!session_allowed(&model_scope, &Some("a".to_string())));
+        assert!(!session_allowed(&model_scope, &None));
     }
 
     #[test]
@@ -4466,6 +4656,7 @@ mod tests {
                 listen: false,
                 image: None,
                 started,
+                volatile: None,
             },
             tx,
             abort_after_50ms(),
@@ -4772,5 +4963,439 @@ mod tests {
         assert!(text.contains(r#""content": "Hi""#), "{text}");
         assert!(text.contains(r#""error""#), "{text}");
         assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    // -- declared models (cycle 008) --------------------------------------
+
+    const VOLATILE_ID: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+
+    fn decl(name: &str, kind: ModelKind) -> ModelDecl {
+        ModelDecl {
+            name: name.to_string(),
+            kind,
+        }
+    }
+
+    /// A tunnel responder for the session lifecycle routes:
+    /// start answers the volatile id, list answers the
+    /// scripted sessions, archive and delete answer the
+    /// close status, everything else answers ok.
+    fn lifecycle_responder(sessions: Value, close_status: u16) -> NoiseResponder {
+        Arc::new(move |_, path, _| {
+            let (status, body) = match path {
+                "/session/start" => (200, json!({"session_id": VOLATILE_ID})),
+                "/api/session/list" => (200, sessions.clone()),
+                "/session/archive" | "/session/delete" => {
+                    (close_status, json!({"archived": true, "deleted": true}))
+                }
+                _ => (200, json!({"ok": true})),
+            };
+            vec![FakeFrame::Response(
+                status,
+                serde_json::to_vec(&body).unwrap(),
+                true,
+            )]
+        })
+    }
+
+    fn noise_paths(recorded: &Arc<Mutex<Vec<RecordedNoiseRequest>>>) -> Vec<String> {
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.path.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn volatile_model_creates_runs_and_archives() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "fresh answer"}));
+        let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "earlier"},
+                {"role": "user", "content": "second"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "fresh answer"
+        );
+        // Start, rename, archive: the close lands before the
+        // response completes.
+        assert_eq!(
+            noise_paths(&recorded),
+            ["/session/start", "/session/rename", "/session/archive"]
+        );
+        let rename = recorded.lock().unwrap()[1].clone();
+        assert_eq!(rename.body["session_id"], VOLATILE_ID);
+        assert!(
+            rename.body["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("limen-volatile-scratch-")
+        );
+        // The turn ran in the created session with the full
+        // history, not the incremental tail.
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+        assert!(asks[0].0.contains("first"), "{}", asks[0].0);
+        assert!(asks[0].0.contains("earlier"), "{}", asks[0].0);
+        assert!(asks[0].0.contains("second"), "{}", asks[0].0);
+    }
+
+    #[tokio::test]
+    async fn volatile_delete_model_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Delete))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "gone"}));
+        let server = serve_shim(shim_with_web_noise(config, gadget, &gateway_url)).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            noise_paths(&recorded),
+            ["/session/start", "/session/rename", "/session/delete"]
+        );
+    }
+
+    #[tokio::test]
+    async fn volatile_close_failure_keeps_the_reply() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 500)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "still here"}));
+        let server = serve_shim(shim_with_web_noise(config, gadget, &gateway_url)).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "still here"
+        );
+        assert!(noise_paths(&recorded).contains(&"/session/archive".to_string()));
+    }
+
+    #[tokio::test]
+    async fn volatile_turn_failure_still_closes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": false, "error": "refused"}));
+        let server = serve_shim(shim_with_web_noise(config, gadget, &gateway_url)).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert_eq!(
+            noise_paths(&recorded),
+            ["/session/start", "/session/rename", "/session/archive"]
+        );
+    }
+
+    #[tokio::test]
+    async fn volatile_without_web_credential_fails_explicitly() {
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_open()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "never"}));
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("web credential not configured")
+        );
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn title_model_creates_then_reuses() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let sessions = json!({"sessions": [
+            {"session_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+             "title": "work", "archived": false, "updated_at_ms": 100},
+            {"session_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+             "title": "work", "archived": false, "updated_at_ms": 300},
+        ]});
+        let (gateway_url, recorded) = start_fake_noise(lifecycle_responder(sessions, 200)).await;
+        let config = Config {
+            auto_mark_read: false,
+            models: vec![decl("work", ModelKind::Title("work".to_string()))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "on it"}));
+        let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "work", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        // Duplicates resolve to the newest; no session starts.
+        assert_eq!(noise_paths(&recorded), ["/api/session/list"]);
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(
+            asks[0].1.as_deref(),
+            Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+        );
+    }
+
+    #[tokio::test]
+    async fn title_model_creates_when_absent() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let config = Config {
+            auto_mark_read: false,
+            models: vec![decl("work", ModelKind::Title("work".to_string()))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "on it"}));
+        let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "work", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            noise_paths(&recorded),
+            ["/api/session/list", "/session/start", "/session/rename"]
+        );
+        let rename = recorded.lock().unwrap()[2].clone();
+        assert_eq!(rename.body["title"], "work");
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+    }
+
+    #[tokio::test]
+    async fn declared_models_list_and_scope() {
+        let config = Config {
+            api_keys: vec![
+                api_key("full"),
+                model_scoped_key("scoped", &["scratch"]),
+                scoped_key("legacy", &[THREAD_ID]),
+            ],
+            models: vec![
+                decl("alice", ModelKind::Session(THREAD_ID.to_string())),
+                decl("scratch", ModelKind::Volatile(CloseStrategy::Archive)),
+                decl("work", ModelKind::Title("work".to_string())),
+            ],
+            ..config_open()
+        };
+        let gadget = Arc::new(FakeGadget::new());
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        let list = |raw: &[u8]| -> Vec<String> {
+            json_body(raw)["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (status, _, raw) = http_request(
+            server.port,
+            "GET",
+            "/v1/models",
+            None,
+            &[("Authorization", "Bearer full")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(list(&raw), ["alice", "scratch", "work"]);
+        let (_, _, raw) = http_request(
+            server.port,
+            "GET",
+            "/v1/models",
+            None,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(list(&raw), ["scratch"]);
+        let (_, _, raw) = http_request(
+            server.port,
+            "GET",
+            "/v1/models",
+            None,
+            &[("Authorization", "Bearer legacy")],
+        )
+        .await;
+        assert_eq!(list(&raw), ["alice"]);
+    }
+
+    #[tokio::test]
+    async fn model_scoped_key_reaches_only_its_model() {
+        let config = Config {
+            api_keys: vec![model_scoped_key("scoped", &["alice"])],
+            models: vec![
+                decl("alice", ModelKind::Session(THREAD_ID.to_string())),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_open()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi alice"}));
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "alice", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"model": "bob", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        // The legacy alias address stays out of a model scope.
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "muse", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn declared_model_wins_over_legacy_alias() {
+        let config = Config {
+            session_aliases: std::collections::HashMap::from([(
+                "alice".to_string(),
+                "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
+            )]),
+            models: vec![decl("alice", ModelKind::Session(THREAD_ID.to_string()))],
+            ..config_open()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi"}));
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "alice", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks[0].1.as_deref(), Some(THREAD_ID));
+    }
+
+    #[tokio::test]
+    async fn volatile_stream_closes_after_stream() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_with_web(&base)
+        };
+        let mut gadget = FakeGadget::new();
+        gadget.ask_replies = Mutex::new(vec![Ok(json!({"ok": true, "reply": "streamed"}))].into());
+        let gadget = Arc::new(gadget);
+        let server = serve_shim(shim_with_web_noise(config, gadget, &gateway_url)).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"model": "scratch", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("streamed"), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+        // The close may land just after the last frame; wait
+        // for the archive call to record.
+        assert!(wait_for_noise(&recorded, 4, Duration::from_secs(5)).await);
+        let paths = noise_paths(&recorded);
+        assert_eq!(paths.first().map(String::as_str), Some("/session/start"));
+        assert!(paths.contains(&"/session/archive".to_string()), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_removes_only_old_volatile() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let sessions = json!({"sessions": [
+            {"session_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+             "title": "limen-volatile-scratch-aaaa1111", "archived": false,
+             "updated_at_ms": now_ms - 7_200_000},
+            {"session_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+             "title": "limen-volatile-scratch-bbbb2222", "archived": false,
+             "updated_at_ms": now_ms - 60_000},
+            {"session_id": THREAD_ID, "title": "work", "archived": false,
+             "updated_at_ms": now_ms - 7_200_000},
+        ]});
+        let (gateway_url, recorded) = start_fake_noise(lifecycle_responder(sessions, 200)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_with_web(&base)
+        };
+        let shim = shim_with_web_noise(config, Arc::new(FakeGadget::new()), &gateway_url);
+        shim.client.sweep_orphans().await;
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].path, "/api/session/list");
+        assert_eq!(recorded[1].path, "/session/archive");
+        assert_eq!(
+            recorded[1].body["session_id"],
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        );
     }
 }
