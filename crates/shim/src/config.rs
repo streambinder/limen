@@ -30,6 +30,12 @@ pub const DEFAULT_WEB_COOKIE_BASE: &str = "https://muse.ai";
 /// The state directory: pairing data and the persisted web
 /// cookie state. The entrypoint uses the same variable.
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/musegadget";
+/// Concurrent Muse calls the generic client admits.
+pub const DEFAULT_CLIENT_MAX_CONCURRENCY: usize = 8;
+/// Calls the generic client queues past the cap.
+pub const DEFAULT_CLIENT_QUEUE: usize = 256;
+/// Minimum spacing between Muse call starts.
+pub const DEFAULT_CLIENT_PACE_MS: u64 = 100;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -81,6 +87,16 @@ pub struct Config {
     /// `SHIM_VOLATILE_STRATEGY`; a per-model suffix overrides
     /// it at parse time. The orphan sweep closes with it.
     pub volatile_strategy: CloseStrategy,
+    /// Concurrent Muse calls admitted by the generic
+    /// client gate, from `SHIM_CLIENT_MAX_CONCURRENCY`.
+    pub client_max_concurrency: usize,
+    /// Queued Muse calls past the cap, from
+    /// `SHIM_CLIENT_QUEUE`. Past the bound a call fails
+    /// with a named overload error.
+    pub client_queue: usize,
+    /// Minimum spacing between Muse call starts, from
+    /// `SHIM_CLIENT_PACE_MS`.
+    pub client_pace: Duration,
 }
 
 /// How a volatile session closes at the end of its request.
@@ -144,6 +160,9 @@ impl Default for Config {
             auto_mark_read: true,
             models: Vec::new(),
             volatile_strategy: CloseStrategy::Archive,
+            client_max_concurrency: DEFAULT_CLIENT_MAX_CONCURRENCY,
+            client_queue: DEFAULT_CLIENT_QUEUE,
+            client_pace: Duration::from_millis(DEFAULT_CLIENT_PACE_MS),
         }
     }
 }
@@ -168,6 +187,15 @@ fn env_u16(name: &str, default: u16) -> Result<u16, String> {
         Err(env::VarError::NotPresent) => Ok(default),
         Err(env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid Unicode")),
     }
+}
+
+fn env_usize(name: &str, default: usize, minimum: usize) -> Result<usize, String> {
+    let value = env_u64(name, default as u64)?;
+    let value = usize::try_from(value).map_err(|_| format!("{name}={value} is too large"))?;
+    if value < minimum {
+        return Err(format!("{name}={value} is below {minimum}"));
+    }
+    Ok(value)
 }
 
 /// Parse `SHIM_SESSION_PROMPTS`: a JSON object mapping a
@@ -541,6 +569,16 @@ impl Config {
             )?,
             models,
             volatile_strategy,
+            client_max_concurrency: env_usize(
+                "SHIM_CLIENT_MAX_CONCURRENCY",
+                DEFAULT_CLIENT_MAX_CONCURRENCY,
+                1,
+            )?,
+            client_queue: env_usize("SHIM_CLIENT_QUEUE", DEFAULT_CLIENT_QUEUE, 0)?,
+            client_pace: Duration::from_millis(env_u64(
+                "SHIM_CLIENT_PACE_MS",
+                DEFAULT_CLIENT_PACE_MS,
+            )?),
         };
         Ok(config)
     }
@@ -556,6 +594,7 @@ impl Config {
             discovery_poll: Duration::from_millis(0),
             reply_wait_s: 30,
             reply_poll: Duration::from_millis(10),
+            client_pace: Duration::ZERO,
             ..Config::default()
         }
     }
