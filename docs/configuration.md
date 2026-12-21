@@ -22,25 +22,28 @@ container health check tests for the gadget socket.
 
 ## Environment variables
 
-| Variable                   | Default                           | Meaning                                                                                                                  |
-| -------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `MUSEGADGET_SOCKET`        | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
-| `SHIM_PORT`                | `8001`                            | Port of the shim HTTP server                                                                                             |
-| `SHIM_TIMEOUT_S`           | `1800`                            | Socket timeout for one turn                                                                                              |
-| `SHIM_MODEL_<NAME>`        | (none)                            | One declared model per key; see [Models](capabilities.md#models)                                                         |
-| `SHIM_MODEL_<NAME>_PROMPT` | (none)                            | Prompt of the named declared model; see [Models](capabilities.md#models)                                                 |
-| `SHIM_VOLATILE_STRATEGY`   | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                    |
-| `SHIM_REPLIES_DIR`         | `/workspace/replies`              | Reply drop directory                                                                                                     |
-| `SHIM_REPLY_WAIT_S`        | `600`                             | Seconds to wait for a reply                                                                                              |
-| `SHIM_API_KEYS`            | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
-| `SHIM_WEB_COOKIE`          | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
-| `SHIM_AUTO_MARK_READ`      | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
-| `SHIM_WEB_API_BASE`        | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
-| `SHIM_WEB_COOKIE_BASE`     | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
-| `SHIM_VM_ID`               | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
-| `MUSEGADGET_SDK_TOKEN`     | (none)                            | SDK token, written to the state directory at start                                                                       |
-| `MUSEGADGET_STATE_DIR`     | `/var/lib/musegadget`             | State directory                                                                                                          |
-| `MUSEGADGET_RUN_AS`        | `gadget`                          | Account that runs gadget commands                                                                                        |
+| Variable                      | Default                           | Meaning                                                                                                                  |
+| ----------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `MUSEGADGET_SOCKET`           | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
+| `SHIM_PORT`                   | `8001`                            | Port of the shim HTTP server                                                                                             |
+| `SHIM_TIMEOUT_S`              | `1800`                            | Socket timeout for one turn                                                                                              |
+| `SHIM_CLIENT_MAX_CONCURRENCY` | `8`                               | Muse calls the shim runs at once; further calls wait in line                                                             |
+| `SHIM_CLIENT_QUEUE`           | `256`                             | Calls that may wait in line before new calls fail as overloaded                                                          |
+| `SHIM_CLIENT_PACE_MS`         | `100`                             | Minimum spacing between call starts, in milliseconds                                                                     |
+| `SHIM_MODEL_<NAME>`           | (none)                            | One declared model per key; see [Models](capabilities.md#models)                                                         |
+| `SHIM_MODEL_<NAME>_PROMPT`    | (none)                            | Prompt of the named declared model; see [Models](capabilities.md#models)                                                 |
+| `SHIM_VOLATILE_STRATEGY`      | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                    |
+| `SHIM_REPLIES_DIR`            | `/workspace/replies`              | Reply drop directory                                                                                                     |
+| `SHIM_REPLY_WAIT_S`           | `600`                             | Seconds to wait for a reply                                                                                              |
+| `SHIM_API_KEYS`               | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
+| `SHIM_WEB_COOKIE`             | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
+| `SHIM_AUTO_MARK_READ`         | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
+| `SHIM_WEB_API_BASE`           | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
+| `SHIM_WEB_COOKIE_BASE`        | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
+| `SHIM_VM_ID`                  | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
+| `MUSEGADGET_SDK_TOKEN`        | (none)                            | SDK token, written to the state directory at start                                                                       |
+| `MUSEGADGET_STATE_DIR`        | `/var/lib/musegadget`             | State directory                                                                                                          |
+| `MUSEGADGET_RUN_AS`           | `gadget`                          | Account that runs gadget commands                                                                                        |
 
 With no `SHIM_API_KEYS` set, the shim is open. Use that mode on
 trusted networks only. With keys set, every `/v1/*` request needs a

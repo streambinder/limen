@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::{CloseStrategy, Config, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
@@ -377,12 +377,37 @@ const RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(4),
 ];
 
-/// One retry delay with jitter: the base delay scaled by
-/// a factor in [0.75, 1.25), so parallel callers do not
-/// retry in lockstep against a rate limit.
-fn jittered(delay: Duration) -> Duration {
-    let nanos = uuid::Uuid::new_v4().as_u128() % 500;
-    delay.mul_f64(0.75 + nanos as f64 / 1000.0)
+/// The rate-limit backoff ceilings: a 429 means the
+/// upstream budget is spent, so retries wait on a longer
+/// exponential ladder than other transient failures and
+/// spread over the whole window instead of returning in
+/// a herd the moment a short delay passes.
+const RATE_LIMIT_DELAYS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+];
+
+/// The named overload error: the gate queue is full, so
+/// the call fails at once instead of piling up behind
+/// work the upstream cannot absorb anyway. It never
+/// retries; a retry would join the same pileup.
+pub const OVERLOAD_ERROR: &str = "client overloaded: too many queued Muse calls";
+
+/// One retry delay with full jitter: a uniform draw in
+/// [0, ceiling), so parallel callers spread across the
+/// whole backoff window instead of retrying in lockstep
+/// against a rate limit.
+fn jittered(ceiling: Duration) -> Duration {
+    let draw = uuid::Uuid::new_v4().as_u128() % 1000;
+    ceiling.mul_f64(draw as f64 / 1000.0)
+}
+
+/// Whether one failure is a rate limit answer.
+fn is_rate_limited(error: &str) -> bool {
+    error.contains("status 429")
 }
 
 /// Whether one close failure is transient: a rate limit, a
@@ -390,7 +415,7 @@ fn jittered(delay: Duration) -> Duration {
 /// the lifecycle layer. A refused or malformed lifecycle
 /// answer and a missing credential never retry.
 fn is_transient(error: &str) -> bool {
-    if error == MISSING_WEB_CREDENTIAL {
+    if error == MISSING_WEB_CREDENTIAL || error == OVERLOAD_ERROR {
         return false;
     }
     if ["status 429", "status 502", "status 503", "status 504"]
@@ -413,9 +438,10 @@ fn is_transient(error: &str) -> bool {
 /// transport never connected. Anything else may have
 /// landed, so a duplicating call never repeats on it.
 fn is_pre_send(error: &str) -> bool {
-    error.contains("status 429")
-        || error.contains("Connection refused")
-        || error.contains("No such file or directory")
+    error != OVERLOAD_ERROR
+        && (error.contains("status 429")
+            || error.contains("Connection refused")
+            || error.contains("No such file or directory"))
 }
 
 /// Whether the shared policy retries this failure for
@@ -579,6 +605,126 @@ fn decode_speech(reply: &Value, format: &str) -> Result<SpeechAudio, String> {
     })
 }
 
+/// One queued gate waiter.
+struct Waiter {
+    tx: oneshot::Sender<()>,
+}
+
+/// The mutable gate state.
+struct GateState {
+    running: usize,
+    queue: std::collections::VecDeque<Waiter>,
+    next_start: Option<Instant>,
+}
+
+/// The generic client gate: one common FIFO queue for
+/// every Muse call, drained by a bounded number of
+/// concurrent slots with paced starts, so parallel load
+/// and retries cannot amplify each other against the
+/// upstream rate limit. A retry waits out its backoff
+/// outside the queue, then re-enters at the tail like
+/// any new call. The queue is bounded; past the bound a
+/// call fails with the named overload error instead of
+/// piling up. FIFO is strict: no operation jumps ahead,
+/// so cleanup calls wait their turn behind earlier work.
+pub struct Gate {
+    state: Mutex<GateState>,
+    max_concurrency: usize,
+    queue_bound: usize,
+    pace: Duration,
+}
+
+impl Gate {
+    pub fn new(max_concurrency: usize, queue_bound: usize, pace: Duration) -> Self {
+        Gate {
+            state: Mutex::new(GateState {
+                running: 0,
+                queue: std::collections::VecDeque::new(),
+                next_start: None,
+            }),
+            max_concurrency: max_concurrency.max(1),
+            queue_bound,
+            pace,
+        }
+    }
+
+    /// Reserve the next paced start instant.
+    fn reserve_start(&self, state: &mut GateState) -> Instant {
+        let now = Instant::now();
+        let start = match state.next_start {
+            Some(next) if next > now => next,
+            _ => now,
+        };
+        state.next_start = Some(start + self.pace);
+        start
+    }
+
+    /// Admit one call in FIFO order, queueing behind the
+    /// cap within the bound. The permit releases on drop
+    /// and admits the head of the queue.
+    pub async fn acquire(self: &Arc<Self>) -> Result<Permit, String> {
+        enum Admission {
+            Now(Instant),
+            Queued(oneshot::Receiver<()>),
+        }
+        let admission = {
+            let mut state = self.state.lock().unwrap();
+            if state.running < self.max_concurrency && state.queue.is_empty() {
+                state.running += 1;
+                Admission::Now(self.reserve_start(&mut state))
+            } else if state.queue.len() >= self.queue_bound {
+                return Err(OVERLOAD_ERROR.to_string());
+            } else {
+                let (tx, rx) = oneshot::channel();
+                state.queue.push_back(Waiter { tx });
+                Admission::Queued(rx)
+            }
+        };
+        let start = match admission {
+            Admission::Now(start) => start,
+            Admission::Queued(rx) => {
+                // The release path counts this waiter as
+                // running before it sends, so a closed
+                // channel still means the slot is ours.
+                let _ = rx.await;
+                let mut state = self.state.lock().unwrap();
+                self.reserve_start(&mut state)
+            }
+        };
+        tokio::time::sleep_until(start.into()).await;
+        Ok(Permit { gate: self.clone() })
+    }
+
+    /// Release one running call and admit waiters from
+    /// the head of the queue while slots allow. A waiter
+    /// that already gave up returns its slot to the pool.
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.running = state.running.saturating_sub(1);
+        while state.running < self.max_concurrency {
+            let Some(waiter) = state.queue.pop_front() else {
+                break;
+            };
+            state.running += 1;
+            if waiter.tx.send(()).is_err() {
+                state.running -= 1;
+            }
+        }
+    }
+}
+
+/// One admitted call slot. Dropping it admits the head
+/// of the FIFO queue.
+pub struct Permit {
+    gate: Arc<Gate>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
 /// The generic client over the web and gadget adapters.
 pub struct Client<G: Gadget> {
     pub config: Arc<Config>,
@@ -610,6 +756,10 @@ pub struct Client<G: Gadget> {
     pub upload_chunk_bytes: usize,
     /// The shared retry backoff; tests shorten it.
     pub retry_delays: Vec<Duration>,
+    /// The rate-limit backoff ceilings; tests shorten it.
+    pub rate_limit_delays: Vec<Duration>,
+    /// The concurrency and pacing gate every call rides.
+    pub gate: Arc<Gate>,
     /// The orphan age bound for registry entries; tests
     /// shorten it. Title discovery keeps the constant.
     pub orphan_age_bound: Duration,
@@ -635,6 +785,8 @@ impl<G: Gadget> Clone for Client<G> {
             harvest_max_image_bytes: self.harvest_max_image_bytes,
             upload_chunk_bytes: self.upload_chunk_bytes,
             retry_delays: self.retry_delays.clone(),
+            rate_limit_delays: self.rate_limit_delays.clone(),
+            gate: self.gate.clone(),
             orphan_age_bound: self.orphan_age_bound,
             marks: self.marks.clone(),
             volatiles: self.volatiles.clone(),
@@ -656,7 +808,7 @@ impl<G: Gadget + 'static> Client<G> {
             channel.spawn_refresh_loop();
         }
         let client = Client {
-            config,
+            config: config.clone(),
             gadget,
             web,
             noise_gateway_url: GATEWAY_NOISE_URL.to_string(),
@@ -669,6 +821,12 @@ impl<G: Gadget + 'static> Client<G> {
             harvest_max_image_bytes: HARVEST_MAX_IMAGE_BYTES,
             upload_chunk_bytes: UPLOAD_CHUNK_BYTES,
             retry_delays: RETRY_DELAYS.to_vec(),
+            rate_limit_delays: RATE_LIMIT_DELAYS.to_vec(),
+            gate: Arc::new(Gate::new(
+                config.client_max_concurrency,
+                config.client_queue,
+                config.client_pace,
+            )),
             orphan_age_bound: ORPHAN_AGE_BOUND,
             marks: Arc::new(Mutex::new(HashMap::new())),
             volatiles: Arc::new(Mutex::new(HashMap::new())),
@@ -713,7 +871,19 @@ impl<G: Gadget + 'static> Client<G> {
     {
         let mut attempt = 1;
         loop {
-            match call().await {
+            // Every attempt rides the gate: the cap and the
+            // pacing bound the load retries can add, and an
+            // overload answer fails at once, never retries.
+            let permit = match self.gate.acquire().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    log_failure(operation, adapter, &err);
+                    return Err(err);
+                }
+            };
+            let outcome = call().await;
+            drop(permit);
+            match outcome {
                 Ok(value) => {
                     if attempt > 1 {
                         log(&format!(
@@ -725,7 +895,12 @@ impl<G: Gadget + 'static> Client<G> {
                     return Ok(value);
                 }
                 Err(err) => {
-                    let Some(delay) = self.retry_delays.get(attempt - 1) else {
+                    let ladder = if is_rate_limited(&err) {
+                        &self.rate_limit_delays
+                    } else {
+                        &self.retry_delays
+                    };
+                    let Some(delay) = ladder.get(attempt - 1) else {
                         return Err(err);
                     };
                     if !retryable(operation, &err) {
@@ -843,6 +1018,13 @@ impl<G: Gadget + 'static> Client<G> {
             // through untouched; the stream never replays.
             let mut attempt = 0;
             loop {
+                let permit = match client.gate.acquire().await {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                };
                 let mut rx = match adapter {
                     Adapter::Gadget => {
                         let rx = client.gadget.listen(
@@ -870,7 +1052,14 @@ impl<G: Gadget + 'static> Client<G> {
                 };
                 let mut delivered = false;
                 let mut failure = None;
+                let mut permit = Some(permit);
                 while let Some(item) = rx.recv().await {
+                    // The subscription is live once an item
+                    // lands; the gate slot returns then, so a
+                    // long stream never holds the cap.
+                    if item.is_ok() {
+                        permit.take();
+                    }
                     if !delivered && item.is_err() {
                         failure = item.err();
                         break;
@@ -881,7 +1070,12 @@ impl<G: Gadget + 'static> Client<G> {
                     }
                 }
                 let Some(err) = failure else { return };
-                let Some(delay) = client.retry_delays.get(attempt) else {
+                let ladder = if is_rate_limited(&err) {
+                    &client.rate_limit_delays
+                } else {
+                    &client.retry_delays
+                };
+                let Some(delay) = ladder.get(attempt) else {
                     let _ = tx.send(Err(err));
                     return;
                 };
@@ -912,11 +1106,27 @@ impl<G: Gadget + 'static> Client<G> {
         session_id: Option<&str>,
         image: Option<&ImageInput>,
     ) -> mpsc::UnboundedReceiver<Result<SocketItem, String>> {
-        let rx = self.gadget.stream(prompt, session_id, image);
         let (tx, out) = mpsc::unbounded_channel();
+        let gate = self.gate.clone();
+        let gadget = self.gadget.clone();
+        let prompt = prompt.to_string();
+        let session_id = session_id.map(str::to_string);
+        let image = image.cloned();
         tokio::spawn(async move {
-            let mut rx = rx;
+            // The combined send rides the FIFO gate until
+            // its first item lands, like turn events.
+            let mut permit = match gate.acquire().await {
+                Ok(permit) => Some(permit),
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+            let mut rx = gadget.stream(&prompt, session_id.as_deref(), image.as_ref());
             while let Some(item) = rx.recv().await {
+                if item.is_ok() {
+                    permit.take();
+                }
                 if tx.send(item.map_err(|err| err.to_string())).is_err() {
                     return;
                 }
@@ -2006,5 +2216,145 @@ mod tests {
         }
         let err = client.speak("hello", "mp3").await.unwrap_err();
         assert!(err.starts_with("audio speech failed: "), "{err}");
+    }
+    #[tokio::test]
+    async fn gate_fifo_order_under_concurrency() {
+        let gate = Arc::new(Gate::new(1, 8, Duration::ZERO));
+        let holder = gate.acquire().await.unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for name in ["first", "second", "third"] {
+            let gate = gate.clone();
+            let order = order.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = gate.acquire().await.unwrap();
+                order.lock().unwrap().push(name);
+            }));
+            // Let each waiter enqueue before the next starts,
+            // so the queue order is the spawn order.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(holder);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["first", "second", "third"]
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_concurrency_cap_enforced() {
+        let gate = Arc::new(Gate::new(2, 16, Duration::ZERO));
+        let running = Arc::new(Mutex::new(0usize));
+        let peak = Arc::new(Mutex::new(0usize));
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let gate = gate.clone();
+            let running = running.clone();
+            let peak = peak.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = gate.acquire().await.unwrap();
+                {
+                    let mut now = running.lock().unwrap();
+                    *now += 1;
+                    let mut top = peak.lock().unwrap();
+                    *top = (*top).max(*now);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                *running.lock().unwrap() -= 1;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(*peak.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn gate_queue_bound_overload_error() {
+        let gate = Arc::new(Gate::new(1, 1, Duration::ZERO));
+        let _holder = gate.acquire().await.unwrap();
+        let queued = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.acquire().await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let err = gate.acquire().await.err().unwrap();
+        assert_eq!(err, OVERLOAD_ERROR);
+        assert!(!retryable(Operation::SessionDelete, &err));
+        assert!(!retryable(Operation::TurnSend, &err));
+        drop(_holder);
+        queued.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_reenters_queue_tail_after_backoff() {
+        use crate::gadget::fake::FakeGadget;
+        let gadget = Arc::new(FakeGadget::new());
+        let mut client = Client::new(Arc::new(Config::test_default()), gadget);
+        client.gate = Arc::new(Gate::new(1, 8, Duration::ZERO));
+        client.retry_delays = vec![Duration::from_millis(80)];
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(0usize));
+        let retrying = {
+            let client = client.clone();
+            let order = order.clone();
+            let attempts = attempts.clone();
+            tokio::spawn(async move {
+                client
+                    .with_retry(Operation::History, Adapter::Web, || {
+                        let order = order.clone();
+                        let attempts = attempts.clone();
+                        async move {
+                            let mut count = attempts.lock().unwrap();
+                            *count += 1;
+                            if *count == 1 {
+                                order.lock().unwrap().push("first attempt");
+                                Err("noise tunnel refused with status 502".to_string())
+                            } else {
+                                order.lock().unwrap().push("retry");
+                                Ok(())
+                            }
+                        }
+                    })
+                    .await
+            })
+        };
+        // Wait for the first attempt to fail and enter its
+        // backoff, then queue fresh work: it runs before
+        // the retry, which re-enters at the tail.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client
+            .with_retry(Operation::History, Adapter::Web, || {
+                let order = order.clone();
+                async move {
+                    order.lock().unwrap().push("fresh");
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        retrying.await.unwrap().unwrap();
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["first attempt", "fresh", "retry"]
+        );
+    }
+
+    #[test]
+    fn backoff_full_jitter_within_ceiling() {
+        for ceiling in RETRY_DELAYS.iter().chain(RATE_LIMIT_DELAYS.iter()) {
+            for _ in 0..50 {
+                assert!(jittered(*ceiling) <= *ceiling);
+            }
+        }
+        // The rate-limit ladder waits longer and climbs
+        // higher than the general transient ladder.
+        assert!(RATE_LIMIT_DELAYS[0] > RETRY_DELAYS[0]);
+        assert!(RATE_LIMIT_DELAYS.last() > RETRY_DELAYS.last());
+        assert!(is_rate_limited("noise tunnel refused with status 429"));
+        assert!(!is_rate_limited("noise tunnel refused with status 502"));
     }
 }
