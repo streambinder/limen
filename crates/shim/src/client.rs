@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, watch};
 use crate::config::{CloseStrategy, Config, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::ImageInput;
-use crate::images::{decode_fs_page, media_refs};
+use crate::images::{decode_fs_page, media_refs, write_chunks};
 use crate::json::is_truthy;
 use crate::noise::{GATEWAY_NOISE_URL, NoiseClient, SessionEntry};
 use crate::webcred::WebChannel;
@@ -63,6 +63,7 @@ pub enum Operation {
     SessionsList,
     AudioSpeech,
     MediaHarvest,
+    MediaUpload,
 }
 
 impl Operation {
@@ -81,6 +82,7 @@ impl Operation {
             Operation::SessionsList => "sessions_list",
             Operation::AudioSpeech => "audio_speech",
             Operation::MediaHarvest => "media_harvest",
+            Operation::MediaUpload => "media_upload",
         }
     }
 
@@ -102,6 +104,7 @@ impl Operation {
             Operation::SessionsList => "Session list",
             Operation::AudioSpeech => "Audio speech",
             Operation::MediaHarvest => "Media harvest",
+            Operation::MediaUpload => "Media upload",
         }
     }
 }
@@ -169,6 +172,10 @@ const AUDIO_SPEECH: &[Candidate] = &[candidate(
 const MEDIA_HARVEST: &[Candidate] = &[candidate(
     Adapter::Web,
     "history media references, fs.read paging over the tunnel",
+)];
+const MEDIA_UPLOAD: &[Candidate] = &[candidate(
+    Adapter::Web,
+    "fs.write chunk staging, fs.stat verify, fs.delete over the tunnel",
 )];
 
 /// The operation registry. Turn events declares its order
@@ -240,6 +247,11 @@ pub const REGISTRY: &[OperationSpec] = &[
         candidates: MEDIA_HARVEST,
         degradation: "no candidate: image generation fails explicitly",
     },
+    OperationSpec {
+        operation: Operation::MediaUpload,
+        candidates: MEDIA_UPLOAD,
+        degradation: "no candidate: image edits fail explicitly",
+    },
 ];
 
 /// The ordered candidates for one operation. `main` selects
@@ -265,6 +277,7 @@ pub fn candidates(operation: Operation, main: bool) -> &'static [Candidate] {
         Operation::SessionsList => SESSIONS_LIST,
         Operation::AudioSpeech => AUDIO_SPEECH,
         Operation::MediaHarvest => MEDIA_HARVEST,
+        Operation::MediaUpload => MEDIA_UPLOAD,
     }
 }
 
@@ -328,6 +341,11 @@ const HARVEST_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// The largest single image the media harvest collects.
 /// Past it the harvest fails named, never truncated.
 const HARVEST_MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// One `fs.write` chunk of the media upload: the
+/// third-party staging size, small enough for one
+/// tunnel exchange.
+const UPLOAD_CHUNK_BYTES: usize = 512 * 1024;
 
 /// The volatile title for one request: the prefix, the
 /// model name, and a short random suffix.
@@ -462,6 +480,9 @@ pub struct Client<G: Gadget> {
     /// The largest image the media harvest collects;
     /// tests shrink it to script the bound.
     pub harvest_max_image_bytes: usize,
+    /// One `fs.write` chunk of the media upload; tests
+    /// shrink it to script multi-chunk staging.
+    pub upload_chunk_bytes: usize,
     marks: Arc<Mutex<HashMap<String, MarkWindow>>>,
 }
 
@@ -481,6 +502,7 @@ impl<G: Gadget> Clone for Client<G> {
             harvest_poll_interval: self.harvest_poll_interval,
             harvest_page_bytes: self.harvest_page_bytes,
             harvest_max_image_bytes: self.harvest_max_image_bytes,
+            upload_chunk_bytes: self.upload_chunk_bytes,
             marks: self.marks.clone(),
         }
     }
@@ -511,6 +533,7 @@ impl<G: Gadget + 'static> Client<G> {
             harvest_poll_interval: HARVEST_POLL_INTERVAL,
             harvest_page_bytes: HARVEST_PAGE_BYTES,
             harvest_max_image_bytes: HARVEST_MAX_IMAGE_BYTES,
+            upload_chunk_bytes: UPLOAD_CHUNK_BYTES,
             marks: Arc::new(Mutex::new(HashMap::new())),
         };
         // The orphan sweep runs beside the refresh loop,
@@ -787,8 +810,21 @@ impl<G: Gadget + 'static> Client<G> {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, String> {
+        self.harvest_images_excluding(session_id, limit, &[]).await
+    }
+
+    /// The media harvest with an exclusion list: the
+    /// staged reference paths of an edit never count as
+    /// results, so a history carrying only the
+    /// references polls to the bound and fails named.
+    pub async fn harvest_images_excluding(
+        &self,
+        session_id: &str,
+        limit: usize,
+        exclude: &[String],
+    ) -> Result<Vec<Vec<u8>>, String> {
         let client = self.lifecycle_client(Operation::MediaHarvest)?;
-        let outcome = self.harvest_on(&client, session_id, limit).await;
+        let outcome = self.harvest_on(&client, session_id, limit, exclude).await;
         outcome.inspect_err(|err| {
             log_failure(Operation::MediaHarvest, Adapter::Web, err);
         })
@@ -799,12 +835,16 @@ impl<G: Gadget + 'static> Client<G> {
         client: &NoiseClient,
         session_id: &str,
         limit: usize,
+        exclude: &[String],
     ) -> Result<Vec<Vec<u8>>, String> {
         let deadline = Instant::now() + self.harvest_poll_bound;
         let refs = loop {
             match client.history(Some(session_id)).await {
                 Ok(Some(history)) => {
-                    let refs = media_refs(&history);
+                    let refs: Vec<_> = media_refs(&history)
+                        .into_iter()
+                        .filter(|media| !exclude.contains(&media.path))
+                        .collect();
                     if !refs.is_empty() {
                         break refs;
                     }
@@ -820,7 +860,7 @@ impl<G: Gadget + 'static> Client<G> {
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "image generation produced no image within {}s",
+                    "image request produced no image within {}s",
                     self.harvest_poll_bound.as_secs()
                 ));
             }
@@ -862,6 +902,77 @@ impl<G: Gadget + 'static> Client<G> {
             return Err("media harvest returned no image bytes".to_string());
         }
         Ok(bytes)
+    }
+
+    /// The media upload operation. The web adapter is
+    /// the only candidate: `fs.write`, `fs.stat`, and
+    /// `fs.delete` ride the tunnel, and the gadget
+    /// credential cannot run them. Stages one reference
+    /// file under a unique per-request path in chunks,
+    /// verifies the staged size, and returns the path.
+    /// A failure deletes the partial file and names the
+    /// cause; no turn sees a half-staged reference.
+    pub async fn stage_reference(&self, bytes: &[u8], extension: &str) -> Result<String, String> {
+        let client = self.lifecycle_client(Operation::MediaUpload)?;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let path = format!(
+            "workspace/user/files/.limen-edit-{}.{extension}",
+            &suffix[..16]
+        );
+        let outcome = self.stage_on(&client, &path, bytes).await;
+        if outcome.is_err() {
+            let _ = client.fs_delete(&path).await;
+        }
+        outcome.map(|()| path).inspect_err(|err| {
+            log_failure(Operation::MediaUpload, Adapter::Web, err);
+        })
+    }
+
+    async fn stage_on(&self, client: &NoiseClient, path: &str, bytes: &[u8]) -> Result<(), String> {
+        let bodies = write_chunks(path, bytes, self.upload_chunk_bytes);
+        let chunk_lens: Vec<usize> = if bytes.is_empty() {
+            vec![0]
+        } else {
+            bytes
+                .chunks(self.upload_chunk_bytes.max(1))
+                .map(<[u8]>::len)
+                .collect()
+        };
+        for (body, chunk_len) in bodies.into_iter().zip(chunk_lens) {
+            let answer = client.fs_write(body).await?;
+            if let Some(reported) = answer.get("bytes_written").and_then(Value::as_u64)
+                && reported != chunk_len as u64
+            {
+                return Err(format!(
+                    "media upload wrote {reported} bytes, expected {chunk_len}"
+                ));
+            }
+        }
+        let stat = client.fs_stat(path).await?;
+        let size = stat
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "media upload stat carries no size".to_string())?;
+        if size != bytes.len() as u64 {
+            return Err(format!(
+                "media upload staged {size} bytes, expected {}",
+                bytes.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Delete one staged reference file, best-effort: a
+    /// failure logs in the registry shape and never
+    /// replaces the answer.
+    pub async fn delete_staged(&self, path: &str) {
+        let outcome = match self.noise_client() {
+            Some(client) => client.fs_delete(path).await.map(|_| ()),
+            None => Err(MISSING_WEB_CREDENTIAL.to_string()),
+        };
+        if let Err(err) = outcome {
+            log_failure(Operation::MediaUpload, Adapter::Web, &err);
+        }
     }
 
     /// The web adapter client for a lifecycle operation, or
@@ -1102,6 +1213,7 @@ mod tests {
         }
         assert_eq!(adapters(Operation::AudioSpeech, false), [Adapter::Gadget]);
         assert_eq!(adapters(Operation::MediaHarvest, false), [Adapter::Web]);
+        assert_eq!(adapters(Operation::MediaUpload, false), [Adapter::Web]);
     }
 
     #[test]
@@ -1127,6 +1239,7 @@ mod tests {
             Operation::SessionsList,
             Operation::AudioSpeech,
             Operation::MediaHarvest,
+            Operation::MediaUpload,
         ] {
             assert!(operations.contains(&operation), "{}", operation.name());
         }
@@ -1181,6 +1294,7 @@ mod tests {
             Operation::SessionsList,
             Operation::AudioSpeech,
             Operation::MediaHarvest,
+            Operation::MediaUpload,
         ]
         .iter()
         .map(|operation| operation.doc_name())

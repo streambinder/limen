@@ -1447,6 +1447,35 @@ impl NoiseClient {
         )
         .await
     }
+
+    /// Write one chunk of a staged reference file
+    /// through `fs.write`: the upload route of the web
+    /// adapter. The body shape is the proven probe shape
+    /// (cycle 012): every field but `offset` is required.
+    /// The answer carries `bytes_written`.
+    pub async fn fs_write(&self, body: Value) -> Result<Value, String> {
+        self.lifecycle("fs.write", "POST", "/fs/write", Some(body))
+            .await
+    }
+
+    /// Stat one staged reference file through `fs.stat`:
+    /// the answer carries `size`, the staged size check.
+    pub async fn fs_stat(&self, path: &str) -> Result<Value, String> {
+        self.lifecycle("fs.stat", "POST", "/fs/stat", Some(json!({"path": path})))
+            .await
+    }
+
+    /// Delete one staged reference file through
+    /// `fs.delete`, never recursively.
+    pub async fn fs_delete(&self, path: &str) -> Result<Value, String> {
+        self.lifecycle(
+            "fs.delete",
+            "POST",
+            "/fs/delete",
+            Some(json!({"path": path, "recursive": false})),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

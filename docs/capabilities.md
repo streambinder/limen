@@ -106,6 +106,7 @@ form serves. **Unavailable** means no candidate serves.
 | Identity and model discovery | Supported: identity query names the default model, declared models add to the list | Fallback: no identity query and no discovered default, declared models serve | Supported: gadget identity names the default model, declared models add to the list |
 | Audio speech                 | Supported: voice speak route, configured Muse voice                                | Unavailable: no speech candidate                                             | Supported: gadget voice speak route                                                 |
 | Media harvest                | Unavailable: no harvest candidate                                                  | Supported: history media references, `fs.read` paging over the tunnel        | Supported: web history references and `fs.read` paging                              |
+| Media upload                 | Unavailable: no upload candidate                                                   | Supported: `fs.write` chunk staging, `fs.stat` verify, `fs.delete`           | Supported: web `fs.write` staging and `fs.delete` cleanup                           |
 
 A deployment with one credential keeps each operation in the form
 its column states. Both credentials give the strongest candidate
@@ -312,6 +313,66 @@ lifecycle and the media harvest ride the web adapter.
 Without a web credential the request fails with an
 explicit missing-credential error and no turn is sent.
 See [Routing](#routing).
+
+## Image edits
+
+`POST /v1/images/edits` edits reference images and
+answers the results inline. The body is multipart form
+data in the OpenAI shape: one or more `image` file
+parts, an optional `mask` file part, `prompt`,
+`model`, `n`, `size`, and `response_format`. Auth and
+model resolution match generations exactly, the
+omitted-model precedence included: a key scoped to one
+model needs no model field, and a model outside the
+key scope is refused.
+
+```bash
+curl https://<host>/v1/images/edits \
+  -H "Authorization: Bearer <key>" \
+  -F image=@reference.png \
+  -F prompt="make the bicycle blue"
+```
+
+The answer is `{"created": ..., "data": [{"b64_json":
+...}]}`. `b64_json` is the only response format, and
+the default when `response_format` is omitted. An
+explicit `url`, and every other format value, is a
+named 400: no retention store stands behind this
+surface, so there is no URL to hand out. The returned
+bytes are in the backend image format; decode the
+base64 and read the format from the bytes.
+
+`prompt` is required, non-empty, and at most 4000
+characters. `image` carries one to four files, each a
+PNG, JPEG, GIF, or WebP of at most 10 MiB; `mask`
+carries at most one file under the same rules. The
+whole form is at most 52 MiB. `n` defaults to 1 and
+accepts 1 to 4. `n` and `size` are conveyed to the
+Muse in the edit prompt as requests: the answer
+carries the images actually edited, at most `n`, and
+the result size is not guaranteed. The `mask` stages
+like a reference and the prompt names it as the mask
+that marks the area to edit: it is a conveyed
+request, not a pixel-exact constraint. `quality`,
+`background`, `output_format`, `input_fidelity`,
+`moderation`, and `user` are accepted and ignored,
+any value.
+
+Each reference and the mask stage through the web
+adapter under a unique path and delete after the
+request. The edit always runs in a fresh volatile
+session, whatever channel the model binds to, and
+the session is deleted after the images are
+harvested. The bound session of a session or title
+model never sees an edit turn. A declared model
+prompt, when configured, precedes the edit
+instruction.
+
+Image edits need the web credential: the upload, the
+session lifecycle, and the media harvest ride the web
+adapter. Without a web credential the request fails
+with an explicit missing-credential error and nothing
+stages or sends. See [Routing](#routing).
 
 ## Models
 
