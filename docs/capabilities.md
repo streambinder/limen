@@ -387,7 +387,7 @@ to:
 
 - `volatile`: a fresh session per request. The shim creates
   the session, runs the turn with the full request history,
-  and archives the session before the response completes.
+  and closes the session at the end of the request.
   `volatile:archive` and `volatile:delete` pick the close
   per model; `SHIM_VOLATILE_STRATEGY` sets the global
   default, `archive` unless set to `delete`.
@@ -403,19 +403,10 @@ to:
   archiving the session by hand makes the next request
   create a fresh one.
 
-A volatile session title carries the prefix
-`limen-volatile-`, the model name, and a short random
-suffix. The close at the end of the request retries a
-transient tunnel failure (429, 502, transport) in the
-background with bounded backoff, so the response never
-waits on the retries. If the shim dies between creation
-and close, the session stays active as an orphan. A sweep
-runs shortly after startup and then hourly: it removes
-active sessions under the volatile prefix whose last
-update is older than one hour, with the purge strategy of
-the model the title names (the global default when the
-model is unknown), and logs each removal. Without a web
-credential no sweep runs.
+Volatile sessions carry a `limen-volatile-` title prefix,
+so they are easy to recognise, and any left behind by a
+crash are cleaned up automatically. Transient upstream
+failures are retried automatically where safe.
 
 Streaming, tool calls, and image input work on every
 declared model. A volatile turn sends the full request
