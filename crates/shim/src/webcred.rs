@@ -15,7 +15,8 @@
 //! part of the contract. The rotation response sets two
 //! cookies with the session name, a deletion cookie
 //! (`Max-Age=0`, no `Domain`) and the new cookie (`Domain`
-//! set), so the jar keys cookies by name, domain, and path.
+//! set), so the jar keys cookies by name, domain, and path
+//! and keeps the host-only and domain variants apart.
 //!
 //! Degradation stays inside the web channel: a rejected
 //! cookie or a failed derivation leaves the last derived
@@ -26,6 +27,7 @@
 //! value. Exactly one process owns a cookie at a time.
 
 use bytes::Bytes;
+use cookie_store::{CookieStore, RawCookie};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -38,6 +40,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use url::Url;
 
 use crate::config::{Config, log};
 
@@ -84,31 +87,31 @@ const ON_DEMAND_MIN_GAP: Duration = Duration::from_secs(60);
 /// directory beside the pairing data.
 const STATE_FILE: &str = "web-cookie-state.json";
 
-/// One cookie in the jar. The key is name, domain, and path:
-/// the rotation response deletes the host-only variant and
-/// sets the domain variant under the same name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Cookie {
-    name: String,
-    domain: String,
-    path: String,
-    value: String,
-}
-
 /// The cookie jar: the seed cookies plus every rotation the
-/// service sets.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// service sets, stored in `cookie_store` jars per RFC 6265.
+///
+/// Two stores, one for host-only cookies and one for cookies
+/// with a `Domain` attribute. `cookie_store` keys both
+/// variants under the same domain string, so one store would
+/// let the host-only deletion cookie of a rotation expire
+/// the domain variant when the headers arrive in the other
+/// order. Apart, each variant deletes and replaces only
+/// itself, and parsing, expiry, and domain and path matching
+/// stay with the crate.
+#[derive(Default)]
 struct CookieJar {
-    cookies: Vec<Cookie>,
+    host_only: CookieStore,
+    domain: CookieStore,
 }
 
 impl CookieJar {
     /// Parse the environment seed, `Cookie` header form
     /// (`name=value; name=value`). Seed cookies are host-only
-    /// on path `/`. A malformed seed is a configuration
-    /// error; the error never carries the value.
-    fn parse_seed(raw: &str) -> Result<CookieJar, String> {
+    /// on path `/` for the base host. A malformed seed is a
+    /// configuration error; the error never carries the value.
+    fn parse_seed(raw: &str, base: &Url) -> Result<CookieJar, String> {
         let mut jar = CookieJar::default();
+        let mut count = 0usize;
         for part in raw.split(';') {
             let part = part.trim();
             if part.is_empty() {
@@ -122,111 +125,121 @@ impl CookieJar {
             if name.is_empty() || value.is_empty() {
                 return Err("SHIM_WEB_COOKIE is not in Cookie header form".to_string());
             }
-            jar.upsert(Cookie {
-                name: name.to_string(),
-                domain: String::new(),
-                path: "/".to_string(),
-                value: value.to_string(),
-            });
+            let cookie = RawCookie::build((name.to_string(), value.to_string()))
+                .path("/")
+                .build();
+            jar.host_only
+                .insert_raw(&cookie, base)
+                .map_err(|_| "SHIM_WEB_COOKIE is not in Cookie header form".to_string())?;
+            count += 1;
         }
-        if jar.cookies.is_empty() {
+        if count == 0 {
             return Err("SHIM_WEB_COOKIE is not in Cookie header form".to_string());
         }
         Ok(jar)
     }
 
-    fn upsert(&mut self, cookie: Cookie) {
-        if let Some(slot) = self.cookies.iter_mut().find(|held| {
-            held.name == cookie.name && held.domain == cookie.domain && held.path == cookie.path
-        }) {
-            *slot = cookie;
-        } else {
-            self.cookies.push(cookie);
-        }
-    }
-
-    /// Apply one `Set-Cookie` header. `Max-Age=0` deletes the
-    /// exact name, domain, and path variant it names. Returns
-    /// whether the jar changed.
-    fn apply_set_cookie(&mut self, header: &str) -> bool {
-        let mut parts = header.split(';');
-        let Some(first) = parts.next() else {
+    /// Apply one `Set-Cookie` header received from
+    /// `request_url`. A deletion cookie (`Max-Age=0` or a past
+    /// `Expires`) expires only the exact name, domain, path,
+    /// and host-only or domain variant it names. A cookie
+    /// whose `Domain` does not match the request host is
+    /// ignored. Returns whether the jar changed.
+    fn apply_set_cookie(&mut self, header: &str, request_url: &Url) -> bool {
+        let first = header.split(';').next().unwrap_or_default().trim();
+        let Some((name, _)) = first.split_once('=') else {
             return false;
         };
-        let Some((name, value)) = first.trim().split_once('=') else {
+        if name.trim().is_empty() {
+            return false;
+        }
+        let Ok(cookie) = RawCookie::parse(header) else {
             return false;
         };
-        let name = name.trim().to_string();
-        let value = value.trim().to_string();
-        if name.is_empty() {
-            return false;
-        }
-        let mut domain = String::new();
-        let mut path = "/".to_string();
-        let mut delete = false;
-        for attr in parts {
-            let attr = attr.trim();
-            if let Some((key, val)) = attr.split_once('=') {
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "domain" => domain = val.trim().to_ascii_lowercase(),
-                    "path" => path = val.trim().to_string(),
-                    "max-age" if val.trim() == "0" => {
-                        delete = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let before = self.cookies.clone();
-        if delete {
-            self.cookies
-                .retain(|held| !(held.name == name && held.domain == domain && held.path == path));
-        } else {
-            self.upsert(Cookie {
-                name,
-                domain,
-                path,
-                value,
-            });
-        }
-        self.cookies != before
+        let before = self.entries();
+        let store = match cookie.domain() {
+            Some(domain) if !domain.trim().trim_start_matches('.').is_empty() => &mut self.domain,
+            _ => &mut self.host_only,
+        };
+        let _ = store.insert_raw(&cookie, request_url);
+        self.entries() != before
     }
 
-    /// The `Cookie` header value for a derivation call.
-    fn header_value(&self) -> String {
-        self.cookies
-            .iter()
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+    /// The `Cookie` header value for a request to
+    /// `request_url`: the unexpired cookies of both variants
+    /// that domain- and path-match it, host-only first.
+    fn header_value(&self, request_url: &Url) -> String {
+        self.host_only
+            .get_request_values(request_url)
+            .chain(self.domain.get_request_values(request_url))
+            .map(|(name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
             .join("; ")
     }
 
+    /// The persisted form of every unexpired cookie: name,
+    /// domain, path, and value. A host-only cookie persists
+    /// with an empty domain and a domain cookie with a
+    /// leading dot, the form earlier state files carry.
+    fn entries(&self) -> Vec<(String, String, String, String)> {
+        let host_only = self.host_only.iter_unexpired().map(|cookie| {
+            (
+                cookie.name().to_string(),
+                String::new(),
+                cookie.path.to_string(),
+                cookie.value().to_string(),
+            )
+        });
+        let domain = self.domain.iter_unexpired().map(|cookie| {
+            (
+                cookie.name().to_string(),
+                format!(".{}", cookie.domain.as_cow().unwrap_or_default()),
+                cookie.path.to_string(),
+                cookie.value().to_string(),
+            )
+        });
+        host_only.chain(domain).collect()
+    }
+
     fn to_json(&self) -> Value {
         json!(
-            self.cookies
+            self.entries()
                 .iter()
-                .map(|cookie| json!({
-                    "name": cookie.name,
-                    "domain": cookie.domain,
-                    "path": cookie.path,
-                    "value": cookie.value,
+                .map(|(name, domain, path, value)| json!({
+                    "name": name,
+                    "domain": domain,
+                    "path": path,
+                    "value": value,
                 }))
                 .collect::<Vec<_>>()
         )
     }
 
-    fn from_json(raw: &Value) -> Option<CookieJar> {
+    /// Rebuild a jar from the persisted form. `None` when an
+    /// entry is malformed or its domain does not match the
+    /// base host; the caller falls back to the seed.
+    fn from_json(raw: &Value, base: &Url) -> Option<CookieJar> {
         let entries = raw.as_array()?;
         let mut jar = CookieJar::default();
         for entry in entries {
-            jar.upsert(Cookie {
-                name: entry.get("name")?.as_str()?.to_string(),
-                domain: entry.get("domain")?.as_str()?.to_string(),
-                path: entry.get("path")?.as_str()?.to_string(),
-                value: entry.get("value")?.as_str()?.to_string(),
-            });
+            let name = entry.get("name")?.as_str()?;
+            let domain = entry.get("domain")?.as_str()?;
+            let path = entry.get("path")?.as_str()?;
+            let value = entry.get("value")?.as_str()?;
+            if name.is_empty() || !path.starts_with('/') {
+                return None;
+            }
+            let mut builder =
+                RawCookie::build((name.to_string(), value.to_string())).path(path.to_string());
+            let store = if domain.is_empty() {
+                &mut jar.host_only
+            } else {
+                builder = builder.domain(domain.trim_start_matches('.').to_string());
+                &mut jar.domain
+            };
+            store.insert_raw(&builder.build(), base).ok()?;
         }
-        if jar.cookies.is_empty() {
+        if jar.entries().is_empty() {
             return None;
         }
         Some(jar)
@@ -249,7 +262,7 @@ fn seed_hash(seed: &str) -> String {
 /// the seed is unchanged; a changed seed resets the state to
 /// the new seed; a corrupt or unreadable state falls back to
 /// the seed. Startup never blocks on the state file.
-fn load_state(path: &Path, seed: &str, seed_jar: CookieJar) -> CookieJar {
+fn load_state(path: &Path, seed: &str, seed_jar: CookieJar, base: &Url) -> CookieJar {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return seed_jar;
     };
@@ -262,7 +275,10 @@ fn load_state(path: &Path, seed: &str, seed_jar: CookieJar) -> CookieJar {
         log("web cookie seed changed, resetting the persisted state");
         return seed_jar;
     }
-    match state.get("cookies").and_then(CookieJar::from_json) {
+    match state
+        .get("cookies")
+        .and_then(|raw| CookieJar::from_json(raw, base))
+    {
         Some(jar) => jar,
         None => {
             log("web cookie state unreadable, falling back to the seed");
@@ -339,20 +355,29 @@ impl WebChannel {
     /// the web channel stays down and chat keeps working.
     pub fn from_config(config: &Config) -> Option<Arc<WebChannel>> {
         let seed = config.web_cookie.clone()?;
-        let seed_jar = match CookieJar::parse_seed(&seed) {
+        let cookie_base = config.web_cookie_base.trim_end_matches('/').to_string();
+        let base_url = match Url::parse(&cookie_base) {
+            Ok(url) if url.host_str().is_some() => url,
+            Ok(_) => {
+                log(&format!(
+                    "web channel disabled: web cookie base {cookie_base:?} has no host"
+                ));
+                return None;
+            }
+            Err(err) => {
+                log(&format!(
+                    "web channel disabled: web cookie base {cookie_base:?} is not a URL: {err}"
+                ));
+                return None;
+            }
+        };
+        let seed_jar = match CookieJar::parse_seed(&seed, &base_url) {
             Ok(jar) => jar,
             Err(err) => {
                 log(&format!("web channel disabled: {err}"));
                 return None;
             }
         };
-        let cookie_base = config.web_cookie_base.trim_end_matches('/').to_string();
-        if let Err(err) = cookie_base.parse::<Uri>() {
-            log(&format!(
-                "web channel disabled: web cookie base {cookie_base:?} is not a URL: {err}"
-            ));
-            return None;
-        }
         let client = match build_https_client() {
             Ok(client) => client,
             Err(err) => {
@@ -361,7 +386,7 @@ impl WebChannel {
             }
         };
         let state_path = config.state_dir.join(STATE_FILE);
-        let jar = load_state(&state_path, &seed, seed_jar);
+        let jar = load_state(&state_path, &seed, seed_jar, &base_url);
         Some(Arc::new(WebChannel {
             client,
             cookie_base,
@@ -380,11 +405,12 @@ impl WebChannel {
     /// upstream, so a re-derivation is observable there.
     #[cfg(test)]
     pub fn for_test(cookie_base: &str, token: &str, vm_id: Option<&str>) -> Arc<WebChannel> {
+        let base_url = Url::parse(cookie_base.trim_end_matches('/')).unwrap();
         Arc::new(WebChannel {
             client: build_https_client().unwrap(),
             cookie_base: cookie_base.trim_end_matches('/').to_string(),
+            jar: Mutex::new(CookieJar::parse_seed("hatch_sess=test-seed", &base_url).unwrap()),
             seed: "hatch_sess=test-seed".to_string(),
-            jar: Mutex::new(CookieJar::parse_seed("hatch_sess=test-seed").unwrap()),
             state_path: PathBuf::from("/nonexistent/web-cookie-state.json"),
             credential: RwLock::new(Some(Credential {
                 token: token.to_string(),
@@ -422,18 +448,22 @@ impl WebChannel {
 
     /// One derivation call with the browser headers the edge
     /// requires. Returns the status, the `Set-Cookie`
-    /// headers, and the parsed JSON body.
+    /// headers, the parsed JSON body, and the request URL
+    /// the cookies match against.
     async fn call(
         &self,
         method: Method,
         path: &str,
         access: Option<&str>,
         body: Option<Value>,
-    ) -> Result<(StatusCode, Vec<String>, Value), String> {
-        let uri: Uri = format!("{}{path}", self.cookie_base)
+    ) -> Result<(StatusCode, Vec<String>, Value, Url), String> {
+        let request_url = Url::parse(&format!("{}{path}", self.cookie_base))
+            .map_err(|err| format!("web derivation URI is invalid: {err}"))?;
+        let uri: Uri = request_url
+            .as_str()
             .parse()
             .map_err(|err| format!("web derivation URI is invalid: {err}"))?;
-        let cookie = self.jar.lock().unwrap().header_value();
+        let cookie = self.jar.lock().unwrap().header_value(&request_url);
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -480,7 +510,7 @@ impl WebChannel {
         } else {
             serde_json::from_slice(&raw).unwrap_or(Value::Null)
         };
-        Ok((status, set_cookies, parsed))
+        Ok((status, set_cookies, parsed, request_url))
     }
 
     /// Run the derivation chain once: `auth/check` renews
@@ -497,7 +527,7 @@ impl WebChannel {
     /// The derivation chain, with `derive_lock` held.
     async fn derive_locked(&self) -> Result<(), String> {
         *self.last_attempt.lock().unwrap() = Some(Instant::now());
-        let (status, set_cookies, body) = self
+        let (status, set_cookies, body, request_url) = self
             .call(Method::POST, "/api/auth/check", None, None)
             .await?;
         log(&format!("web auth/check status={status}"));
@@ -508,7 +538,7 @@ impl WebChannel {
             let mut jar = self.jar.lock().unwrap();
             let mut changed = false;
             for header in &set_cookies {
-                changed |= jar.apply_set_cookie(header);
+                changed |= jar.apply_set_cookie(header, &request_url);
             }
             if changed && let Err(err) = persist_state(&self.state_path, &self.seed, &jar) {
                 log(&format!("web cookie state persist failed: {err}"));
@@ -527,7 +557,7 @@ impl WebChannel {
         let vm_id = match &self.vm_override {
             Some(override_id) => Some(override_id.clone()),
             None => {
-                let (status, _, body) = self
+                let (status, _, body, _) = self
                     .call(Method::GET, "/api/session", Some(&access), None)
                     .await?;
                 log(&format!("web session status={status}"));
@@ -547,7 +577,7 @@ impl WebChannel {
             "vmAddress": format!("wss://{vm}.metaaivm.com/"),
             "vmName": vm,
         });
-        let (status, _, body) = self
+        let (status, _, body, _) = self
             .call(
                 Method::POST,
                 "/api/hatch/token",
@@ -773,15 +803,33 @@ mod tests {
         dir
     }
 
+    /// The generic base of the jar tests: a subdomain, so a
+    /// parent `Domain` and the host-only variant differ.
+    fn jar_base() -> Url {
+        Url::parse("https://app.example.test").unwrap()
+    }
+
+    fn jar_url(path: &str) -> Url {
+        Url::parse(&format!("https://app.example.test{path}")).unwrap()
+    }
+
+    fn seed_jar() -> CookieJar {
+        CookieJar::parse_seed(SEED, &jar_base()).unwrap()
+    }
+
     #[test]
     fn jar_parse_seed_cases() {
-        let jar = CookieJar::parse_seed("hatch_sess=abc; other=def=ghi").unwrap();
-        assert_eq!(jar.header_value(), "hatch_sess=abc; other=def=ghi");
-        assert!(CookieJar::parse_seed("").is_err());
-        assert!(CookieJar::parse_seed("no-equals").is_err());
-        assert!(CookieJar::parse_seed("=value").is_err());
-        assert!(CookieJar::parse_seed("name=").is_err());
-        assert!(CookieJar::parse_seed(" ; ").is_err());
+        let jar = CookieJar::parse_seed("hatch_sess=abc; other=def=ghi", &jar_base()).unwrap();
+        assert_eq!(
+            jar.header_value(&jar_url("/api/auth/check")),
+            "hatch_sess=abc; other=def=ghi"
+        );
+        for raw in ["", "no-equals", "=value", "name=", " ; "] {
+            assert!(
+                CookieJar::parse_seed(raw, &jar_base()).is_err(),
+                "seed {raw:?} must fail"
+            );
+        }
     }
 
     #[test]
@@ -789,33 +837,113 @@ mod tests {
         // The measured rotation shape: a deletion cookie with
         // no Domain, then the new cookie with Domain set. The
         // deletion removes the seed variant only.
-        let mut jar = CookieJar::parse_seed(SEED).unwrap();
-        assert!(jar.apply_set_cookie("hatch_sess=; Max-Age=0; Path=/"));
-        assert_eq!(jar.header_value(), "");
+        let url = jar_url("/api/auth/check");
+        let mut jar = seed_jar();
+        assert!(jar.apply_set_cookie("hatch_sess=; Max-Age=0; Path=/", &url));
+        assert_eq!(jar.header_value(&url), "");
         assert!(jar.apply_set_cookie(
-            "hatch_sess=rotated; Max-Age=2592000; Domain=.muse.ai; Path=/; HttpOnly; Secure"
+            "hatch_sess=rotated; Max-Age=2592000; Domain=.example.test; Path=/; HttpOnly; Secure",
+            &url
         ));
-        assert_eq!(jar.header_value(), "hatch_sess=rotated");
+        assert_eq!(jar.header_value(&url), "hatch_sess=rotated");
         // A later deletion of the host-only variant must not
         // erase the domain variant.
-        assert!(!jar.apply_set_cookie("hatch_sess=; Max-Age=0; Path=/"));
-        assert_eq!(jar.header_value(), "hatch_sess=rotated");
+        assert!(!jar.apply_set_cookie("hatch_sess=; Max-Age=0; Path=/", &url));
+        assert_eq!(jar.header_value(&url), "hatch_sess=rotated");
         // Same value again: no change.
-        assert!(
-            !jar.apply_set_cookie("hatch_sess=rotated; Max-Age=2592000; Domain=.muse.ai; Path=/")
-        );
+        assert!(!jar.apply_set_cookie(
+            "hatch_sess=rotated; Max-Age=2592000; Domain=.example.test; Path=/",
+            &url
+        ));
         // Malformed headers change nothing.
-        assert!(!jar.apply_set_cookie("no-equals"));
-        assert!(!jar.apply_set_cookie("=value; Max-Age=0"));
+        assert!(!jar.apply_set_cookie("no-equals", &url));
+        assert!(!jar.apply_set_cookie("=value; Max-Age=0", &url));
+    }
+
+    #[test]
+    fn jar_deletion_variants_do_not_cross() {
+        let url = jar_url("/api/auth/check");
+        // The new domain cookie first, the host-only deletion
+        // after it: the domain variant survives either order.
+        let mut jar = seed_jar();
+        assert!(jar.apply_set_cookie("hatch_sess=rotated; Domain=.example.test; Path=/", &url));
+        assert_eq!(
+            jar.header_value(&url),
+            "hatch_sess=seed-value; hatch_sess=rotated"
+        );
+        assert!(jar.apply_set_cookie("hatch_sess=; Max-Age=0; Path=/", &url));
+        assert_eq!(jar.header_value(&url), "hatch_sess=rotated");
+        // A deletion with Domain set expires the domain
+        // variant only; the host-only variant stays.
+        let mut jar = seed_jar();
+        assert!(jar.apply_set_cookie("hatch_sess=rotated; Domain=.example.test; Path=/", &url));
+        assert!(jar.apply_set_cookie("hatch_sess=; Max-Age=0; Domain=.example.test; Path=/", &url));
+        assert_eq!(jar.header_value(&url), SEED);
+        // A past Expires deletes like Max-Age=0.
+        assert!(jar.apply_set_cookie(
+            "hatch_sess=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+            &url
+        ));
+        assert_eq!(jar.header_value(&url), "");
+    }
+
+    #[test]
+    fn jar_domain_and_path_matching() {
+        let url = jar_url("/api/auth/check");
+        let mut jar = seed_jar();
+        // A Domain that does not match the request host is
+        // ignored, never stored or sent.
+        assert!(!jar.apply_set_cookie("other=x; Domain=.other.test; Path=/", &url));
+        assert!(!jar.apply_set_cookie("other=x; Domain=sub.app.example.test; Path=/", &url));
+        assert_eq!(jar.header_value(&url), SEED);
+        // Domain casing does not matter.
+        assert!(jar.apply_set_cookie("other=x; Domain=.EXAMPLE.TEST; Path=/", &url));
+        assert_eq!(jar.header_value(&url), "hatch_sess=seed-value; other=x");
+        assert!(jar.apply_set_cookie("other=; Max-Age=0; Domain=.example.test; Path=/", &url));
+        assert_eq!(jar.header_value(&url), SEED);
+        // A path-scoped cookie is sent under its path only,
+        // and a deletion for another path leaves it alone.
+        assert!(jar.apply_set_cookie("scoped=x; Path=/api", &url));
+        assert_eq!(
+            jar.header_value(&jar_url("/api/session")),
+            "hatch_sess=seed-value; scoped=x"
+        );
+        assert_eq!(jar.header_value(&jar_url("/other")), SEED);
+        assert!(!jar.apply_set_cookie("scoped=; Max-Age=0; Path=/", &url));
+        assert!(jar.apply_set_cookie("scoped=; Max-Age=0; Path=/api", &url));
+        assert_eq!(jar.header_value(&url), SEED);
+        // No Path attribute: the default path is the request
+        // path's directory, per RFC 6265.
+        assert!(jar.apply_set_cookie("scoped=y", &url));
+        assert_eq!(
+            jar.header_value(&jar_url("/api/auth/refresh")),
+            "hatch_sess=seed-value; scoped=y"
+        );
+        assert_eq!(jar.header_value(&jar_url("/api/session")), SEED);
+    }
+
+    #[test]
+    fn jar_secure_cookie_needs_a_secure_scheme() {
+        let mut jar = seed_jar();
+        let url = jar_url("/api/auth/check");
+        assert!(jar.apply_set_cookie(
+            "hatch_sess=rotated; Domain=.example.test; Path=/; Secure",
+            &url
+        ));
+        assert!(jar.header_value(&url).contains("hatch_sess=rotated"));
+        let plain = Url::parse("http://app.example.test/api/auth/check").unwrap();
+        assert_eq!(jar.header_value(&plain), SEED);
     }
 
     #[test]
     fn state_round_trip_and_seed_reset() {
         let dir = temp_state_dir("round-trip");
         let path = dir.join(STATE_FILE);
-        let mut jar = CookieJar::parse_seed(SEED).unwrap();
-        jar.apply_set_cookie("hatch_sess=; Max-Age=0; Path=/");
-        jar.apply_set_cookie("hatch_sess=rotated; Domain=.muse.ai; Path=/");
+        let base = jar_base();
+        let url = jar_url("/api/auth/check");
+        let mut jar = seed_jar();
+        jar.apply_set_cookie("hatch_sess=; Max-Age=0; Path=/", &url);
+        jar.apply_set_cookie("hatch_sess=rotated; Domain=.example.test; Path=/", &url);
         persist_state(&path, SEED, &jar).unwrap();
         #[cfg(unix)]
         {
@@ -823,26 +951,57 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let loaded = load_state(&path, SEED, CookieJar::parse_seed(SEED).unwrap());
-        assert_eq!(loaded.header_value(), "hatch_sess=rotated");
+        let loaded = load_state(&path, SEED, seed_jar(), &base);
+        assert_eq!(loaded.header_value(&url), "hatch_sess=rotated");
         // A changed seed resets to the new seed.
         let reset = load_state(
             &path,
             "hatch_sess=new-seed",
-            CookieJar::parse_seed("hatch_sess=new-seed").unwrap(),
+            CookieJar::parse_seed("hatch_sess=new-seed", &base).unwrap(),
+            &base,
         );
-        assert_eq!(reset.header_value(), "hatch_sess=new-seed");
+        assert_eq!(reset.header_value(&url), "hatch_sess=new-seed");
         // Corrupt state falls back to the seed.
         std::fs::write(&path, "not json").unwrap();
-        let fallback = load_state(&path, SEED, CookieJar::parse_seed(SEED).unwrap());
-        assert_eq!(fallback.header_value(), SEED);
+        let fallback = load_state(&path, SEED, seed_jar(), &base);
+        assert_eq!(fallback.header_value(&url), SEED);
         // Missing state is the seed.
-        let missing = load_state(
-            &dir.join("absent.json"),
-            SEED,
-            CookieJar::parse_seed(SEED).unwrap(),
+        let missing = load_state(&dir.join("absent.json"), SEED, seed_jar(), &base);
+        assert_eq!(missing.header_value(&url), SEED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_earlier_format_loads_both_variants() {
+        // A state file in the form earlier versions wrote:
+        // an empty domain for the host-only variant and a
+        // leading dot for the domain variant.
+        let dir = temp_state_dir("earlier-format");
+        let path = dir.join(STATE_FILE);
+        let state = json!({
+            "seed_hash": seed_hash(SEED),
+            "cookies": [
+                {"name": "hatch_sess", "domain": "", "path": "/", "value": "seed-value"},
+                {"name": "hatch_sess", "domain": ".example.test", "path": "/", "value": "rotated"},
+            ],
+        });
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let loaded = load_state(&path, SEED, seed_jar(), &jar_base());
+        assert_eq!(
+            loaded.header_value(&jar_url("/api/auth/check")),
+            "hatch_sess=seed-value; hatch_sess=rotated"
         );
-        assert_eq!(missing.header_value(), SEED);
+        // A persisted domain that does not match the base
+        // host falls back to the seed, as corrupt state does.
+        let state = json!({
+            "seed_hash": seed_hash(SEED),
+            "cookies": [
+                {"name": "hatch_sess", "domain": ".other.test", "path": "/", "value": "rotated"},
+            ],
+        });
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let fallback = load_state(&path, SEED, seed_jar(), &jar_base());
+        assert_eq!(fallback.header_value(&jar_url("/api/auth/check")), SEED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -887,7 +1046,7 @@ mod tests {
         let mut routes = happy_routes();
         routes[0].1.set_cookies = vec![
             "hatch_sess=; Max-Age=0; Path=/".to_string(),
-            "hatch_sess=rotated; Max-Age=2592000; Domain=.muse.ai; Path=/".to_string(),
+            "hatch_sess=rotated; Max-Age=2592000; Domain=127.0.0.1; Path=/".to_string(),
         ];
         let (base, requests) = start_fake_derivation(routes).await;
         let dir = temp_state_dir("rotation");
@@ -1053,6 +1212,8 @@ mod tests {
         assert!(WebChannel::from_config(&config).is_none());
         config.web_cookie = Some(SEED.to_string());
         config.web_cookie_base = "http://[::1".to_string();
+        assert!(WebChannel::from_config(&config).is_none());
+        config.web_cookie_base = "file:///tmp".to_string();
         assert!(WebChannel::from_config(&config).is_none());
         config.web_cookie_base = "http://127.0.0.1:9".to_string();
         config.state_dir = temp_state_dir("gate");

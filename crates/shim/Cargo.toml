@@ -28,3 +28,5 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 backon = { version = "1", default-features = false, features = ["std"] }
 subtle = "2"
 percent-encoding = "2"
+cookie_store = { version = "0.22", default-features = false, features = ["preserve_order"] }
+url = "2"
