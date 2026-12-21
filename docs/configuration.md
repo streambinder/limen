@@ -27,9 +27,9 @@ container health check tests for the gadget socket.
 | `MUSEGADGET_SOCKET`           | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
 | `SHIM_PORT`                   | `8001`                            | Port of the shim HTTP server                                                                                             |
 | `SHIM_TIMEOUT_S`              | `1800`                            | Socket timeout for one turn                                                                                              |
-| `SHIM_CLIENT_MAX_CONCURRENCY` | `8`                               | Muse calls the shim runs at once; further calls wait in line                                                             |
-| `SHIM_CLIENT_QUEUE`           | `256`                             | Calls that may wait in line before new calls fail as overloaded                                                          |
-| `SHIM_CLIENT_PACE_MS`         | `100`                             | Minimum spacing between call starts, in milliseconds                                                                     |
+| `SHIM_CLIENT_MAX_CONCURRENCY` | `2`                               | Background session cleanup calls the shim runs at once; further cleanup waits in line                                    |
+| `SHIM_CLIENT_QUEUE`           | `4096`                            | Background cleanup calls that may wait in line before new cleanup fails as overloaded                                    |
+| `SHIM_CLIENT_PACE_MS`         | `100`                             | Minimum spacing between background cleanup starts, in milliseconds                                                       |
 | `SHIM_MODEL_<NAME>`           | (none)                            | One declared model per key; see [Models](capabilities.md#models)                                                         |
 | `SHIM_MODEL_<NAME>_PROMPT`    | (none)                            | Prompt of the named declared model; see [Models](capabilities.md#models)                                                 |
 | `SHIM_VOLATILE_STRATEGY`      | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                    |

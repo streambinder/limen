@@ -405,8 +405,11 @@ to:
 
 Volatile sessions carry a `limen-volatile-` title prefix,
 so they are easy to recognise, and any left behind by a
-crash are cleaned up automatically. Transient upstream
-failures are retried automatically where safe.
+crash are cleaned up automatically. Session cleanup runs
+in the background: under load a rename or close may lag
+behind the request, but it is not dropped, and requests
+never wait on it. Transient upstream failures are
+retried automatically where safe.
 
 Streaming, tool calls, and image input work on every
 declared model. A volatile turn sends the full request

@@ -2361,7 +2361,22 @@ mod tests {
         replies: Arc<R>,
     ) -> TestServer<G, R> {
         let mut shim = Shim::new(config, gadget, replies);
-        shim.client.retry_delays = vec![Duration::from_millis(10); 4];
+        shim.client.retry_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
+        shim.client.rate_limit_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
+        shim.client.background_retry_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
+        shim.client.background_rate_limit_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
         serve_shim(shim).await
     }
 
@@ -2383,7 +2398,22 @@ mod tests {
         let mut shim = Shim::new(config, gadget, Arc::new(FakeReplyWait::new()));
         shim.client.noise_gateway_url = gateway_url.to_string();
         shim.client.mark_window = Duration::from_millis(300);
-        shim.client.retry_delays = vec![Duration::from_millis(10); 4];
+        shim.client.retry_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
+        shim.client.rate_limit_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
+        shim.client.background_retry_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
+        shim.client.background_rate_limit_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(4);
         shim
     }
 
@@ -6757,6 +6787,9 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+        // The rename lands in the background; the reply
+        // already returned on the created session.
+        assert!(wait_for_noise(&recorded, 3, Duration::from_secs(5)).await);
         assert_eq!(
             noise_paths(&recorded),
             ["/api/session/list", "/session/start", "/session/rename"]
@@ -6964,6 +6997,11 @@ mod tests {
         Arc::new(move |_, path, _| {
             let (status, body) = match path {
                 "/session/start" => (200, json!({"session_id": VOLATILE_ID})),
+                "/api/session/list" => (
+                    200,
+                    json!({"sessions": [{"session_id": VOLATILE_ID, "title": "",
+                     "archived": false, "updated_at_ms": 0}]}),
+                ),
                 "/session/archive" | "/session/delete" => {
                     let status = {
                         let mut queue = statuses.lock().unwrap();
@@ -6995,7 +7033,14 @@ mod tests {
         };
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "gone"}));
         let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
-        shim.client.retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        shim.client.background_retry_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(2);
+        shim.client.background_rate_limit_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(2);
         let server = serve_shim(shim).await;
         let (status, _, _) = post(
             server.port,
@@ -7004,18 +7049,27 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        // Start, rename, then three delete attempts: the
-        // inline 502 and two background retries.
+        // Start and the background rename, then three
+        // delete attempts: the close retries transient
+        // failures in the background until it lands.
         assert!(wait_for_noise(&recorded, 5, Duration::from_secs(5)).await);
+        let paths = noise_paths(&recorded);
+        assert_eq!(paths[0], "/session/start");
         assert_eq!(
-            noise_paths(&recorded),
-            [
-                "/session/start",
-                "/session/rename",
-                "/session/delete",
-                "/session/delete",
-                "/session/delete",
-            ]
+            paths
+                .iter()
+                .filter(|path| *path == "/session/rename")
+                .count(),
+            1,
+            "{paths:?}"
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/delete")
+                .count(),
+            3,
+            "{paths:?}"
         );
     }
 
@@ -7030,7 +7084,16 @@ mod tests {
         };
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "still here"}));
         let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
-        shim.client.retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        shim.client.background_retry_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(2);
+        shim.client.background_rate_limit_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(2);
+        let mut client = shim.client.clone();
+        client.orphan_age_bound = Duration::ZERO;
         let server = serve_shim(shim).await;
         let (status, _, raw) = post(
             server.port,
@@ -7043,19 +7106,26 @@ mod tests {
             json_body(&raw)["choices"][0]["message"]["content"],
             "still here"
         );
-        // Inline attempt plus the two bounded retries, then
-        // the session stays for the sweep: no fourth attempt.
+        // First attempt plus the two bounded retries, then
+        // the session stays for the sweep: no fourth
+        // attempt from the close itself.
         assert!(wait_for_noise(&recorded, 5, Duration::from_secs(5)).await);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let paths = noise_paths(&recorded);
-        assert_eq!(
-            paths
+        let archive_count = |recorded: &Arc<Mutex<Vec<RecordedNoiseRequest>>>| {
+            noise_paths(recorded)
                 .iter()
                 .filter(|path| *path == "/session/archive")
-                .count(),
-            3,
-            "{paths:?}"
-        );
+                .count()
+        };
+        assert_eq!(archive_count(&recorded), 3);
+        // The registry entry survives the failed close, so
+        // the sweep still selects the session and closes
+        // it. Only that confirmed close drops the entry:
+        // a second sweep archives nothing more.
+        client.sweep_orphans().await;
+        assert_eq!(archive_count(&recorded), 5);
+        client.sweep_orphans().await;
+        assert_eq!(archive_count(&recorded), 5);
     }
 
     #[tokio::test]
@@ -7148,7 +7218,14 @@ mod tests {
         };
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "renamed"}));
         let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
-        shim.client.retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        shim.client.background_retry_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(2);
+        shim.client.background_rate_limit_backoff = backon::ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_millis(10))
+            .with_max_times(2);
         let server = serve_shim(shim).await;
         let (status, _, _) = post(
             server.port,
@@ -7157,17 +7234,27 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        // Start, three rename attempts, then the delete close.
+        // Start, three background rename attempts, and the
+        // delete close. The reply never waited on the
+        // rename retries.
         assert!(wait_for_noise(&recorded, 5, Duration::from_secs(5)).await);
+        let paths = noise_paths(&recorded);
+        assert_eq!(paths[0], "/session/start");
         assert_eq!(
-            noise_paths(&recorded),
-            [
-                "/session/start",
-                "/session/rename",
-                "/session/rename",
-                "/session/rename",
-                "/session/delete",
-            ]
+            paths
+                .iter()
+                .filter(|path| *path == "/session/rename")
+                .count(),
+            3,
+            "{paths:?}"
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/delete")
+                .count(),
+            1,
+            "{paths:?}"
         );
     }
 
@@ -7201,6 +7288,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session_id, VOLATILE_ID);
+        // The rename runs in the background; let it land
+        // before the sweep reads the list.
+        assert!(wait_for_noise(&recorded, 2, Duration::from_secs(5)).await);
         shim.client.sweep_orphans().await;
         let recorded = recorded.lock().unwrap();
         let paths: Vec<&str> = recorded.iter().map(|r| r.path.as_str()).collect();
