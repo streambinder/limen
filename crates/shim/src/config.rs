@@ -214,39 +214,42 @@ pub struct ApiKey {
 /// key or a key with a model scope. The scope form
 /// `key=model1+model2` limits the key to those models;
 /// the default model is named like any other. Scope
-/// names are lowercased. A colon scope, a duplicate key
-/// value, or an empty key fails startup, so a
-/// misconfigured scope never silently opens or closes
-/// access. Scope names are validated against the
-/// exposed models at startup, after discovery names
-/// the default model.
+/// names are lowercased. A token may contain only
+/// letters, digits, and `-._~/`. A colon scope, a
+/// duplicate key value, an empty key, or a token
+/// outside that set fails startup, so a misconfigured
+/// key never silently opens or closes access. Errors
+/// name the entry and scope, never the token value.
+/// Scope names are validated against the exposed
+/// models at startup, after discovery names the
+/// default model.
 pub fn parse_api_keys(raw: &str) -> Result<Vec<ApiKey>, String> {
     let mut keys = Vec::new();
-    for item in raw.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
+    for (index, item) in raw.split(',').enumerate() {
+        if item.trim().is_empty() {
             continue;
         }
+        let entry = index + 1;
         let (key, scope) = if let Some((key, scope_raw)) = item.split_once('=') {
             let set: HashSet<String> = scope_raw
                 .split('+')
                 .map(|name| name.trim().to_ascii_lowercase())
                 .filter(|name| !name.is_empty())
                 .collect();
-            (key.trim(), Some(set))
+            (key, Some(set))
         } else if item.contains(':') {
-            return Err(
-                "SHIM_API_KEYS colon scope is not supported; scope by model as key=model1+model2"
-                    .to_string(),
-            );
+            return Err(format!(
+                "SHIM_API_KEYS entry {entry} uses a colon scope, which is not supported; scope by model as key=model1+model2"
+            ));
         } else {
             (item, None)
         };
-        if key.is_empty() {
-            return Err("SHIM_API_KEYS has an empty key".to_string());
-        }
+        validate_api_token(entry, scope.as_ref(), key)?;
         if keys.iter().any(|k: &ApiKey| k.key == key) {
-            return Err(format!("SHIM_API_KEYS defines {key:?} twice"));
+            return Err(format!(
+                "SHIM_API_KEYS entry {entry} ({}) duplicates an earlier token",
+                scope_label(scope.as_ref())
+            ));
         }
         keys.push(ApiKey {
             key: key.to_string(),
@@ -254,6 +257,45 @@ pub fn parse_api_keys(raw: &str) -> Result<Vec<ApiKey>, String> {
         });
     }
     Ok(keys)
+}
+
+fn scope_label(scope: Option<&HashSet<String>>) -> String {
+    match scope {
+        None => "unscoped".to_string(),
+        Some(scope) if scope.is_empty() => "empty scope".to_string(),
+        Some(scope) => {
+            let mut names: Vec<&str> = scope.iter().map(String::as_str).collect();
+            names.sort_unstable();
+            format!("scope {}", names.join("+"))
+        }
+    }
+}
+
+fn validate_api_token(
+    entry: usize,
+    scope: Option<&HashSet<String>>,
+    key: &str,
+) -> Result<(), String> {
+    let label = scope_label(scope);
+    let problem = if key.is_empty() {
+        Some("is empty")
+    } else if key.chars().any(char::is_whitespace) {
+        Some("contains whitespace")
+    } else if key.chars().any(char::is_control) {
+        Some("contains a control character")
+    } else if !key.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/')
+    }) {
+        Some("contains a character outside letters, digits, and -._~/")
+    } else {
+        None
+    };
+    match problem {
+        Some(problem) => Err(format!(
+            "SHIM_API_KEYS entry {entry} ({label}) token {problem}"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Validate every token scope against the exposed
@@ -679,16 +721,36 @@ mod tests {
                 .unwrap_err()
                 .contains("colon scope")
         );
-        assert!(
-            parse_api_keys("k1,k1=scratch")
-                .unwrap_err()
-                .contains("twice")
-        );
+        let duplicate = parse_api_keys("k1,k1=scratch").unwrap_err();
+        assert!(duplicate.contains("entry 2 (scope scratch)"));
+        assert!(duplicate.contains("duplicates"));
+        assert!(!duplicate.contains("k1"));
         assert!(
             parse_api_keys("=scratch")
                 .unwrap_err()
-                .contains("empty key")
+                .contains("entry 1 (scope scratch) token is empty")
         );
+        let valid = parse_api_keys("Abc-123._~/xyz=scratch").unwrap();
+        assert_eq!(valid[0].key, "Abc-123._~/xyz");
+        for raw in [
+            "bad token=scratch",
+            "bad\ttoken=scratch",
+            " bad-token=scratch",
+            "bad-token =scratch",
+        ] {
+            let error = parse_api_keys(raw).unwrap_err();
+            assert!(error.contains("entry 1 (scope scratch)"), "{error}");
+            assert!(error.contains("contains whitespace"), "{error}");
+            assert!(!error.contains("bad"), "{error}");
+        }
+        let control = parse_api_keys("bad\u{7}token").unwrap_err();
+        assert!(control.contains("entry 1 (unscoped)"));
+        assert!(control.contains("control character"));
+        assert!(!control.contains("bad"));
+        let outside = parse_api_keys("ok,bad@token=work+scratch").unwrap_err();
+        assert!(outside.contains("entry 2 (scope scratch+work)"));
+        assert!(outside.contains("outside letters, digits, and -._~/"));
+        assert!(!outside.contains("bad@token"));
     }
 
     #[test]
