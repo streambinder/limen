@@ -53,7 +53,9 @@ default model is named in a scope like any other model;
 a scope that excludes it blocks it. A scope name that is
 not an exposed model fails startup, as does a duplicate
 key-value. A scoped key never reaches a model outside
-its scope. A client that sends no model gets the single
+its scope. A token may contain only letters, digits, and
+`-._~/`; whitespace or any other character fails startup.
+A client that sends no model gets the single
 model its key reaches, or the default model when the key
 reaches it.
 
