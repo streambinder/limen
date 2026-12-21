@@ -56,6 +56,7 @@
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use prost::Message as ProstMessage;
 use serde_json::{Value, json};
 use snow::params::NoiseParams;
@@ -134,18 +135,11 @@ fn unwrap_result_envelope(operation: &str, value: Value) -> Result<Value, String
 
 /// Percent-encode a query value: only unreserved bytes pass
 /// through unchanged.
-fn url_encode(raw: &str) -> String {
-    let mut out = String::new();
-    for byte in raw.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
+const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 /// The failure of a tunnel connect: a scope denial (the
 /// gateway refused the upgrade with 401 or 403) is distinct
@@ -358,8 +352,8 @@ impl NoiseTunnel {
         // never appears in an error.
         let url = format!(
             "{gateway_url}?vm_id={}&auth_token={}",
-            url_encode(vm_id),
-            url_encode(token)
+            utf8_percent_encode(vm_id, QUERY_VALUE),
+            utf8_percent_encode(token, QUERY_VALUE)
         );
         let (mut ws, _) = connect_async(&url).await.map_err(|err| match &err {
             tungstenite::Error::Http(response) if is_scope_denied(response.status().as_u16()) => {
@@ -913,7 +907,7 @@ impl NoiseClient {
             Some(thread_id) => {
                 format!(
                     "/chat/history?session_id={}&limit=50",
-                    url_encode(thread_id)
+                    utf8_percent_encode(thread_id, QUERY_VALUE)
                 )
             }
             None => "/chat/history?limit=50".to_string(),
@@ -1677,9 +1671,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn url_encode_cases() {
-        assert_eq!(url_encode("vm-1_~."), "vm-1_~.");
-        assert_eq!(url_encode("a b/c?d&e=f"), "a%20b%2Fc%3Fd%26e%3Df");
+    fn query_value_encode_cases() {
+        assert_eq!(
+            utf8_percent_encode("vm-1_~.", QUERY_VALUE).to_string(),
+            "vm-1_~."
+        );
+        assert_eq!(
+            utf8_percent_encode("a b/c?d&e=f", QUERY_VALUE).to_string(),
+            "a%20b%2Fc%3Fd%26e%3Df"
+        );
     }
 
     #[test]
