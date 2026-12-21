@@ -30,11 +30,13 @@ pub const DEFAULT_WEB_COOKIE_BASE: &str = "https://muse.ai";
 /// The state directory: pairing data and the persisted web
 /// cookie state. The entrypoint uses the same variable.
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/musegadget";
-/// Concurrent Muse calls the generic client admits.
-pub const DEFAULT_CLIENT_MAX_CONCURRENCY: usize = 8;
-/// Calls the generic client queues past the cap.
-pub const DEFAULT_CLIENT_QUEUE: usize = 256;
-/// Minimum spacing between Muse call starts.
+/// Concurrent background cleanup calls the generic
+/// client admits. Calls a request waits on never queue.
+pub const DEFAULT_CLIENT_MAX_CONCURRENCY: usize = 2;
+/// Background cleanup calls queued past the cap. The
+/// bound is high: cleanup waits instead of failing.
+pub const DEFAULT_CLIENT_QUEUE: usize = 4096;
+/// Minimum spacing between background cleanup starts.
 pub const DEFAULT_CLIENT_PACE_MS: u64 = 100;
 
 #[derive(Debug, Clone)]
@@ -87,15 +89,16 @@ pub struct Config {
     /// `SHIM_VOLATILE_STRATEGY`; a per-model suffix overrides
     /// it at parse time. The orphan sweep closes with it.
     pub volatile_strategy: CloseStrategy,
-    /// Concurrent Muse calls admitted by the generic
-    /// client gate, from `SHIM_CLIENT_MAX_CONCURRENCY`.
+    /// Concurrent background cleanup calls admitted by
+    /// the generic client gate, from
+    /// `SHIM_CLIENT_MAX_CONCURRENCY`.
     pub client_max_concurrency: usize,
-    /// Queued Muse calls past the cap, from
-    /// `SHIM_CLIENT_QUEUE`. Past the bound a call fails
-    /// with a named overload error.
+    /// Queued background cleanup calls past the cap, from
+    /// `SHIM_CLIENT_QUEUE`. Past the bound a cleanup call
+    /// fails with a named overload error.
     pub client_queue: usize,
-    /// Minimum spacing between Muse call starts, from
-    /// `SHIM_CLIENT_PACE_MS`.
+    /// Minimum spacing between background cleanup starts,
+    /// from `SHIM_CLIENT_PACE_MS`.
     pub client_pace: Duration,
 }
 

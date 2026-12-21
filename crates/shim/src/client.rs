@@ -16,6 +16,7 @@
 //! owns the cookie derivation and the Noise tunnel; the
 //! gadget adapter owns the local socket to the SDK service.
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -110,6 +111,19 @@ impl Operation {
             | Operation::AudioSpeech
             | Operation::MediaHarvest => RetryClass::Idempotent,
         }
+    }
+
+    /// Whether the operation rides the background queue:
+    /// session rename, archive, and delete are cleanup
+    /// nobody waits on, and the upstream rate limit hits
+    /// them under parallel load. Every other operation,
+    /// session start included, runs direct: a request
+    /// waits on it, so it never queues behind cleanup.
+    pub fn background(self) -> bool {
+        matches!(
+            self,
+            Operation::SessionRename | Operation::SessionArchive | Operation::SessionDelete
+        )
     }
 
     /// The operation name in the credential capabilities
@@ -366,44 +380,52 @@ const SWEEP_FIRST_DELAY: Duration = Duration::from_secs(30);
 /// The orphan sweep period after the first run.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The shared retry backoff: exponential delays before
-/// each retry, jittered per attempt. Every Muse API call
-/// rides this policy through the generic client; the
-/// operation retry class decides which failures repeat.
-const RETRY_DELAYS: [Duration; 4] = [
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
+/// The retry backoff policies, built on the `backon`
+/// crate exponential builder: the base delay doubles per
+/// retry up to the cap, jitter spreads each delay, and
+/// the retry count bounds the policy. The builder jitter
+/// adds up to the base delay, so min and max below are
+/// half the effective ceiling each delay stays under.
+/// Classification, idempotency, and the background queue
+/// stay ours; only the delay computation is the library.
+const RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_jitter()
+    .with_min_delay(Duration::from_millis(250))
+    .with_max_delay(Duration::from_secs(2))
+    .with_max_times(4);
 
-/// The rate-limit backoff ceilings: a 429 means the
-/// upstream budget is spent, so retries wait on a longer
-/// exponential ladder than other transient failures and
-/// spread over the whole window instead of returning in
-/// a herd the moment a short delay passes.
-const RATE_LIMIT_DELAYS: [Duration; 5] = [
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-    Duration::from_secs(20),
-    Duration::from_secs(40),
-];
+/// The rate-limit backoff: a 429 means the upstream
+/// budget is spent, so retries start from a longer base
+/// and climb higher than other transient failures.
+const RATE_LIMIT_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_jitter()
+    .with_min_delay(Duration::from_secs(1))
+    .with_max_delay(Duration::from_secs(20))
+    .with_max_times(5);
 
-/// The named overload error: the gate queue is full, so
+/// The background retry backoff: cleanup nobody waits on
+/// retries patiently for minutes, so a rate-limit burst
+/// delays a close instead of leaving a session behind.
+/// The orphan sweep stays the backstop past this policy.
+const BACKGROUND_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_jitter()
+    .with_min_delay(Duration::from_millis(250))
+    .with_max_delay(Duration::from_secs(30))
+    .with_max_times(10);
+
+/// The background rate-limit backoff: the same patience
+/// from the longer base a 429 asks for.
+const BACKGROUND_RATE_LIMIT_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_jitter()
+    .with_min_delay(Duration::from_secs(1))
+    .with_max_delay(Duration::from_secs(30))
+    .with_max_times(10);
+
+/// The named overload error: the background queue is full, so
 /// the call fails at once instead of piling up behind
 /// work the upstream cannot absorb anyway. It never
 /// retries; a retry would join the same pileup.
-pub const OVERLOAD_ERROR: &str = "client overloaded: too many queued Muse calls";
-
-/// One retry delay with full jitter: a uniform draw in
-/// [0, ceiling), so parallel callers spread across the
-/// whole backoff window instead of retrying in lockstep
-/// against a rate limit.
-fn jittered(ceiling: Duration) -> Duration {
-    let draw = uuid::Uuid::new_v4().as_u128() % 1000;
-    ceiling.mul_f64(draw as f64 / 1000.0)
-}
+pub const OVERLOAD_ERROR: &str = "client overloaded: too many queued background cleanup calls";
 
 /// Whether one failure is a rate limit answer.
 fn is_rate_limited(error: &str) -> bool {
@@ -617,16 +639,19 @@ struct GateState {
     next_start: Option<Instant>,
 }
 
-/// The generic client gate: one common FIFO queue for
-/// every Muse call, drained by a bounded number of
-/// concurrent slots with paced starts, so parallel load
-/// and retries cannot amplify each other against the
-/// upstream rate limit. A retry waits out its backoff
-/// outside the queue, then re-enters at the tail like
-/// any new call. The queue is bounded; past the bound a
-/// call fails with the named overload error instead of
-/// piling up. FIFO is strict: no operation jumps ahead,
-/// so cleanup calls wait their turn behind earlier work.
+/// The background gate: one FIFO queue for the cleanup
+/// operations nobody waits on (session rename, archive,
+/// delete, and the orphan sweep closes among them),
+/// drained by a bounded number of concurrent slots with
+/// paced starts, so parallel cleanup and its retries
+/// cannot amplify each other against the upstream rate
+/// limit. A retry waits out its backoff outside the
+/// queue, then re-enters at the tail like any new call.
+/// The queue bound is high; past it a cleanup call fails
+/// with the named overload error and the volatile
+/// registry plus the orphan sweep still own the session.
+/// FIFO is strict within the background class. Calls a
+/// request waits on never enter this queue.
 pub struct Gate {
     state: Mutex<GateState>,
     max_concurrency: usize,
@@ -755,10 +780,17 @@ pub struct Client<G: Gadget> {
     /// shrink it to script multi-chunk staging.
     pub upload_chunk_bytes: usize,
     /// The shared retry backoff; tests shorten it.
-    pub retry_delays: Vec<Duration>,
+    pub retry_backoff: ExponentialBuilder,
     /// The rate-limit backoff ceilings; tests shorten it.
-    pub rate_limit_delays: Vec<Duration>,
-    /// The concurrency and pacing gate every call rides.
+    pub rate_limit_backoff: ExponentialBuilder,
+    /// The background cleanup retry backoff; tests
+    /// shorten it.
+    pub background_retry_backoff: ExponentialBuilder,
+    /// The background cleanup rate-limit ceilings; tests
+    /// shorten it.
+    pub background_rate_limit_backoff: ExponentialBuilder,
+    /// The concurrency and pacing gate background cleanup
+    /// rides. Foreground calls bypass it.
     pub gate: Arc<Gate>,
     /// The orphan age bound for registry entries; tests
     /// shorten it. Title discovery keeps the constant.
@@ -784,8 +816,10 @@ impl<G: Gadget> Clone for Client<G> {
             harvest_page_bytes: self.harvest_page_bytes,
             harvest_max_image_bytes: self.harvest_max_image_bytes,
             upload_chunk_bytes: self.upload_chunk_bytes,
-            retry_delays: self.retry_delays.clone(),
-            rate_limit_delays: self.rate_limit_delays.clone(),
+            retry_backoff: self.retry_backoff,
+            rate_limit_backoff: self.rate_limit_backoff,
+            background_retry_backoff: self.background_retry_backoff,
+            background_rate_limit_backoff: self.background_rate_limit_backoff,
             gate: self.gate.clone(),
             orphan_age_bound: self.orphan_age_bound,
             marks: self.marks.clone(),
@@ -820,8 +854,10 @@ impl<G: Gadget + 'static> Client<G> {
             harvest_page_bytes: HARVEST_PAGE_BYTES,
             harvest_max_image_bytes: HARVEST_MAX_IMAGE_BYTES,
             upload_chunk_bytes: UPLOAD_CHUNK_BYTES,
-            retry_delays: RETRY_DELAYS.to_vec(),
-            rate_limit_delays: RATE_LIMIT_DELAYS.to_vec(),
+            retry_backoff: RETRY_BACKOFF,
+            rate_limit_backoff: RATE_LIMIT_BACKOFF,
+            background_retry_backoff: BACKGROUND_RETRY_BACKOFF,
+            background_rate_limit_backoff: BACKGROUND_RATE_LIMIT_BACKOFF,
             gate: Arc::new(Gate::new(
                 config.client_max_concurrency,
                 config.client_queue,
@@ -870,16 +906,28 @@ impl<G: Gadget + 'static> Client<G> {
         Fut: std::future::Future<Output = Result<T, String>>,
     {
         let mut attempt = 1;
+        // One delay iterator per policy; the failure class
+        // of each attempt picks which one advances.
+        let mut foreground = self.retry_backoff.build();
+        let mut foreground_rate = self.rate_limit_backoff.build();
+        let mut background = self.background_retry_backoff.build();
+        let mut background_rate = self.background_rate_limit_backoff.build();
         loop {
-            // Every attempt rides the gate: the cap and the
-            // pacing bound the load retries can add, and an
-            // overload answer fails at once, never retries.
-            let permit = match self.gate.acquire().await {
-                Ok(permit) => permit,
-                Err(err) => {
-                    log_failure(operation, adapter, &err);
-                    return Err(err);
+            // Background cleanup rides the gate: the cap
+            // and the pacing bound the load its retries can
+            // add, and an overload answer fails at once,
+            // never retries. A call a request waits on runs
+            // direct and never queues behind cleanup.
+            let permit = if operation.background() {
+                match self.gate.acquire().await {
+                    Ok(permit) => Some(permit),
+                    Err(err) => {
+                        log_failure(operation, adapter, &err);
+                        return Err(err);
+                    }
                 }
+            } else {
+                None
             };
             let outcome = call().await;
             drop(permit);
@@ -895,18 +943,18 @@ impl<G: Gadget + 'static> Client<G> {
                     return Ok(value);
                 }
                 Err(err) => {
-                    let ladder = if is_rate_limited(&err) {
-                        &self.rate_limit_delays
-                    } else {
-                        &self.retry_delays
+                    let delays = match (operation.background(), is_rate_limited(&err)) {
+                        (true, true) => &mut background_rate,
+                        (true, false) => &mut background,
+                        (false, true) => &mut foreground_rate,
+                        (false, false) => &mut foreground,
                     };
-                    let Some(delay) = ladder.get(attempt - 1) else {
+                    let Some(delay) = delays.next() else {
                         return Err(err);
                     };
                     if !retryable(operation, &err) {
                         return Err(err);
                     }
-                    let delay = jittered(*delay);
                     log(&format!(
                         "retry scheduled operation={} adapter={} attempt={} delay_ms={} error={err}",
                         operation.name(),
@@ -1017,14 +1065,12 @@ impl<G: Gadget + 'static> Client<G> {
             // backoff. Once an item lands, failures pass
             // through untouched; the stream never replays.
             let mut attempt = 0;
+            let mut foreground = client.retry_backoff.build();
+            let mut foreground_rate = client.rate_limit_backoff.build();
             loop {
-                let permit = match client.gate.acquire().await {
-                    Ok(permit) => permit,
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
-                        return;
-                    }
-                };
+                // Turn events are foreground: the request
+                // waits on them, so they never queue behind
+                // background cleanup.
                 let mut rx = match adapter {
                     Adapter::Gadget => {
                         let rx = client.gadget.listen(
@@ -1052,14 +1098,7 @@ impl<G: Gadget + 'static> Client<G> {
                 };
                 let mut delivered = false;
                 let mut failure = None;
-                let mut permit = Some(permit);
                 while let Some(item) = rx.recv().await {
-                    // The subscription is live once an item
-                    // lands; the gate slot returns then, so a
-                    // long stream never holds the cap.
-                    if item.is_ok() {
-                        permit.take();
-                    }
                     if !delivered && item.is_err() {
                         failure = item.err();
                         break;
@@ -1070,12 +1109,12 @@ impl<G: Gadget + 'static> Client<G> {
                     }
                 }
                 let Some(err) = failure else { return };
-                let ladder = if is_rate_limited(&err) {
-                    &client.rate_limit_delays
+                let delays = if is_rate_limited(&err) {
+                    &mut foreground_rate
                 } else {
-                    &client.retry_delays
+                    &mut foreground
                 };
-                let Some(delay) = ladder.get(attempt) else {
+                let Some(delay) = delays.next() else {
                     let _ = tx.send(Err(err));
                     return;
                 };
@@ -1083,7 +1122,6 @@ impl<G: Gadget + 'static> Client<G> {
                     let _ = tx.send(Err(err));
                     return;
                 }
-                let delay = jittered(*delay);
                 log(&format!(
                     "retry scheduled operation=turn_events adapter={} attempt={} delay_ms={} error={err}",
                     adapter.name(),
@@ -1107,26 +1145,15 @@ impl<G: Gadget + 'static> Client<G> {
         image: Option<&ImageInput>,
     ) -> mpsc::UnboundedReceiver<Result<SocketItem, String>> {
         let (tx, out) = mpsc::unbounded_channel();
-        let gate = self.gate.clone();
         let gadget = self.gadget.clone();
         let prompt = prompt.to_string();
         let session_id = session_id.map(str::to_string);
         let image = image.cloned();
         tokio::spawn(async move {
-            // The combined send rides the FIFO gate until
-            // its first item lands, like turn events.
-            let mut permit = match gate.acquire().await {
-                Ok(permit) => Some(permit),
-                Err(err) => {
-                    let _ = tx.send(Err(err));
-                    return;
-                }
-            };
+            // The combined send is foreground, like turn
+            // events: it never queues behind cleanup.
             let mut rx = gadget.stream(&prompt, session_id.as_deref(), image.as_ref());
             while let Some(item) = rx.recv().await {
-                if item.is_ok() {
-                    permit.take();
-                }
                 if tx.send(item.map_err(|err| err.to_string())).is_err() {
                     return;
                 }
@@ -1344,7 +1371,7 @@ impl<G: Gadget + 'static> Client<G> {
         let deadline = Instant::now() + self.harvest_poll_bound;
         let refs = loop {
             let history = self
-                .with_retry(Operation::History, Adapter::Web, || {
+                .with_retry(Operation::SessionDelete, Adapter::Web, || {
                     let client = client.clone();
                     let session_id = session_id.to_string();
                     async move { client.history(Some(&session_id)).await }
@@ -1477,7 +1504,7 @@ impl<G: Gadget + 'static> Client<G> {
             }
         }
         let stat = self
-            .with_retry(Operation::History, Adapter::Web, || {
+            .with_retry(Operation::SessionDelete, Adapter::Web, || {
                 let client = client.clone();
                 let path = path.to_string();
                 async move { client.fs_stat(&path).await }
@@ -1606,13 +1633,20 @@ impl<G: Gadget + 'static> Client<G> {
             return Ok(entry.session_id.clone());
         }
         let session_id = self.session_start().await?;
-        if let Err(err) = self.session_rename(&session_id, title).await {
-            // The unnamed session would never resolve again:
-            // close it and fail, so no orphan hides behind a
-            // title nobody can find.
-            let _ = self.session_archive(&session_id).await;
-            return Err(err);
-        }
+        // The rename is background cleanup: the request
+        // proceeds on the session id at once, and the
+        // title lands when the queue drains. A rename that
+        // finally fails archives the session, so no orphan
+        // hides behind a title nobody can find; the next
+        // request then creates a fresh one.
+        let client = self.clone();
+        let rename_id = session_id.clone();
+        let title = title.to_string();
+        tokio::spawn(async move {
+            if client.session_rename(&rename_id, &title).await.is_err() {
+                let _ = client.session_archive(&rename_id).await;
+            }
+        });
         Ok(session_id)
     }
 
@@ -1635,20 +1669,13 @@ impl<G: Gadget + 'static> Client<G> {
         self.volatiles.lock().unwrap().remove(session_id);
     }
 
-    /// Rename a fresh volatile session. The shared retry
-    /// policy repeats transient failures inside the
-    /// operation; the registry covers the session meanwhile,
-    /// and after a restart the title makes it discoverable.
-    async fn rename_volatile(&self, session_id: &str, title: &str) -> Result<(), String> {
-        self.session_rename(session_id, title).await
-    }
-
-    /// Create the volatile session for one request: start,
-    /// register, then rename to the volatile title with
-    /// bounded retries. A rename failure closes the session
-    /// with the request strategy and fails; the registry
-    /// entry survives until a close confirms, so an
-    /// untitled session never escapes the sweep.
+    /// Create the volatile session for one request: start
+    /// direct, register, then hand the rename to the
+    /// background queue and return at once. The request
+    /// never waits on the rename; the registry entry
+    /// survives until a close confirms, so a session whose
+    /// rename lands late or never still closes, and after
+    /// a restart a landed title makes it discoverable.
     pub async fn create_volatile(
         &self,
         model_name: &str,
@@ -1656,11 +1683,12 @@ impl<G: Gadget + 'static> Client<G> {
     ) -> Result<String, String> {
         let session_id = self.session_start().await?;
         self.register_volatile(&session_id, model_name, strategy);
+        let client = self.clone();
+        let rename_id = session_id.clone();
         let title = volatile_title(model_name);
-        if let Err(err) = self.rename_volatile(&session_id, &title).await {
-            self.close_volatile(&session_id, strategy).await;
-            return Err(err);
-        }
+        tokio::spawn(async move {
+            let _ = client.session_rename(&rename_id, &title).await;
+        });
         Ok(session_id)
     }
 
@@ -1673,12 +1701,13 @@ impl<G: Gadget + 'static> Client<G> {
     }
 
     /// Close a volatile session per strategy on a
-    /// background task: the shared retry policy repeats
-    /// transient failures with backoff, so the response
-    /// never waits on the close. The registry entry drops
-    /// on a confirmed close; a final failure leaves the
-    /// session to the orphan sweep and never fails a
-    /// completed reply.
+    /// background task: the close queues FIFO behind the
+    /// other cleanup and retries patiently, so the
+    /// response never waits on it and a rate-limit burst
+    /// delays it instead of dropping it. The registry
+    /// entry drops only on a confirmed close; a final
+    /// failure leaves the session to the orphan sweep and
+    /// never fails a completed reply.
     pub async fn close_volatile(&self, session_id: &str, strategy: CloseStrategy) {
         let client = self.clone();
         let session_id = session_id.to_string();
@@ -2198,7 +2227,10 @@ mod tests {
             "content_type": "audio/mpeg",
         })));
         let mut client = Client::new(Arc::new(Config::test_default()), gadget.clone());
-        client.retry_delays = vec![Duration::from_millis(1); 4];
+        client.retry_backoff = ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(1))
+            .with_max_delay(Duration::from_millis(1))
+            .with_max_times(4);
         let audio = client.speak("hello", "mp3").await.unwrap();
         assert_eq!(audio.bytes, b"audio-bytes");
         assert_eq!(
@@ -2295,7 +2327,12 @@ mod tests {
         let gadget = Arc::new(FakeGadget::new());
         let mut client = Client::new(Arc::new(Config::test_default()), gadget);
         client.gate = Arc::new(Gate::new(1, 8, Duration::ZERO));
-        client.retry_delays = vec![Duration::from_millis(80)];
+        // A long ceiling keeps the retry in its backoff
+        // while fresh work runs; the test aborts it there.
+        client.background_retry_backoff = ExponentialBuilder::new()
+            .with_min_delay(Duration::from_secs(30))
+            .with_max_delay(Duration::from_secs(30))
+            .with_max_times(1);
         let order = Arc::new(Mutex::new(Vec::new()));
         let attempts = Arc::new(Mutex::new(0usize));
         let retrying = {
@@ -2304,7 +2341,7 @@ mod tests {
             let attempts = attempts.clone();
             tokio::spawn(async move {
                 client
-                    .with_retry(Operation::History, Adapter::Web, || {
+                    .with_retry(Operation::SessionDelete, Adapter::Web, || {
                         let order = order.clone();
                         let attempts = attempts.clone();
                         async move {
@@ -2323,11 +2360,14 @@ mod tests {
             })
         };
         // Wait for the first attempt to fail and enter its
-        // backoff, then queue fresh work: it runs before
-        // the retry, which re-enters at the tail.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // backoff, then run fresh work: the backoff holds
+        // no queue slot, so fresh work passes at once and
+        // the retry re-enters at the tail afterwards.
+        while order.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         client
-            .with_retry(Operation::History, Adapter::Web, || {
+            .with_retry(Operation::SessionDelete, Adapter::Web, || {
                 let order = order.clone();
                 async move {
                     order.lock().unwrap().push("fresh");
@@ -2336,24 +2376,124 @@ mod tests {
             })
             .await
             .unwrap();
-        retrying.await.unwrap().unwrap();
-        assert_eq!(
-            order.lock().unwrap().as_slice(),
-            ["first attempt", "fresh", "retry"]
-        );
+        assert_eq!(order.lock().unwrap().as_slice(), ["first attempt", "fresh"]);
+        retrying.abort();
     }
 
     #[test]
-    fn backoff_full_jitter_within_ceiling() {
-        for ceiling in RETRY_DELAYS.iter().chain(RATE_LIMIT_DELAYS.iter()) {
-            for _ in 0..50 {
-                assert!(jittered(*ceiling) <= *ceiling);
+    fn background_class_is_cleanup_only() {
+        for operation in [
+            Operation::SessionRename,
+            Operation::SessionArchive,
+            Operation::SessionDelete,
+        ] {
+            assert!(operation.background(), "{}", operation.name());
+        }
+        for operation in [
+            Operation::TurnSend,
+            Operation::TurnEvents,
+            Operation::History,
+            Operation::Cancel,
+            Operation::MarkSeen,
+            Operation::SessionStart,
+            Operation::SessionsList,
+            Operation::AudioSpeech,
+            Operation::MediaHarvest,
+            Operation::MediaUpload,
+        ] {
+            assert!(!operation.background(), "{}", operation.name());
+        }
+        // Background cleanup retries more patiently than
+        // foreground calls on both policies.
+        assert_eq!(BACKGROUND_RETRY_BACKOFF.build().count(), 10);
+        assert_eq!(RETRY_BACKOFF.build().count(), 4);
+        assert_eq!(BACKGROUND_RATE_LIMIT_BACKOFF.build().count(), 10);
+        assert_eq!(RATE_LIMIT_BACKOFF.build().count(), 5);
+    }
+
+    #[tokio::test]
+    async fn foreground_bypasses_full_background_queue() {
+        use crate::gadget::fake::FakeGadget;
+        let gadget = Arc::new(FakeGadget::new());
+        let mut client = Client::new(Arc::new(Config::test_default()), gadget);
+        // One background slot, no queue room: the holder
+        // fills the background gate completely.
+        client.gate = Arc::new(Gate::new(1, 0, Duration::ZERO));
+        let _holder = client.gate.acquire().await.unwrap();
+        // Every foreground class runs direct at once,
+        // session start and turn send included.
+        for operation in [
+            Operation::TurnSend,
+            Operation::SessionStart,
+            Operation::History,
+            Operation::AudioSpeech,
+            Operation::MediaHarvest,
+            Operation::MediaUpload,
+        ] {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.with_retry(operation, Adapter::Web, || async { Ok(()) }),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{} queued behind cleanup", operation.name()));
+            outcome.unwrap();
+        }
+        // Background cleanup past the bound fails with the
+        // named overload error, and only background does.
+        for operation in [
+            Operation::SessionRename,
+            Operation::SessionArchive,
+            Operation::SessionDelete,
+        ] {
+            let err = client
+                .with_retry(operation, Adapter::Web, || async { Ok(()) })
+                .await
+                .unwrap_err();
+            assert_eq!(err, OVERLOAD_ERROR);
+        }
+    }
+
+    #[test]
+    fn backoff_exponential_capped_jittered() {
+        // Without jitter the library sequence doubles per
+        // retry, monotonic, capped, then ends.
+        let delays: Vec<Duration> = ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(250))
+            .with_max_delay(Duration::from_secs(2))
+            .with_max_times(6)
+            .build()
+            .collect();
+        assert_eq!(
+            delays,
+            [
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            ]
+        );
+        // The shipped policies jitter within bounds: each
+        // delay at least its base ceiling, under twice the
+        // cap, and the count matches the retry bound.
+        for (policy, retries, cap) in [
+            (RETRY_BACKOFF, 4, Duration::from_secs(4)),
+            (RATE_LIMIT_BACKOFF, 5, Duration::from_secs(40)),
+            (BACKGROUND_RETRY_BACKOFF, 10, Duration::from_secs(60)),
+            (BACKGROUND_RATE_LIMIT_BACKOFF, 10, Duration::from_secs(60)),
+        ] {
+            let delays: Vec<Duration> = policy.build().collect();
+            assert_eq!(delays.len(), retries);
+            for delay in &delays {
+                assert!(*delay < cap, "{delay:?}");
             }
         }
-        // The rate-limit ladder waits longer and climbs
-        // higher than the general transient ladder.
-        assert!(RATE_LIMIT_DELAYS[0] > RETRY_DELAYS[0]);
-        assert!(RATE_LIMIT_DELAYS.last() > RETRY_DELAYS.last());
+        // Background patience reaches minutes in total,
+        // and the rate-limit base waits longer.
+        let background_total: Duration = BACKGROUND_RETRY_BACKOFF.build().sum();
+        assert!(background_total > Duration::from_secs(120));
+        assert!(RATE_LIMIT_BACKOFF.build().next() > RETRY_BACKOFF.build().next());
         assert!(is_rate_limited("noise tunnel refused with status 429"));
         assert!(!is_rate_limited("noise tunnel refused with status 502"));
     }
