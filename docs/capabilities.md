@@ -405,12 +405,17 @@ to:
 
 A volatile session title carries the prefix
 `limen-volatile-`, the model name, and a short random
-suffix. If the shim dies between creation and close, the
-session stays active as an orphan. A sweep runs shortly
-after startup and then hourly: it removes active sessions
-under the volatile prefix whose last update is older than
-one hour, with the global close strategy, and logs each
-removal. Without a web credential no sweep runs.
+suffix. The close at the end of the request retries a
+transient tunnel failure (429, 502, transport) in the
+background with bounded backoff, so the response never
+waits on the retries. If the shim dies between creation
+and close, the session stays active as an orphan. A sweep
+runs shortly after startup and then hourly: it removes
+active sessions under the volatile prefix whose last
+update is older than one hour, with the purge strategy of
+the model the title names (the global default when the
+model is unknown), and logs each removal. Without a web
+credential no sweep runs.
 
 Streaming, tool calls, and image input work on every
 declared model. A volatile turn sends the full request
