@@ -19,7 +19,9 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use serde_json::Value;
+use std::convert::Infallible;
 
 /// The path prefix a generated media reference carries,
 /// after the `sandbox://` scheme is stripped.
@@ -107,97 +109,132 @@ impl MultipartField {
     }
 }
 
+/// One named multipart failure: the message, the
+/// offending parameter, and the stable error code the
+/// endpoint answers with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartError {
+    pub message: String,
+    pub param: &'static str,
+    pub code: &'static str,
+}
+
+impl MultipartError {
+    /// One malformed-form failure on the image
+    /// parameter, the shape every parse failure takes.
+    fn invalid(message: &str) -> Self {
+        MultipartError {
+            message: message.to_string(),
+            param: "image",
+            code: "invalid_multipart",
+        }
+    }
+}
+
 /// Parse one multipart form body under its content
 /// type. The boundary comes from the content type; a
 /// missing boundary, a part without a name, or a body
 /// that never closes is a named error, never a partial
-/// form read as success.
-pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<MultipartField>, String> {
-    let boundary = content_type
-        .split(';')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix("boundary="))
-        .map(|value| value.trim_matches('"'))
-        .filter(|value| !value.is_empty() && value.len() <= 200)
-        .ok_or_else(|| "multipart boundary is missing".to_string())?;
-    let delimiter = format!("--{boundary}").into_bytes();
+/// form read as success. The whole body and each file
+/// field carry a size bound, so an oversized file is
+/// the named size error and never a truncated field
+/// read as success. Text and unknown fields carry no
+/// per-field bound: the whole-body bound caps them,
+/// and the endpoint validates or ignores them.
+pub async fn parse_multipart(
+    content_type: &str,
+    body: Bytes,
+    max_file_bytes: usize,
+    max_body_bytes: usize,
+) -> Result<Vec<MultipartField>, MultipartError> {
+    let boundary = multer::parse_boundary(content_type)
+        .ok()
+        .filter(|boundary| !boundary.is_empty() && boundary.len() <= 200)
+        .ok_or_else(|| MultipartError::invalid("multipart boundary is missing"))?;
+    let constraints = multer::Constraints::new().size_limit(
+        multer::SizeLimit::new()
+            .whole_stream(max_body_bytes as u64)
+            .for_field("image", max_file_bytes as u64)
+            .for_field("image[]", max_file_bytes as u64)
+            .for_field("mask", max_file_bytes as u64),
+    );
+    let stream = futures_util::stream::once(async move { Ok::<Bytes, Infallible>(body) });
+    let mut multipart = multer::Multipart::with_constraints(stream, boundary, constraints);
     let mut fields = Vec::new();
-    let mut rest = body;
     loop {
-        let Some(start) = find_subslice(rest, &delimiter) else {
-            return Err("multipart body carries no closing boundary".to_string());
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => return Ok(fields),
+            Err(error) => {
+                return Err(map_multipart_error(error, max_file_bytes, max_body_bytes));
+            }
         };
-        rest = &rest[start + delimiter.len()..];
-        if rest.starts_with(b"--") {
-            return Ok(fields);
-        }
-        // One part: a line break, headers, a blank line,
-        // then bytes up to the next delimiter line break.
-        rest = strip_line_break(rest).ok_or_else(|| "multipart part is malformed".to_string())?;
-        let header_end = find_subslice(rest, b"\r\n\r\n")
-            .map(|pos| (pos, 4))
-            .or_else(|| find_subslice(rest, b"\n\n").map(|pos| (pos, 2)))
-            .ok_or_else(|| "multipart part carries no headers".to_string())?;
-        let headers = std::str::from_utf8(&rest[..header_end.0])
-            .map_err(|_| "multipart part headers are not text".to_string())?;
-        let disposition = headers
-            .lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.trim()
-                    .eq_ignore_ascii_case("content-disposition")
-                    .then(|| value.trim())
-            })
-            .ok_or_else(|| "multipart part carries no disposition".to_string())?;
-        let name = disposition_param(disposition, "name")
-            .ok_or_else(|| "multipart part carries no name".to_string())?;
-        let filename = disposition_param(disposition, "filename");
-        rest = &rest[header_end.0 + header_end.1..];
-        let end = find_part_end(rest, &delimiter)
-            .ok_or_else(|| "multipart body carries no closing boundary".to_string())?;
+        let Some(name) = field.name().map(str::to_string) else {
+            return Err(MultipartError::invalid(
+                if field.headers().contains_key("content-disposition") {
+                    "multipart part carries no name"
+                } else {
+                    "multipart part carries no disposition"
+                },
+            ));
+        };
+        let filename = field.file_name().map(str::to_string);
+        let data = field
+            .bytes()
+            .await
+            .map_err(|error| map_multipart_error(error, max_file_bytes, max_body_bytes))?
+            .to_vec();
         fields.push(MultipartField {
             name,
             filename,
-            data: rest[..end].to_vec(),
+            data,
         });
-        rest = &rest[end..];
     }
 }
 
-/// One quoted parameter of a content disposition value.
-fn disposition_param(disposition: &str, key: &str) -> Option<String> {
-    disposition.split(';').map(str::trim).find_map(|part| {
-        let (name, value) = part.split_once('=')?;
-        (name.trim() == key).then(|| value.trim().trim_matches('"').to_string())
-    })
-}
-
-fn strip_line_break(bytes: &[u8]) -> Option<&[u8]> {
-    bytes
-        .strip_prefix(b"\r\n")
-        .or_else(|| bytes.strip_prefix(b"\n"))
-}
-
-/// The offset where one part's bytes end: the line
-/// break that introduces the next delimiter.
-fn find_part_end(bytes: &[u8], delimiter: &[u8]) -> Option<usize> {
-    let mut from = 0;
-    loop {
-        let pos = find_subslice(&bytes[from..], delimiter)? + from;
-        if pos >= 2 && &bytes[pos - 2..pos] == b"\r\n" {
-            return Some(pos - 2);
+/// Map one parser failure to the named error the
+/// endpoint has always answered: size failures keep
+/// their parameter and code, and every malformed shape
+/// is the invalid-multipart error with its message.
+fn map_multipart_error(
+    error: multer::Error,
+    max_file_bytes: usize,
+    max_body_bytes: usize,
+) -> MultipartError {
+    match error {
+        multer::Error::FieldSizeExceeded { field_name, .. } => {
+            let param = if field_name.as_deref() == Some("mask") {
+                "mask"
+            } else {
+                "image"
+            };
+            MultipartError {
+                message: format!("{param} file exceeds {max_file_bytes} bytes"),
+                param,
+                code: "image_too_large",
+            }
         }
-        if pos >= 1 && bytes[pos - 1] == b'\n' {
-            return Some(pos - 1);
+        multer::Error::StreamSizeExceeded { .. } => MultipartError {
+            message: format!("request body exceeds {max_body_bytes} bytes"),
+            param: "image",
+            code: "body_too_large",
+        },
+        multer::Error::IncompleteStream | multer::Error::IncompleteFieldData { .. } => {
+            MultipartError::invalid("multipart body carries no closing boundary")
         }
-        from = pos + delimiter.len();
+        multer::Error::IncompleteHeaders => {
+            MultipartError::invalid("multipart part carries no headers")
+        }
+        multer::Error::DecodeHeaderName { .. } | multer::Error::DecodeHeaderValue { .. } => {
+            MultipartError::invalid("multipart part headers are not text")
+        }
+        multer::Error::NoMultipart
+        | multer::Error::NoBoundary
+        | multer::Error::DecodeContentType(_) => {
+            MultipartError::invalid("multipart boundary is missing")
+        }
+        _ => MultipartError::invalid("multipart part is malformed"),
     }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 /// The staging extension of one reference image, by
@@ -535,9 +572,10 @@ mod tests {
         assert!(prompt.ends_with("merge them"), "{prompt}");
     }
 
-    #[test]
-    fn parse_multipart_fixture() {
-        let body = concat!(
+    /// One form body under the fixture boundary: a text
+    /// prompt and one `image[]` file.
+    fn fixture_form() -> Vec<u8> {
+        concat!(
             "--BOUNDARY\r\n",
             "Content-Disposition: form-data; name=\"prompt\"\r\n\r\n",
             "make it blue\r\n",
@@ -551,8 +589,23 @@ mod tests {
         .chain(b"\x89PNG\r\n\x1a\nbytes".iter())
         .chain(b"\r\n--BOUNDARY--\r\n".iter())
         .copied()
-        .collect::<Vec<u8>>();
-        let fields = parse_multipart("multipart/form-data; boundary=BOUNDARY", &body).unwrap();
+        .collect::<Vec<u8>>()
+    }
+
+    /// Parse one fixture body under generous bounds.
+    async fn parse_fixture(
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<MultipartField>, MultipartError> {
+        parse_multipart(content_type, Bytes::from(body), 1024, 8192).await
+    }
+
+    #[tokio::test]
+    async fn parse_multipart_fixture() {
+        let body = fixture_form();
+        let fields = parse_fixture("multipart/form-data; boundary=BOUNDARY", body.clone())
+            .await
+            .unwrap();
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].name, "prompt");
         assert_eq!(fields[0].text(), Some("make it blue"));
@@ -560,25 +613,141 @@ mod tests {
         assert_eq!(fields[1].name, "image[]");
         assert_eq!(fields[1].filename.as_deref(), Some("ref.png"));
         assert_eq!(fields[1].data, b"\x89PNG\r\n\x1a\nbytes");
+        // A quoted boundary parses the same form.
+        let quoted = parse_fixture("multipart/form-data; boundary=\"BOUNDARY\"", body.clone())
+            .await
+            .unwrap();
+        assert_eq!(quoted, fields);
         // Malformed shapes fail named, never partial.
         assert_eq!(
-            parse_multipart("application/json", &body).unwrap_err(),
-            "multipart boundary is missing"
+            parse_fixture("application/json", body).await.unwrap_err(),
+            MultipartError {
+                message: "multipart boundary is missing".to_string(),
+                param: "image",
+                code: "invalid_multipart",
+            }
         );
-        assert!(
-            parse_multipart(
+        assert_eq!(
+            parse_fixture(
                 "multipart/form-data; boundary=BOUNDARY",
-                b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\ny",
+                b"--BOUNDARY\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\ny".to_vec(),
             )
-            .is_err()
+            .await
+            .unwrap_err()
+            .message,
+            "multipart body carries no closing boundary"
         );
-        assert!(
-            parse_multipart(
+        assert_eq!(
+            parse_fixture(
                 "multipart/form-data; boundary=BOUNDARY",
-                b"--BOUNDARY\r\nX-Other: y\r\n\r\nz\r\n--BOUNDARY--",
+                b"--BOUNDARY\r\nX-Other: y\r\n\r\nz\r\n--BOUNDARY--".to_vec(),
             )
-            .is_err()
+            .await
+            .unwrap_err()
+            .message,
+            "multipart part carries no disposition"
         );
+        assert_eq!(
+            parse_fixture(
+                "multipart/form-data; boundary=BOUNDARY",
+                b"--BOUNDARY\r\nContent-Disposition: form-data\r\n\r\nz\r\n--BOUNDARY--".to_vec(),
+            )
+            .await
+            .unwrap_err()
+            .message,
+            "multipart part carries no name"
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_multipart_size_bounds_are_named() {
+        // One file field past its bound is the size error
+        // on its own parameter, image and mask alike.
+        for (name, param) in [("image", "image"), ("image[]", "image"), ("mask", "mask")] {
+            let body = format!(
+                "--BOUNDARY\r\nContent-Disposition: form-data; \
+                 name=\"{name}\"; filename=\"r.png\"\r\n\r\n12345\r\n--BOUNDARY--\r\n"
+            )
+            .into_bytes();
+            let error = parse_multipart(
+                "multipart/form-data; boundary=BOUNDARY",
+                Bytes::from(body),
+                4,
+                8192,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                MultipartError {
+                    message: format!("{param} file exceeds 4 bytes"),
+                    param,
+                    code: "image_too_large",
+                }
+            );
+        }
+        // A file field at its bound parses whole.
+        let body = b"--BOUNDARY\r\nContent-Disposition: form-data; \
+                     name=\"image\"; filename=\"r.png\"\r\n\r\n1234\r\n--BOUNDARY--\r\n"
+            .to_vec();
+        let fields = parse_multipart(
+            "multipart/form-data; boundary=BOUNDARY",
+            Bytes::from(body),
+            4,
+            8192,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields[0].data, b"1234");
+        // The whole body past its bound is the body error.
+        let error = parse_multipart(
+            "multipart/form-data; boundary=BOUNDARY",
+            Bytes::from(fixture_form()),
+            1024,
+            16,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            MultipartError {
+                message: "request body exceeds 16 bytes".to_string(),
+                param: "image",
+                code: "body_too_large",
+            }
+        );
+        // A text or unknown field past the file bound is
+        // not a size error: the endpoint validates text
+        // fields and ignores unknown ones, any value.
+        let body = format!(
+            "--BOUNDARY\r\nContent-Disposition: form-data; \
+             name=\"quality\"\r\n\r\n{}\r\n--BOUNDARY--\r\n",
+            "x".repeat(64)
+        )
+        .into_bytes();
+        let fields = parse_multipart(
+            "multipart/form-data; boundary=BOUNDARY",
+            Bytes::from(body),
+            4,
+            8192,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fields[0].name, "quality");
+        assert_eq!(fields[0].data.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn parse_multipart_empty_filename_is_a_file() {
+        // An empty filename still marks a file part, so a
+        // prompt sent as a file is not a text prompt.
+        let body = b"--BOUNDARY\r\nContent-Disposition: form-data; \
+                     name=\"prompt\"; filename=\"\"\r\n\r\nx\r\n--BOUNDARY--\r\n"
+            .to_vec();
+        let fields = parse_fixture("multipart/form-data; boundary=BOUNDARY", body)
+            .await
+            .unwrap();
+        assert_eq!(fields[0].filename.as_deref(), Some(""));
     }
 
     #[test]

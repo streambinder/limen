@@ -853,10 +853,17 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Ok(body) => body,
             Err(response) => return *response,
         };
-        let form = match parse_multipart(&content_type, &body) {
+        let form = match parse_multipart(
+            &content_type,
+            body,
+            MAX_IMAGE_FILE_BYTES,
+            MAX_EDIT_BODY_BYTES,
+        )
+        .await
+        {
             Ok(form) => form,
             Err(err) => {
-                return invalid_request(&err, "image", "invalid_multipart");
+                return invalid_request(&err.message, err.param, err.code);
             }
         };
         let text_field = |name: &str| {
@@ -3630,6 +3637,12 @@ mod tests {
             ("n", None, b"2"),
             ("size", None, b"1024x1024"),
             ("quality", None, b"high"),
+            ("background", None, b"opaque"),
+            ("output_format", None, b"png"),
+            ("input_fidelity", None, b"high"),
+            ("moderation", None, b"auto"),
+            ("user", None, b"someone"),
+            ("response_format", None, b"b64_json"),
             ("image", Some("ref.png"), PNG_BYTES),
             ("mask", Some("mask.png"), PNG_BYTES),
         ]);
@@ -3762,6 +3775,10 @@ mod tests {
 
     #[tokio::test]
     async fn post_image_edits_field_and_file_errors_are_named_400() {
+        // One file past the file bound, magic intact.
+        let mut oversized = PNG_BYTES.to_vec();
+        oversized.resize(MAX_IMAGE_FILE_BYTES + 1, 0);
+        let long_prompt = vec![b'x'; MAX_IMAGE_PROMPT_CHARS + 1];
         let cases: Vec<(Vec<u8>, &str, &str)> = vec![
             (
                 multipart_body(&[("image", Some("r.png"), PNG_BYTES)]),
@@ -3819,6 +3836,71 @@ mod tests {
                 ]),
                 "invalid_image",
                 "image",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                    ("mask", Some("a.png"), PNG_BYTES),
+                    ("mask", Some("b.png"), PNG_BYTES),
+                ]),
+                "invalid_mask",
+                "mask",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("n", None, b"5"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                ]),
+                "invalid_n",
+                "n",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, &long_prompt),
+                    ("image", Some("r.png"), PNG_BYTES),
+                ]),
+                "prompt_too_long",
+                "prompt",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", Some("p.txt"), b"x"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                ]),
+                "invalid_prompt",
+                "prompt",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"\xff\xfe"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                ]),
+                "invalid_prompt",
+                "prompt",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("image[]", Some("r.txt"), b"plain text"),
+                ]),
+                "invalid_image",
+                "image",
+            ),
+            (
+                multipart_body(&[("prompt", None, b"x"), ("image", Some("r.png"), &oversized)]),
+                "image_too_large",
+                "image",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                    ("mask", Some("m.png"), &oversized),
+                ]),
+                "image_too_large",
+                "mask",
             ),
         ];
         for (body, code, param) in cases {
