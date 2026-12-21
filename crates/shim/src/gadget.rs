@@ -381,6 +381,9 @@ pub mod fake {
         /// test can prove the abort ends it promptly.
         pub ask_sleep: Mutex<Duration>,
         pub listen_items: Mutex<VecDeque<Result<SocketItem, GadgetError>>>,
+        /// Per-listen scripts: each listen pops one script
+        /// when non-empty, for pre-first-byte retry tests.
+        pub listen_scripts: Mutex<VecDeque<Vec<Result<SocketItem, GadgetError>>>>,
         pub listen_calls: Mutex<Vec<Option<String>>>,
         pub listen_sets_ready: bool,
         /// Hold the listen stream open after the scripted items:
@@ -403,6 +406,7 @@ pub mod fake {
                 ask_calls: Mutex::new(Vec::new()),
                 ask_sleep: Mutex::new(Duration::ZERO),
                 listen_items: Mutex::new(VecDeque::new()),
+                listen_scripts: Mutex::new(VecDeque::new()),
                 listen_calls: Mutex::new(Vec::new()),
                 listen_sets_ready: true,
                 listen_hold: false,
@@ -419,6 +423,14 @@ pub mod fake {
 
         pub fn with_listen_items(mut self, items: Vec<Result<SocketItem, GadgetError>>) -> Self {
             self.listen_items = Mutex::new(items.into());
+            self
+        }
+
+        pub fn with_listen_scripts(
+            mut self,
+            scripts: Vec<Vec<Result<SocketItem, GadgetError>>>,
+        ) -> Self {
+            self.listen_scripts = Mutex::new(scripts.into());
             self
         }
 
@@ -475,7 +487,10 @@ pub mod fake {
                 .unwrap()
                 .push(session_id.map(str::to_string));
             let (tx, rx) = mpsc::unbounded_channel();
-            let items: Vec<_> = self.listen_items.lock().unwrap().drain(..).collect();
+            let items: Vec<_> = match self.listen_scripts.lock().unwrap().pop_front() {
+                Some(script) => script,
+                None => self.listen_items.lock().unwrap().drain(..).collect(),
+            };
             let sets_ready = self.listen_sets_ready;
             let hold = self.listen_hold;
             tokio::spawn(async move {

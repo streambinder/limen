@@ -2360,7 +2360,9 @@ mod tests {
         gadget: Arc<G>,
         replies: Arc<R>,
     ) -> TestServer<G, R> {
-        serve_shim(Shim::new(config, gadget, replies)).await
+        let mut shim = Shim::new(config, gadget, replies);
+        shim.client.retry_delays = vec![Duration::from_millis(10); 4];
+        serve_shim(shim).await
     }
 
     async fn serve_shim<G: Gadget + 'static, R: ReplyWait + 'static>(
@@ -2381,6 +2383,7 @@ mod tests {
         let mut shim = Shim::new(config, gadget, Arc::new(FakeReplyWait::new()));
         shim.client.noise_gateway_url = gateway_url.to_string();
         shim.client.mark_window = Duration::from_millis(300);
+        shim.client.retry_delays = vec![Duration::from_millis(10); 4];
         shim
     }
 
@@ -3297,6 +3300,8 @@ mod tests {
             2,
             "{paths:?}"
         );
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(15)).await);
+        let paths = noise_paths(&recorded);
         assert_eq!(paths.last().map(String::as_str), Some("/session/delete"));
         // The turn ran in the volatile session and carried
         // the count, the size, and the prompt.
@@ -3429,6 +3434,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&raw)
         );
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(15)).await);
         assert_eq!(
             noise_paths(&recorded).last().map(String::as_str),
             Some("/session/delete")
@@ -3841,6 +3847,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&raw)
         );
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(15)).await);
         let paths = noise_paths(&recorded);
         assert!(
             paths.iter().any(|path| path == "/session/delete"),
@@ -5830,7 +5837,15 @@ mod tests {
 
     #[tokio::test]
     async fn stream_listen_socket_failure_is_502() {
-        let gadget = Arc::new(FakeGadget::new().with_listen_items(vec![Err(io_error("down"))]));
+        // Pre-first-byte failures retry on the shared
+        // policy; script one failure per attempt.
+        let gadget = Arc::new(FakeGadget::new().with_listen_scripts(vec![
+            vec![Err(io_error("down"))],
+            vec![Err(io_error("down"))],
+            vec![Err(io_error("down"))],
+            vec![Err(io_error("down"))],
+            vec![Err(io_error("down"))],
+        ]));
         let (status, _, raw) = completion_case(
             gadget,
             r#"{"stream": true, "listen_only": true, "model": "muse", "session_id": "sess-1"}"#,
@@ -6513,6 +6528,24 @@ mod tests {
         })
     }
 
+    /// Wait up to `timeout` for one recorded Noise path.
+    async fn wait_for_path(
+        recorded: &Arc<Mutex<Vec<RecordedNoiseRequest>>>,
+        path: &str,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if noise_paths(recorded).iter().any(|seen| seen == path) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn noise_paths(recorded: &Arc<Mutex<Vec<RecordedNoiseRequest>>>) -> Vec<String> {
         recorded
             .lock()
@@ -6547,8 +6580,9 @@ mod tests {
             json_body(&raw)["choices"][0]["message"]["content"],
             "fresh answer"
         );
-        // Start, rename, archive: the close lands before the
-        // response completes.
+        // Start, rename, archive: the close runs in the
+        // background after the response.
+        assert!(wait_for_noise(&recorded, 3, Duration::from_secs(5)).await);
         assert_eq!(
             noise_paths(&recorded),
             ["/session/start", "/session/rename", "/session/archive"]
@@ -6589,6 +6623,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+        assert!(wait_for_noise(&recorded, 3, Duration::from_secs(5)).await);
         assert_eq!(
             noise_paths(&recorded),
             ["/session/start", "/session/rename", "/session/delete"]
@@ -6617,6 +6652,7 @@ mod tests {
             json_body(&raw)["choices"][0]["message"]["content"],
             "still here"
         );
+        assert!(wait_for_noise(&recorded, 3, Duration::from_secs(5)).await);
         assert!(noise_paths(&recorded).contains(&"/session/archive".to_string()));
     }
 
@@ -6638,6 +6674,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, 502);
+        assert!(wait_for_noise(&recorded, 3, Duration::from_secs(5)).await);
         assert_eq!(
             noise_paths(&recorded),
             ["/session/start", "/session/rename", "/session/archive"]
@@ -6873,7 +6910,14 @@ mod tests {
         assert!(text.contains("[DONE]"), "{text}");
         // The close may land just after the last frame; wait
         // for the archive call to record.
-        assert!(wait_for_noise(&recorded, 4, Duration::from_secs(5)).await);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !noise_paths(&recorded)
+            .iter()
+            .any(|path| path == "/session/archive")
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let paths = noise_paths(&recorded);
         assert_eq!(paths.first().map(String::as_str), Some("/session/start"));
         assert!(paths.contains(&"/session/archive".to_string()), "{paths:?}");
@@ -6951,7 +6995,7 @@ mod tests {
         };
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "gone"}));
         let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
-        shim.client.close_retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        shim.client.retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
         let server = serve_shim(shim).await;
         let (status, _, _) = post(
             server.port,
@@ -6986,7 +7030,7 @@ mod tests {
         };
         let gadget = gadget_with_reply(json!({"ok": true, "reply": "still here"}));
         let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
-        shim.client.close_retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        shim.client.retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
         let server = serve_shim(shim).await;
         let (status, _, raw) = post(
             server.port,
@@ -7063,5 +7107,115 @@ mod tests {
                 ("/session/archive", "cccccccc-cccc-cccc-cccc-cccccccccccc"),
             ]
         );
+    }
+
+    /// A tunnel responder whose rename route answers the
+    /// scripted statuses in order, then 200.
+    fn flaky_rename_responder(rename_statuses: Vec<u16>) -> NoiseResponder {
+        let statuses = Arc::new(Mutex::new(rename_statuses));
+        Arc::new(move |_, path, _| {
+            let (status, body) = match path {
+                "/session/start" => (200, json!({"session_id": VOLATILE_ID})),
+                "/session/rename" => {
+                    let status = {
+                        let mut queue = statuses.lock().unwrap();
+                        if queue.is_empty() {
+                            200
+                        } else {
+                            queue.remove(0)
+                        }
+                    };
+                    (status, json!({"ok": true}))
+                }
+                _ => (200, json!({"ok": true, "archived": true, "deleted": true})),
+            };
+            vec![FakeFrame::Response(
+                status,
+                serde_json::to_vec(&body).unwrap(),
+                true,
+            )]
+        })
+    }
+
+    #[tokio::test]
+    async fn volatile_rename_retries_transient_failure() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(flaky_rename_responder(vec![429, 502])).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Delete))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "renamed"}));
+        let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
+        shim.client.retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        let server = serve_shim(shim).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        // Start, three rename attempts, then the delete close.
+        assert!(wait_for_noise(&recorded, 5, Duration::from_secs(5)).await);
+        assert_eq!(
+            noise_paths(&recorded),
+            [
+                "/session/start",
+                "/session/rename",
+                "/session/rename",
+                "/session/rename",
+                "/session/delete",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_removes_registry_untitled_only() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let old = now_ms - 7_200_000;
+        // The created session lists untitled, as a failed
+        // rename leaves it; an untitled session the registry
+        // never recorded sits beside it, equally old.
+        let sessions = json!({"sessions": [
+            {"session_id": VOLATILE_ID, "title": "", "archived": false,
+             "updated_at_ms": old},
+            {"session_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+             "title": "", "archived": false, "updated_at_ms": old},
+        ]});
+        let (gateway_url, recorded) = start_fake_noise(lifecycle_responder(sessions, 200)).await;
+        let config = Config {
+            models: vec![decl("guest", ModelKind::Volatile(CloseStrategy::Delete))],
+            ..config_with_web(&base)
+        };
+        let mut shim = shim_with_web_noise(config, Arc::new(FakeGadget::new()), &gateway_url);
+        shim.client.orphan_age_bound = Duration::ZERO;
+        let session_id = shim
+            .client
+            .create_volatile("guest", CloseStrategy::Delete)
+            .await
+            .unwrap();
+        assert_eq!(session_id, VOLATILE_ID);
+        shim.client.sweep_orphans().await;
+        let recorded = recorded.lock().unwrap();
+        let paths: Vec<&str> = recorded.iter().map(|r| r.path.as_str()).collect();
+        // Start, rename, list, then only the registry session
+        // closes, with its recorded delete strategy. The
+        // unknown untitled session stays untouched.
+        assert_eq!(
+            paths,
+            [
+                "/session/start",
+                "/session/rename",
+                "/api/session/list",
+                "/session/delete",
+            ]
+        );
+        assert_eq!(recorded[3].body["session_id"], VOLATILE_ID);
     }
 }

@@ -86,6 +86,32 @@ impl Operation {
         }
     }
 
+    /// The retry class of the operation: how the shared
+    /// retry policy may repeat it. Reads and idempotent
+    /// lifecycle calls retry on any transient failure. A
+    /// call whose repetition could duplicate state (turn
+    /// send, session start, chunk append) retries only on
+    /// a failure proven pre-send. Turn events retry only
+    /// before the first item, as the streaming fallback
+    /// already requires.
+    pub fn retry_class(self) -> RetryClass {
+        match self {
+            Operation::TurnSend | Operation::SessionStart | Operation::MediaUpload => {
+                RetryClass::PreSendOnly
+            }
+            Operation::TurnEvents => RetryClass::PreFirstByte,
+            Operation::History
+            | Operation::Cancel
+            | Operation::MarkSeen
+            | Operation::SessionRename
+            | Operation::SessionArchive
+            | Operation::SessionDelete
+            | Operation::SessionsList
+            | Operation::AudioSpeech
+            | Operation::MediaHarvest => RetryClass::Idempotent,
+        }
+    }
+
     /// The operation name in the credential capabilities
     /// matrix. The registry test checks the matrix lists
     /// exactly these names, with turn events split by
@@ -107,6 +133,19 @@ impl Operation {
             Operation::MediaUpload => "Media upload",
         }
     }
+}
+
+/// How the shared retry policy may repeat one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryClass {
+    /// Repetition changes nothing twice: retry every
+    /// transient failure.
+    Idempotent,
+    /// Repetition could duplicate state: retry only a
+    /// failure proven to precede delivery.
+    PreSendOnly,
+    /// A stream: retry only before the first item.
+    PreFirstByte,
 }
 
 /// One adapter candidate for one operation, with the
@@ -327,22 +366,30 @@ const SWEEP_FIRST_DELAY: Duration = Duration::from_secs(30);
 /// The orphan sweep period after the first run.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The backoff before each volatile close retry. The first
-/// close attempt runs inline; a transient tunnel failure
-/// (429, 502, transport) retries in the background on this
-/// schedule, so the response never waits on the retries and
-/// the orphan sweep stays the last resort, not the first.
-const CLOSE_RETRY_DELAYS: [Duration; 3] = [
+/// The shared retry backoff: exponential delays before
+/// each retry, jittered per attempt. Every Muse API call
+/// rides this policy through the generic client; the
+/// operation retry class decides which failures repeat.
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
     Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(15),
+    Duration::from_secs(4),
 ];
+
+/// One retry delay with jitter: the base delay scaled by
+/// a factor in [0.75, 1.25), so parallel callers do not
+/// retry in lockstep against a rate limit.
+fn jittered(delay: Duration) -> Duration {
+    let nanos = uuid::Uuid::new_v4().as_u128() % 500;
+    delay.mul_f64(0.75 + nanos as f64 / 1000.0)
+}
 
 /// Whether one close failure is transient: a rate limit, a
 /// gateway error, a timeout, or a transport failure below
 /// the lifecycle layer. A refused or malformed lifecycle
 /// answer and a missing credential never retry.
-fn close_is_transient(error: &str) -> bool {
+fn is_transient(error: &str) -> bool {
     if error == MISSING_WEB_CREDENTIAL {
         return false;
     }
@@ -359,6 +406,26 @@ fn close_is_transient(error: &str) -> bool {
     // else is a transport failure from the tunnel connect
     // or exchange.
     !error.starts_with("web ")
+}
+
+/// Whether one failure is proven pre-send: the gateway
+/// refused the call with 429 before running it, or the
+/// transport never connected. Anything else may have
+/// landed, so a duplicating call never repeats on it.
+fn is_pre_send(error: &str) -> bool {
+    error.contains("status 429")
+        || error.contains("Connection refused")
+        || error.contains("No such file or directory")
+}
+
+/// Whether the shared policy retries this failure for
+/// this operation.
+fn retryable(operation: Operation, error: &str) -> bool {
+    match operation.retry_class() {
+        RetryClass::Idempotent => is_transient(error),
+        RetryClass::PreSendOnly => is_pre_send(error),
+        RetryClass::PreFirstByte => false,
+    }
 }
 
 /// The model name one volatile title carries: the title
@@ -433,6 +500,18 @@ pub fn orphan_ids(entries: &[SessionEntry], now_ms: u64) -> Vec<String> {
         })
         .map(|entry| entry.session_id.clone())
         .collect()
+}
+
+/// One volatile session this process created and has not
+/// confirmed closed. The registry is the sweep source for
+/// sessions whose rename never landed: an untitled session
+/// carries no title prefix to discover, so only the id
+/// recorded at creation may select it. Untitled sessions
+/// absent from the registry are never swept.
+struct VolatileRecord {
+    model: String,
+    strategy: CloseStrategy,
+    created: Instant,
 }
 
 /// Per-session mark state: when the last mark sent, and
@@ -529,10 +608,13 @@ pub struct Client<G: Gadget> {
     /// One `fs.write` chunk of the media upload; tests
     /// shrink it to script multi-chunk staging.
     pub upload_chunk_bytes: usize,
-    /// The backoff before each volatile close retry; tests
-    /// shorten it.
-    pub close_retry_delays: Vec<Duration>,
+    /// The shared retry backoff; tests shorten it.
+    pub retry_delays: Vec<Duration>,
+    /// The orphan age bound for registry entries; tests
+    /// shorten it. Title discovery keeps the constant.
+    pub orphan_age_bound: Duration,
     marks: Arc<Mutex<HashMap<String, MarkWindow>>>,
+    volatiles: Arc<Mutex<HashMap<String, VolatileRecord>>>,
 }
 
 // Manual Clone: the derived one would demand G: Clone, but
@@ -552,8 +634,10 @@ impl<G: Gadget> Clone for Client<G> {
             harvest_page_bytes: self.harvest_page_bytes,
             harvest_max_image_bytes: self.harvest_max_image_bytes,
             upload_chunk_bytes: self.upload_chunk_bytes,
-            close_retry_delays: self.close_retry_delays.clone(),
+            retry_delays: self.retry_delays.clone(),
+            orphan_age_bound: self.orphan_age_bound,
             marks: self.marks.clone(),
+            volatiles: self.volatiles.clone(),
         }
     }
 }
@@ -584,8 +668,10 @@ impl<G: Gadget + 'static> Client<G> {
             harvest_page_bytes: HARVEST_PAGE_BYTES,
             harvest_max_image_bytes: HARVEST_MAX_IMAGE_BYTES,
             upload_chunk_bytes: UPLOAD_CHUNK_BYTES,
-            close_retry_delays: CLOSE_RETRY_DELAYS.to_vec(),
+            retry_delays: RETRY_DELAYS.to_vec(),
+            orphan_age_bound: ORPHAN_AGE_BOUND,
             marks: Arc::new(Mutex::new(HashMap::new())),
+            volatiles: Arc::new(Mutex::new(HashMap::new())),
         };
         // The orphan sweep runs beside the refresh loop,
         // only with a web credential: without one there is
@@ -610,6 +696,56 @@ impl<G: Gadget + 'static> Client<G> {
             .map(|client| client.with_gateway_url(&self.noise_gateway_url))
     }
 
+    /// Run one operation attempt under the shared retry
+    /// policy: exponential backoff with jitter, repeating
+    /// only the failures the operation retry class allows.
+    /// Every Muse API call goes through here or through
+    /// the streaming pre-first-byte path in `events`.
+    async fn with_retry<T, F, Fut>(
+        &self,
+        operation: Operation,
+        adapter: Adapter,
+        mut call: F,
+    ) -> Result<T, String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        let mut attempt = 1;
+        loop {
+            match call().await {
+                Ok(value) => {
+                    if attempt > 1 {
+                        log(&format!(
+                            "retry succeeded operation={} adapter={} attempt={attempt}",
+                            operation.name(),
+                            adapter.name()
+                        ));
+                    }
+                    return Ok(value);
+                }
+                Err(err) => {
+                    let Some(delay) = self.retry_delays.get(attempt - 1) else {
+                        return Err(err);
+                    };
+                    if !retryable(operation, &err) {
+                        return Err(err);
+                    }
+                    let delay = jittered(*delay);
+                    log(&format!(
+                        "retry scheduled operation={} adapter={} attempt={} delay_ms={} error={err}",
+                        operation.name(),
+                        adapter.name(),
+                        attempt + 1,
+                        delay.as_millis()
+                    ));
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     /// The turn send operation. The gadget candidate serves
     /// first; a transport failure logs and falls back to the
     /// web candidate. A rejected turn never falls back: the
@@ -624,27 +760,54 @@ impl<G: Gadget + 'static> Client<G> {
         wait_s: Option<u64>,
         image: Option<ImageInput>,
     ) -> Result<Value, String> {
+        let gadget = self.gadget.clone();
+        let ask = {
+            let prompt = prompt.clone();
+            let session_id = session_id.clone();
+            let image = image.clone();
+            move || {
+                let gadget = gadget.clone();
+                let prompt = prompt.clone();
+                let session_id = session_id.clone();
+                let image = image.clone();
+                async move {
+                    gadget
+                        .ask(prompt, session_id, wait_s, image)
+                        .await
+                        .map_err(|err| err.to_string())
+                }
+            }
+        };
         match self
-            .gadget
-            .ask(prompt.clone(), session_id.clone(), wait_s, image.clone())
+            .with_retry(Operation::TurnSend, Adapter::Gadget, ask)
             .await
         {
             Ok(reply) => Ok(reply),
             Err(err) => {
-                log_failure(Operation::TurnSend, Adapter::Gadget, &err.to_string());
+                log_failure(Operation::TurnSend, Adapter::Gadget, &err);
                 let Some(client) = self.noise_client() else {
-                    return Err(err.to_string());
+                    return Err(err);
                 };
-                let web = match wait_s {
-                    Some(_) => client
-                        .stream_turn(session_id.as_deref(), &prompt, image.as_ref())
-                        .await
-                        .map(|text| json!({"ok": true, "reply": text})),
-                    None => client
-                        .send_turn(session_id.as_deref(), &prompt, image.as_ref())
-                        .await
-                        .map(|()| json!({"ok": true})),
-                };
+                let web = self
+                    .with_retry(Operation::TurnSend, Adapter::Web, || {
+                        let client = client.clone();
+                        let prompt = prompt.clone();
+                        let session_id = session_id.clone();
+                        let image = image.clone();
+                        async move {
+                            match wait_s {
+                                Some(_) => client
+                                    .stream_turn(session_id.as_deref(), &prompt, image.as_ref())
+                                    .await
+                                    .map(|text| json!({"ok": true, "reply": text})),
+                                None => client
+                                    .send_turn(session_id.as_deref(), &prompt, image.as_ref())
+                                    .await
+                                    .map(|()| json!({"ok": true})),
+                            }
+                        }
+                    })
+                    .await;
                 match web {
                     Ok(reply) => Ok(reply),
                     Err(web_err) => {
@@ -667,26 +830,77 @@ impl<G: Gadget + 'static> Client<G> {
         ready: Option<watch::Sender<bool>>,
         stop: Option<watch::Receiver<bool>>,
     ) -> Option<mpsc::UnboundedReceiver<Result<SocketItem, String>>> {
-        match adapter {
-            Adapter::Gadget => {
-                let rx = self.gadget.listen(session_id, ready, stop);
-                let (tx, out) = mpsc::unbounded_channel();
-                tokio::spawn(async move {
-                    let mut rx = rx;
-                    while let Some(item) = rx.recv().await {
-                        let mapped = item.map_err(|err| err.to_string());
-                        if tx.send(mapped).is_err() {
-                            return;
-                        }
-                    }
-                });
-                Some(out)
-            }
-            Adapter::Web => {
-                let client = self.noise_client()?;
-                Some(client.subscribe(session_id, ready, stop))
-            }
+        if adapter == Adapter::Web && self.noise_client().is_none() {
+            return None;
         }
+        let (tx, out) = mpsc::unbounded_channel();
+        let client = self.clone();
+        let session_id = session_id.map(str::to_string);
+        tokio::spawn(async move {
+            // Pre-first-byte retry: a subscription that
+            // fails before any item repeats on the shared
+            // backoff. Once an item lands, failures pass
+            // through untouched; the stream never replays.
+            let mut attempt = 0;
+            loop {
+                let mut rx = match adapter {
+                    Adapter::Gadget => {
+                        let rx = client.gadget.listen(
+                            session_id.as_deref(),
+                            ready.clone(),
+                            stop.clone(),
+                        );
+                        let (inner_tx, inner_rx) = mpsc::unbounded_channel();
+                        tokio::spawn(async move {
+                            let mut rx = rx;
+                            while let Some(item) = rx.recv().await {
+                                if inner_tx.send(item.map_err(|err| err.to_string())).is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                        inner_rx
+                    }
+                    Adapter::Web => {
+                        let Some(noise) = client.noise_client() else {
+                            return;
+                        };
+                        noise.subscribe(session_id.as_deref(), ready.clone(), stop.clone())
+                    }
+                };
+                let mut delivered = false;
+                let mut failure = None;
+                while let Some(item) = rx.recv().await {
+                    if !delivered && item.is_err() {
+                        failure = item.err();
+                        break;
+                    }
+                    delivered = true;
+                    if tx.send(item).is_err() {
+                        return;
+                    }
+                }
+                let Some(err) = failure else { return };
+                let Some(delay) = client.retry_delays.get(attempt) else {
+                    let _ = tx.send(Err(err));
+                    return;
+                };
+                if !is_transient(&err) {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+                let delay = jittered(*delay);
+                log(&format!(
+                    "retry scheduled operation=turn_events adapter={} attempt={} delay_ms={} error={err}",
+                    adapter.name(),
+                    attempt + 2,
+                    delay.as_millis()
+                ));
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        });
+        Some(out)
     }
 
     /// The legacy combined send-and-subscribe on the gadget
@@ -724,8 +938,16 @@ impl<G: Gadget + 'static> Client<G> {
         let Some(client) = self.noise_client() else {
             return;
         };
+        let retry_client = self.clone();
         tokio::spawn(async move {
-            match client.cancel_turn(&thread_id).await {
+            let outcome = retry_client
+                .with_retry(Operation::Cancel, Adapter::Web, || {
+                    let client = client.clone();
+                    let thread_id = thread_id.clone();
+                    async move { client.cancel_turn(&thread_id).await }
+                })
+                .await;
+            match outcome {
                 Ok(true) => {}
                 Ok(false) => {
                     log_failure(Operation::Cancel, Adapter::Web, "scope denied");
@@ -795,11 +1017,21 @@ impl<G: Gadget + 'static> Client<G> {
             return;
         }
         let gadget = self.gadget.clone();
+        let retry_client = self.clone();
         tokio::spawn(async move {
-            match gadget
-                .raw(json!({"op": "mark_seen", "thread_id": thread_id}))
-                .await
-            {
+            let outcome = retry_client
+                .with_retry(Operation::MarkSeen, Adapter::Gadget, || {
+                    let gadget = gadget.clone();
+                    let thread_id = thread_id.clone();
+                    async move {
+                        gadget
+                            .raw(json!({"op": "mark_seen", "thread_id": thread_id}))
+                            .await
+                            .map_err(|err| err.to_string())
+                    }
+                })
+                .await;
+            match outcome {
                 Ok(value) if is_truthy(&value["ok"]) => {}
                 Ok(value) => {
                     // The service answers in two shapes: validation
@@ -834,14 +1066,25 @@ impl<G: Gadget + 'static> Client<G> {
     /// session starts and the model choice changes nothing.
     /// `format` is the gadget format, `mp3` or `pcm16`.
     pub async fn speak(&self, text: &str, format: &str) -> Result<SpeechAudio, String> {
+        let gadget = self.gadget.clone();
+        let (text, format) = (text.to_string(), format.to_string());
         let reply = self
-            .gadget
-            .raw(json!({"op": "speak", "text": text, "format": format}))
+            .with_retry(Operation::AudioSpeech, Adapter::Gadget, || {
+                let gadget = gadget.clone();
+                let (text, format) = (text.clone(), format.clone());
+                async move {
+                    gadget
+                        .raw(json!({"op": "speak", "text": text, "format": format}))
+                        .await
+                        .map_err(|err| err.to_string())
+                }
+            })
             .await
             .map_err(|err| {
-                log_failure(Operation::AudioSpeech, Adapter::Gadget, &err.to_string());
+                log_failure(Operation::AudioSpeech, Adapter::Gadget, &err);
                 format!("audio speech failed: {err}")
             })?;
+        let format = &format;
         decode_speech(&reply, format).inspect_err(|err| {
             log_failure(Operation::AudioSpeech, Adapter::Gadget, err);
         })
@@ -890,7 +1133,14 @@ impl<G: Gadget + 'static> Client<G> {
     ) -> Result<Vec<Vec<u8>>, String> {
         let deadline = Instant::now() + self.harvest_poll_bound;
         let refs = loop {
-            match client.history(Some(session_id)).await {
+            let history = self
+                .with_retry(Operation::History, Adapter::Web, || {
+                    let client = client.clone();
+                    let session_id = session_id.to_string();
+                    async move { client.history(Some(&session_id)).await }
+                })
+                .await;
+            match history {
                 Ok(Some(history)) => {
                     let refs: Vec<_> = media_refs(&history)
                         .into_iter()
@@ -931,8 +1181,13 @@ impl<G: Gadget + 'static> Client<G> {
     async fn harvest_one(&self, client: &NoiseClient, path: &str) -> Result<Vec<u8>, String> {
         let mut bytes: Vec<u8> = Vec::new();
         loop {
-            let page = client
-                .fs_read(path, bytes.len() as u64, self.harvest_page_bytes)
+            let offset = bytes.len() as u64;
+            let page = self
+                .with_retry(Operation::MediaHarvest, Adapter::Web, || {
+                    let client = client.clone();
+                    let path = path.to_string();
+                    async move { client.fs_read(&path, offset, self.harvest_page_bytes).await }
+                })
                 .await?;
             let page = decode_fs_page(&page)?;
             if page.bytes.is_empty() && !page.eof {
@@ -972,7 +1227,13 @@ impl<G: Gadget + 'static> Client<G> {
         );
         let outcome = self.stage_on(&client, &path, bytes).await;
         if outcome.is_err() {
-            let _ = client.fs_delete(&path).await;
+            let _ = self
+                .with_retry(Operation::MediaHarvest, Adapter::Web, || {
+                    let client = client.clone();
+                    let path = path.clone();
+                    async move { client.fs_delete(&path).await }
+                })
+                .await;
         }
         outcome.map(|()| path).inspect_err(|err| {
             log_failure(Operation::MediaUpload, Adapter::Web, err);
@@ -990,7 +1251,13 @@ impl<G: Gadget + 'static> Client<G> {
                 .collect()
         };
         for (body, chunk_len) in bodies.into_iter().zip(chunk_lens) {
-            let answer = client.fs_write(body).await?;
+            let answer = self
+                .with_retry(Operation::MediaUpload, Adapter::Web, || {
+                    let client = client.clone();
+                    let body = body.clone();
+                    async move { client.fs_write(body).await }
+                })
+                .await?;
             if let Some(reported) = answer.get("bytes_written").and_then(Value::as_u64)
                 && reported != chunk_len as u64
             {
@@ -999,7 +1266,13 @@ impl<G: Gadget + 'static> Client<G> {
                 ));
             }
         }
-        let stat = client.fs_stat(path).await?;
+        let stat = self
+            .with_retry(Operation::History, Adapter::Web, || {
+                let client = client.clone();
+                let path = path.to_string();
+                async move { client.fs_stat(&path).await }
+            })
+            .await?;
         let size = stat
             .get("size")
             .and_then(Value::as_u64)
@@ -1018,7 +1291,14 @@ impl<G: Gadget + 'static> Client<G> {
     /// replaces the answer.
     pub async fn delete_staged(&self, path: &str) {
         let outcome = match self.noise_client() {
-            Some(client) => client.fs_delete(path).await.map(|_| ()),
+            Some(client) => {
+                self.with_retry(Operation::MediaHarvest, Adapter::Web, || {
+                    let client = client.clone();
+                    let path = path.to_string();
+                    async move { client.fs_delete(&path).await.map(|_| ()) }
+                })
+                .await
+            }
             None => Err(MISSING_WEB_CREDENTIAL.to_string()),
         };
         if let Err(err) = outcome {
@@ -1042,15 +1322,17 @@ impl<G: Gadget + 'static> Client<G> {
 
     /// Run one lifecycle operation on the web adapter,
     /// logging the failure line in the registry shape.
-    async fn lifecycle_op<T, F, Fut>(&self, operation: Operation, call: F) -> Result<T, String>
+    async fn lifecycle_op<T, F, Fut>(&self, operation: Operation, mut call: F) -> Result<T, String>
     where
-        F: FnOnce(NoiseClient) -> Fut,
+        F: FnMut(NoiseClient) -> Fut,
         Fut: std::future::Future<Output = Result<T, String>>,
     {
         let client = self.lifecycle_client(operation)?;
-        call(client).await.inspect_err(|err| {
-            log_failure(operation, Adapter::Web, err);
-        })
+        self.with_retry(operation, Adapter::Web, || call(client.clone()))
+            .await
+            .inspect_err(|err| {
+                log_failure(operation, Adapter::Web, err);
+            })
     }
 
     /// The session start operation.
@@ -1064,8 +1346,9 @@ impl<G: Gadget + 'static> Client<G> {
     /// The session rename operation.
     pub async fn session_rename(&self, session_id: &str, title: &str) -> Result<(), String> {
         let (session_id, title) = (session_id.to_string(), title.to_string());
-        self.lifecycle_op(Operation::SessionRename, |client| async move {
-            client.session_rename(&session_id, &title).await
+        self.lifecycle_op(Operation::SessionRename, |client| {
+            let (session_id, title) = (session_id.clone(), title.clone());
+            async move { client.session_rename(&session_id, &title).await }
         })
         .await
     }
@@ -1073,8 +1356,9 @@ impl<G: Gadget + 'static> Client<G> {
     /// The session archive operation.
     pub async fn session_archive(&self, session_id: &str) -> Result<(), String> {
         let session_id = session_id.to_string();
-        self.lifecycle_op(Operation::SessionArchive, |client| async move {
-            client.session_archive(&session_id).await
+        self.lifecycle_op(Operation::SessionArchive, |client| {
+            let session_id = session_id.clone();
+            async move { client.session_archive(&session_id).await }
         })
         .await
     }
@@ -1082,8 +1366,9 @@ impl<G: Gadget + 'static> Client<G> {
     /// The session delete operation.
     pub async fn session_delete(&self, session_id: &str) -> Result<(), String> {
         let session_id = session_id.to_string();
-        self.lifecycle_op(Operation::SessionDelete, |client| async move {
-            client.session_delete(&session_id).await
+        self.lifecycle_op(Operation::SessionDelete, |client| {
+            let session_id = session_id.clone();
+            async move { client.session_delete(&session_id).await }
         })
         .await
     }
@@ -1121,19 +1406,48 @@ impl<G: Gadget + 'static> Client<G> {
         Ok(session_id)
     }
 
+    /// Record one volatile session at creation, before the
+    /// rename: a rename that never lands leaves an untitled
+    /// session only this registry can select for the sweep.
+    fn register_volatile(&self, session_id: &str, model_name: &str, strategy: CloseStrategy) {
+        self.volatiles.lock().unwrap().insert(
+            session_id.to_string(),
+            VolatileRecord {
+                model: model_name.to_string(),
+                strategy,
+                created: Instant::now(),
+            },
+        );
+    }
+
+    /// Drop one registry entry on a confirmed close.
+    fn forget_volatile(&self, session_id: &str) {
+        self.volatiles.lock().unwrap().remove(session_id);
+    }
+
+    /// Rename a fresh volatile session. The shared retry
+    /// policy repeats transient failures inside the
+    /// operation; the registry covers the session meanwhile,
+    /// and after a restart the title makes it discoverable.
+    async fn rename_volatile(&self, session_id: &str, title: &str) -> Result<(), String> {
+        self.session_rename(session_id, title).await
+    }
+
     /// Create the volatile session for one request: start,
-    /// then rename to the volatile title. A rename failure
-    /// closes the session with the request strategy and
-    /// fails, so every live volatile session carries the
-    /// title the sweep recognizes.
+    /// register, then rename to the volatile title with
+    /// bounded retries. A rename failure closes the session
+    /// with the request strategy and fails; the registry
+    /// entry survives until a close confirms, so an
+    /// untitled session never escapes the sweep.
     pub async fn create_volatile(
         &self,
         model_name: &str,
         strategy: CloseStrategy,
     ) -> Result<String, String> {
         let session_id = self.session_start().await?;
+        self.register_volatile(&session_id, model_name, strategy);
         let title = volatile_title(model_name);
-        if let Err(err) = self.session_rename(&session_id, &title).await {
+        if let Err(err) = self.rename_volatile(&session_id, &title).await {
             self.close_volatile(&session_id, strategy).await;
             return Err(err);
         }
@@ -1148,67 +1462,31 @@ impl<G: Gadget + 'static> Client<G> {
         }
     }
 
-    /// The close retries after the inline attempt failed
-    /// transiently: one attempt per backoff delay, each
-    /// outcome logged. Exhaustion leaves the session to
-    /// the orphan sweep.
-    async fn retry_close(&self, session_id: &str, strategy: CloseStrategy, first_error: String) {
-        let mut error = first_error;
-        for (index, delay) in self.close_retry_delays.iter().enumerate() {
-            tokio::time::sleep(*delay).await;
-            let attempt = index + 2;
-            match self.attempt_close(session_id, strategy).await {
-                Ok(()) => {
-                    log(&format!(
-                        "volatile session closed strategy={} session={session_id} attempt={attempt}",
-                        strategy.name()
-                    ));
-                    return;
-                }
-                Err(err) => {
-                    log(&format!(
-                        "volatile close retry failed strategy={} session={session_id} attempt={attempt} error={err}",
-                        strategy.name()
-                    ));
-                    if !close_is_transient(&err) {
-                        error = err;
-                        break;
-                    }
-                    error = err;
-                }
-            }
-        }
-        log(&format!(
-            "volatile close exhausted strategy={} session={session_id} error={error}; orphan sweep owns it",
-            strategy.name()
-        ));
-    }
-
-    /// Close a volatile session per strategy. The first
-    /// attempt runs inline; a transient tunnel failure
-    /// retries in the background with bounded backoff, so
-    /// the response never waits on the retries. A final
-    /// failure leaves the session to the orphan sweep; it
-    /// never fails a completed reply.
+    /// Close a volatile session per strategy on a
+    /// background task: the shared retry policy repeats
+    /// transient failures with backoff, so the response
+    /// never waits on the close. The registry entry drops
+    /// on a confirmed close; a final failure leaves the
+    /// session to the orphan sweep and never fails a
+    /// completed reply.
     pub async fn close_volatile(&self, session_id: &str, strategy: CloseStrategy) {
-        match self.attempt_close(session_id, strategy).await {
-            Ok(()) => log(&format!(
-                "volatile session closed strategy={} session={session_id}",
-                strategy.name()
-            )),
-            Err(err) if close_is_transient(&err) && !self.close_retry_delays.is_empty() => {
-                log(&format!(
-                    "volatile close retry scheduled strategy={} session={session_id} error={err}",
+        let client = self.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            match client.attempt_close(&session_id, strategy).await {
+                Ok(()) => {
+                    client.forget_volatile(&session_id);
+                    log(&format!(
+                        "volatile session closed strategy={} session={session_id}",
+                        strategy.name()
+                    ));
+                }
+                Err(err) => log(&format!(
+                    "volatile close failed strategy={} session={session_id} error={err}; orphan sweep owns it",
                     strategy.name()
-                ));
-                let client = self.clone();
-                let session_id = session_id.to_string();
-                tokio::spawn(async move {
-                    client.retry_close(&session_id, strategy, err).await;
-                });
+                )),
             }
-            Err(_) => {}
-        }
+        });
     }
 
     /// The close strategy one orphan title resolves to:
@@ -1229,14 +1507,17 @@ impl<G: Gadget + 'static> Client<G> {
             .unwrap_or(self.config.volatile_strategy)
     }
 
-    /// One orphan sweep: list sessions, remove the orphans
-    /// with the purge strategy of the model each title
-    /// names (the global default when the model is
-    /// unknown), log each removal. A transient close
-    /// failure retries inline on the close backoff: the
-    /// sweep already runs in the background. A list failure
-    /// logs through the operation and ends the sweep; the
-    /// next period retries.
+    /// One orphan sweep. Candidates come from two sources:
+    /// registry entries older than the age bound, selected
+    /// by id whatever title they carry, and title-prefix
+    /// discovery for sessions that survived a restart. An
+    /// untitled session in neither source is never touched.
+    /// Registry entries the list no longer shows active are
+    /// dropped. A transient close failure retries inline
+    /// on the close backoff: the sweep already runs in the
+    /// background. A list failure logs through the
+    /// operation and ends the sweep; the next period
+    /// retries.
     pub async fn sweep_orphans(&self) {
         let entries = match self.sessions_list().await {
             Ok(entries) => entries,
@@ -1246,7 +1527,7 @@ impl<G: Gadget + 'static> Client<G> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let orphans: Vec<(String, CloseStrategy)> = orphan_ids(&entries, now_ms)
+        let mut orphans: Vec<(String, CloseStrategy)> = orphan_ids(&entries, now_ms)
             .into_iter()
             .map(|session_id| {
                 let strategy = entries
@@ -1257,16 +1538,50 @@ impl<G: Gadget + 'static> Client<G> {
                 (session_id, strategy)
             })
             .collect();
+        let aged: Vec<(String, String, CloseStrategy)> = {
+            let registry = self.volatiles.lock().unwrap();
+            registry
+                .iter()
+                .filter(|(_, record)| record.created.elapsed() > self.orphan_age_bound)
+                .map(|(session_id, record)| {
+                    (session_id.clone(), record.model.clone(), record.strategy)
+                })
+                .collect()
+        };
+        for (session_id, model, strategy) in aged {
+            match entries.iter().find(|entry| entry.session_id == session_id) {
+                Some(entry) if !entry.archived => {
+                    if let Some(slot) = orphans.iter_mut().find(|(id, _)| *id == session_id) {
+                        slot.1 = strategy;
+                    } else {
+                        log(&format!(
+                            "orphan sweep registry candidate session={session_id} model={model} strategy={}",
+                            strategy.name()
+                        ));
+                        orphans.push((session_id, strategy));
+                    }
+                }
+                _ => {
+                    self.forget_volatile(&session_id);
+                    log(&format!(
+                        "volatile registry dropped session={session_id} model={model}; no longer active"
+                    ));
+                }
+            }
+        }
         for (session_id, strategy) in orphans {
             match self.attempt_close(&session_id, strategy).await {
-                Ok(()) => log(&format!(
-                    "orphan sweep removed session={session_id} strategy={}",
+                Ok(()) => {
+                    self.forget_volatile(&session_id);
+                    log(&format!(
+                        "orphan sweep removed session={session_id} strategy={}",
+                        strategy.name()
+                    ));
+                }
+                Err(err) => log(&format!(
+                    "orphan sweep failed session={session_id} strategy={} error={err}",
                     strategy.name()
                 )),
-                Err(err) if close_is_transient(&err) => {
-                    self.retry_close(&session_id, strategy, err).await;
-                }
-                Err(_) => {}
             }
         }
     }
@@ -1284,22 +1599,27 @@ impl<G: Gadget + 'static> Client<G> {
         });
     }
 
-    /// Send one tunnel mark on a detached task. Every failure
-    /// is logged and ignored: the mark never fails the turn.
+    /// Send one tunnel mark on a detached task, under the
+    /// shared retry policy. Every failure is logged and
+    /// ignored: the mark never fails the turn.
     fn spawn_mark(&self, thread_id: String) {
-        let client = self.noise_client();
+        let client = self.clone();
         tokio::spawn(async move {
-            match client {
-                Some(client) => {
-                    if let Err(err) = client.mark_seen(&thread_id).await {
-                        log(&format!("mark_seen failed session={thread_id} error={err}"));
-                    }
-                }
-                None => {
-                    log(&format!(
-                        "mark_seen failed session={thread_id} error=web client unavailable"
-                    ));
-                }
+            let Some(noise) = client.noise_client() else {
+                log(&format!(
+                    "mark_seen failed session={thread_id} error=web client unavailable"
+                ));
+                return;
+            };
+            let outcome = client
+                .with_retry(Operation::MarkSeen, Adapter::Web, || {
+                    let noise = noise.clone();
+                    let thread_id = thread_id.clone();
+                    async move { noise.mark_seen(&thread_id).await }
+                })
+                .await;
+            if let Err(err) = outcome {
+                log(&format!("mark_seen failed session={thread_id} error={err}"));
             }
         });
     }
@@ -1487,6 +1807,58 @@ mod tests {
     }
 
     #[test]
+    fn retry_classification_by_error() {
+        // Transient classes retry for idempotent operations.
+        for error in [
+            "web session.delete failed with status 429",
+            "noise tunnel refused with status 502",
+            "noise tunnel refused with status 503",
+            "noise tunnel refused with status 504",
+            "web session.rename timed out",
+            "Connection refused (os error 111)",
+        ] {
+            assert!(retryable(Operation::SessionDelete, error), "{error}");
+            assert!(retryable(Operation::History, error), "{error}");
+        }
+        // Permanent classes never retry and surface at once.
+        for error in [
+            "web session.delete failed with status 400",
+            "web session.delete failed with status 401",
+            "web session.delete failed with status 403",
+            "web session.delete failed with status 404",
+            "web session.delete failed with status 409",
+            "web session.delete failed with status 422",
+            "web session.delete refused: read only",
+            MISSING_WEB_CREDENTIAL,
+        ] {
+            assert!(!retryable(Operation::SessionDelete, error), "{error}");
+            assert!(!retryable(Operation::TurnSend, error), "{error}");
+        }
+        // Duplicating operations retry only proven pre-send:
+        // a 429 refusal and a connect failure repeat, a 502
+        // or a timeout may have landed and never repeats.
+        for operation in [
+            Operation::TurnSend,
+            Operation::SessionStart,
+            Operation::MediaUpload,
+        ] {
+            assert!(retryable(operation, "noise tunnel refused with status 429"));
+            assert!(retryable(operation, "Connection refused (os error 111)"));
+            assert!(!retryable(
+                operation,
+                "noise tunnel refused with status 502"
+            ));
+            assert!(!retryable(operation, "web chat.stream timed out"));
+        }
+        // Turn events retry pre-first-byte in the events
+        // path, never through the generic policy.
+        assert!(!retryable(
+            Operation::TurnEvents,
+            "noise tunnel refused with status 502"
+        ));
+    }
+
+    #[test]
     fn orphan_ids_cases() {
         let now = 10_000_000_000;
         let bound = ORPHAN_AGE_BOUND.as_millis() as u64;
@@ -1523,7 +1895,7 @@ mod tests {
             "web session.delete timed out",
             "connection reset by peer",
         ] {
-            assert!(close_is_transient(error), "{error}");
+            assert!(is_transient(error), "{error}");
         }
         for error in [
             "web session.delete failed with status 500",
@@ -1531,7 +1903,7 @@ mod tests {
             "web channel degraded: the gateway refused the tunnel",
             MISSING_WEB_CREDENTIAL,
         ] {
-            assert!(!close_is_transient(error), "{error}");
+            assert!(!is_transient(error), "{error}");
         }
     }
 
@@ -1615,19 +1987,23 @@ mod tests {
             "audio_base64": STANDARD.encode(b"audio-bytes"),
             "content_type": "audio/mpeg",
         })));
-        let client = Client::new(Arc::new(Config::test_default()), gadget.clone());
+        let mut client = Client::new(Arc::new(Config::test_default()), gadget.clone());
+        client.retry_delays = vec![Duration::from_millis(1); 4];
         let audio = client.speak("hello", "mp3").await.unwrap();
         assert_eq!(audio.bytes, b"audio-bytes");
         assert_eq!(
             gadget.raw_sent.lock().unwrap().as_slice(),
             [json!({"op": "speak", "text": "hello", "format": "mp3"})]
         );
-        // A transport failure is a named error, never empty audio.
-        gadget
-            .raw_replies
-            .lock()
-            .unwrap()
-            .push_back(Err(io_error("socket down")));
+        // A transport failure retries on the shared policy,
+        // then surfaces named, never empty audio.
+        for _ in 0..5 {
+            gadget
+                .raw_replies
+                .lock()
+                .unwrap()
+                .push_back(Err(io_error("socket down")));
+        }
         let err = client.speak("hello", "mp3").await.unwrap_err();
         assert!(err.starts_with("audio speech failed: "), "{err}");
     }
