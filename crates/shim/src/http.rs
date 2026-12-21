@@ -19,6 +19,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -69,18 +70,6 @@ const MAX_EDIT_BODY_BYTES: usize = 52 * 1024 * 1024;
 pub type Body = BoxBody<Bytes, Infallible>;
 pub type HttpResponse = Response<Body>;
 
-/// Constant-time byte comparison, like `secrets.compare_digest`.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 /// The outcome of the key check: open when no keys are
 /// configured, allowed with the matched key's scope, or denied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +95,7 @@ pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcom
     };
     match api_keys
         .iter()
-        .find(|key| constant_time_eq(token.as_bytes(), key.key.as_bytes()))
+        .find(|key| bool::from(token.as_bytes().ct_eq(key.key.as_bytes())))
     {
         Some(matched) => AuthOutcome::Allowed(matched.scope.clone()),
         None => AuthOutcome::Denied,

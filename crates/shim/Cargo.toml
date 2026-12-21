@@ -25,3 +25,5 @@ snow = "0.10.3"
 prost = "0.14.6"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 backon = { version = "1", default-features = false, features = ["std"] }
+subtle = "2"
+percent-encoding = "2"
