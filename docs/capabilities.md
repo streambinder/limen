@@ -105,6 +105,7 @@ form serves. **Unavailable** means no candidate serves.
 | Volatile models              | Unavailable: explicit missing-credential error, no session starts                  | Supported: start and rename per request, archive or delete at close, sweep   | Supported: web owns the lifecycle, gadget stays first for turn send                 |
 | Identity and model discovery | Supported: identity query names the default model, declared models add to the list | Fallback: no identity query and no discovered default, declared models serve | Supported: gadget identity names the default model, declared models add to the list |
 | Audio speech                 | Supported: voice speak route, configured Muse voice                                | Unavailable: no speech candidate                                             | Supported: gadget voice speak route                                                 |
+| Media harvest                | Unavailable: no harvest candidate                                                  | Supported: history media references, `fs.read` paging over the tunnel        | Supported: web history references and `fs.read` paging                              |
 
 A deployment with one credential keeps each operation in the form
 its column states. Both credentials give the strongest candidate
@@ -263,6 +264,54 @@ models all serve identically, and no turn lands in any
 conversation. Speech rides the gadget credential only; a
 web credential alone cannot serve it. See
 [Routing](#routing).
+
+## Image generation
+
+`POST /v1/images/generations` generates images and
+answers them inline. The body takes the OpenAI shape:
+`model`, `prompt`, `n`, `size`, and `response_format`.
+Auth and model resolution match completions exactly,
+the omitted-model precedence included: a key scoped to
+one model needs no model field, and a model outside
+the key scope is refused.
+
+```bash
+curl https://<host>/v1/images/generations \
+  -H "Authorization: Bearer <key>" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "a red bicycle on a white background"}'
+```
+
+The answer is `{"created": ..., "data": [{"b64_json":
+...}]}`. `b64_json` is the only response format, and
+the default when `response_format` is omitted. An
+explicit `url`, and every other format value, is a
+named 400: no retention store stands behind this
+surface, so there is no URL to hand out. The returned
+bytes are in the backend image format; decode the
+base64 and read the format from the bytes.
+
+`prompt` is required, non-empty, and at most 4000
+characters. `n` defaults to 1 and accepts 1 to 4. `n`
+and `size` are conveyed to the Muse in the generation
+prompt as requests: the answer carries the images
+actually generated, at most `n`, and the result size
+is not guaranteed. `quality`, `style`, `background`,
+`output_format`, `moderation`, and `user` are accepted
+and ignored, any value.
+
+Generation always runs in a fresh volatile session,
+whatever channel the model binds to, and the session
+is deleted after the images are harvested. The bound
+session of a session or title model never sees a
+generation turn. A declared model prompt, when
+configured, precedes the generation instruction.
+
+Image generation needs the web credential: the session
+lifecycle and the media harvest ride the web adapter.
+Without a web credential the request fails with an
+explicit missing-credential error and no turn is sent.
+See [Routing](#routing).
 
 ## Models
 

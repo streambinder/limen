@@ -1432,6 +1432,21 @@ impl NoiseClient {
             })
             .collect())
     }
+
+    /// Read one page of a generated media file through
+    /// `fs.read`: the harvest route of the web adapter.
+    /// The body shape is the proven probe shape (cycle
+    /// 011): `{path, offset, len}` in, `data_base64` and
+    /// `eof` out. The gadget credential cannot run it.
+    pub async fn fs_read(&self, path: &str, offset: u64, len: u64) -> Result<Value, String> {
+        self.lifecycle(
+            "fs.read",
+            "POST",
+            "/fs/read",
+            Some(json!({"path": path, "offset": offset, "len": len})),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
