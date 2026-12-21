@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, watch};
 use crate::config::{CloseStrategy, Config, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::ImageInput;
+use crate::images::{decode_fs_page, media_refs};
 use crate::json::is_truthy;
 use crate::noise::{GATEWAY_NOISE_URL, NoiseClient, SessionEntry};
 use crate::webcred::WebChannel;
@@ -61,6 +62,7 @@ pub enum Operation {
     SessionDelete,
     SessionsList,
     AudioSpeech,
+    MediaHarvest,
 }
 
 impl Operation {
@@ -78,6 +80,7 @@ impl Operation {
             Operation::SessionDelete => "session_delete",
             Operation::SessionsList => "sessions_list",
             Operation::AudioSpeech => "audio_speech",
+            Operation::MediaHarvest => "media_harvest",
         }
     }
 
@@ -98,6 +101,7 @@ impl Operation {
             Operation::SessionDelete => "Session delete",
             Operation::SessionsList => "Session list",
             Operation::AudioSpeech => "Audio speech",
+            Operation::MediaHarvest => "Media harvest",
         }
     }
 }
@@ -161,6 +165,10 @@ const SESSIONS_LIST: &[Candidate] = &[candidate(Adapter::Web, "sessions.list ove
 const AUDIO_SPEECH: &[Candidate] = &[candidate(
     Adapter::Gadget,
     "voice speak route, configured Muse voice",
+)];
+const MEDIA_HARVEST: &[Candidate] = &[candidate(
+    Adapter::Web,
+    "history media references, fs.read paging over the tunnel",
 )];
 
 /// The operation registry. Turn events declares its order
@@ -227,6 +235,11 @@ pub const REGISTRY: &[OperationSpec] = &[
         candidates: AUDIO_SPEECH,
         degradation: "no candidate: speech fails explicitly",
     },
+    OperationSpec {
+        operation: Operation::MediaHarvest,
+        candidates: MEDIA_HARVEST,
+        degradation: "no candidate: image generation fails explicitly",
+    },
 ];
 
 /// The ordered candidates for one operation. `main` selects
@@ -251,6 +264,7 @@ pub fn candidates(operation: Operation, main: bool) -> &'static [Candidate] {
         Operation::SessionDelete => SESSION_DELETE,
         Operation::SessionsList => SESSIONS_LIST,
         Operation::AudioSpeech => AUDIO_SPEECH,
+        Operation::MediaHarvest => MEDIA_HARVEST,
     }
 }
 
@@ -299,6 +313,21 @@ const SWEEP_FIRST_DELAY: Duration = Duration::from_secs(30);
 
 /// The orphan sweep period after the first run.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// How long the media harvest polls session history for
+/// a generated media reference past the finished turn:
+/// the presentation event may land after the reply text.
+const HARVEST_POLL_BOUND: Duration = Duration::from_secs(30);
+
+/// How often the media harvest re-reads session history.
+const HARVEST_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// One `fs.read` page of the media harvest.
+const HARVEST_PAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The largest single image the media harvest collects.
+/// Past it the harvest fails named, never truncated.
+const HARVEST_MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The volatile title for one request: the prefix, the
 /// model name, and a short random suffix.
@@ -421,6 +450,18 @@ pub struct Client<G: Gadget> {
     pub sweep_first_delay: Duration,
     /// The orphan sweep period; tests shorten it.
     pub sweep_interval: Duration,
+    /// The media harvest history poll bound; tests
+    /// shorten it.
+    pub harvest_poll_bound: Duration,
+    /// The media harvest history poll interval; tests
+    /// shorten it.
+    pub harvest_poll_interval: Duration,
+    /// One `fs.read` page of the media harvest; tests
+    /// shrink it to script multi-page reads.
+    pub harvest_page_bytes: u64,
+    /// The largest image the media harvest collects;
+    /// tests shrink it to script the bound.
+    pub harvest_max_image_bytes: usize,
     marks: Arc<Mutex<HashMap<String, MarkWindow>>>,
 }
 
@@ -436,6 +477,10 @@ impl<G: Gadget> Clone for Client<G> {
             mark_window: self.mark_window,
             sweep_first_delay: self.sweep_first_delay,
             sweep_interval: self.sweep_interval,
+            harvest_poll_bound: self.harvest_poll_bound,
+            harvest_poll_interval: self.harvest_poll_interval,
+            harvest_page_bytes: self.harvest_page_bytes,
+            harvest_max_image_bytes: self.harvest_max_image_bytes,
             marks: self.marks.clone(),
         }
     }
@@ -462,6 +507,10 @@ impl<G: Gadget + 'static> Client<G> {
             mark_window: MARK_WINDOW,
             sweep_first_delay: SWEEP_FIRST_DELAY,
             sweep_interval: SWEEP_INTERVAL,
+            harvest_poll_bound: HARVEST_POLL_BOUND,
+            harvest_poll_interval: HARVEST_POLL_INTERVAL,
+            harvest_page_bytes: HARVEST_PAGE_BYTES,
+            harvest_max_image_bytes: HARVEST_MAX_IMAGE_BYTES,
             marks: Arc::new(Mutex::new(HashMap::new())),
         };
         // The orphan sweep runs beside the refresh loop,
@@ -724,6 +773,97 @@ impl<G: Gadget + 'static> Client<G> {
         })
     }
 
+    /// The media harvest operation. The web adapter is
+    /// the only candidate: the history reference and the
+    /// `fs.read` route both ride the tunnel, and the
+    /// gadget credential cannot run either. Polls the
+    /// session history until a media reference appears or
+    /// the poll bound passes, then pages `fs.read` per
+    /// reference, at most `limit` images. Every failure
+    /// is named; an empty harvest is an error, never an
+    /// empty success.
+    pub async fn harvest_images(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let client = self.lifecycle_client(Operation::MediaHarvest)?;
+        let outcome = self.harvest_on(&client, session_id, limit).await;
+        outcome.inspect_err(|err| {
+            log_failure(Operation::MediaHarvest, Adapter::Web, err);
+        })
+    }
+
+    async fn harvest_on(
+        &self,
+        client: &NoiseClient,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let deadline = Instant::now() + self.harvest_poll_bound;
+        let refs = loop {
+            match client.history(Some(session_id)).await {
+                Ok(Some(history)) => {
+                    let refs = media_refs(&history);
+                    if !refs.is_empty() {
+                        break refs;
+                    }
+                }
+                Ok(None) => {
+                    return Err(
+                        "web channel degraded: chat.history denied (status 401 or 403); \
+                        the web token may be expired or lack scope"
+                            .to_string(),
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "image generation produced no image within {}s",
+                    self.harvest_poll_bound.as_secs()
+                ));
+            }
+            tokio::time::sleep(self.harvest_poll_interval).await;
+        };
+        let mut images = Vec::new();
+        for media in refs.into_iter().take(limit) {
+            images.push(self.harvest_one(client, &media.path).await?);
+        }
+        Ok(images)
+    }
+
+    /// Page one media reference through `fs.read` until
+    /// `eof`, bounded per image. A page that makes no
+    /// progress before `eof` fails named instead of
+    /// looping.
+    async fn harvest_one(&self, client: &NoiseClient, path: &str) -> Result<Vec<u8>, String> {
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let page = client
+                .fs_read(path, bytes.len() as u64, self.harvest_page_bytes)
+                .await?;
+            let page = decode_fs_page(&page)?;
+            if page.bytes.is_empty() && !page.eof {
+                return Err("media harvest page made no progress".to_string());
+            }
+            bytes.extend_from_slice(&page.bytes);
+            if bytes.len() > self.harvest_max_image_bytes {
+                return Err(format!(
+                    "generated image exceeds {} bytes",
+                    self.harvest_max_image_bytes
+                ));
+            }
+            if page.eof {
+                break;
+            }
+        }
+        if bytes.is_empty() {
+            return Err("media harvest returned no image bytes".to_string());
+        }
+        Ok(bytes)
+    }
+
     /// The web adapter client for a lifecycle operation, or
     /// the explicit missing-credential error, logged in the
     /// registry shape. Lifecycle operations declare the web
@@ -961,6 +1101,7 @@ mod tests {
             assert_eq!(adapters(operation, false), [Adapter::Web]);
         }
         assert_eq!(adapters(Operation::AudioSpeech, false), [Adapter::Gadget]);
+        assert_eq!(adapters(Operation::MediaHarvest, false), [Adapter::Web]);
     }
 
     #[test]
@@ -985,6 +1126,7 @@ mod tests {
             Operation::SessionDelete,
             Operation::SessionsList,
             Operation::AudioSpeech,
+            Operation::MediaHarvest,
         ] {
             assert!(operations.contains(&operation), "{}", operation.name());
         }
@@ -1038,6 +1180,7 @@ mod tests {
             Operation::SessionDelete,
             Operation::SessionsList,
             Operation::AudioSpeech,
+            Operation::MediaHarvest,
         ]
         .iter()
         .map(|operation| operation.doc_name())

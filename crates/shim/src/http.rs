@@ -26,6 +26,7 @@ use crate::client::{Adapter, Client, Operation, candidates, log_failure};
 use crate::config::{ApiKey, CloseStrategy, Config, MAX_WAIT_S, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::{ImageInput, extract_image};
+use crate::images::generation_prompt;
 use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, reachable_names, resolve_session_source, select_omitted_model};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
@@ -45,6 +46,13 @@ const STREAM_DRAIN_SLACK: Duration = Duration::from_secs(5);
 /// The speech input bound, in characters: the OpenAI
 /// speech limit, enforced before the service sees text.
 const MAX_SPEECH_INPUT_CHARS: usize = 4096;
+
+/// The image prompt bound, in characters, enforced
+/// before the service sees text.
+const MAX_IMAGE_PROMPT_CHARS: usize = 4000;
+
+/// The largest image count one request may ask for.
+const MAX_IMAGE_COUNT: u64 = 4;
 
 /// The response body type: JSON bodies and SSE streams alike.
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -483,6 +491,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Method::POST => match target.as_str() {
                 "/v1/chat/completions" => self.post_completions(req).await,
                 "/v1/audio/speech" => self.post_speech(req).await,
+                "/v1/images/generations" => self.post_images(req).await,
                 _ => not_found(),
             },
             _ => unsupported_method(),
@@ -637,6 +646,188 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     .header(header::CONTENT_TYPE, audio.content_type)
                     .body(Full::new(Bytes::from(audio.bytes)).boxed())
                     .unwrap()
+            }
+            Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": err}})),
+        }
+    }
+
+    /// The images generations endpoint: OpenAI shape in,
+    /// a `data` array of `b64_json` images out. Auth and
+    /// model resolution match completions exactly.
+    /// Generation always runs in a fresh volatile session,
+    /// deleted after the harvest, whatever channel the
+    /// model binds to: the bound session never sees a
+    /// generation turn. `n` and `size` are conveyed in
+    /// the prompt as requests, not guarantees. `url` is a
+    /// named 400: no retention store stands behind this
+    /// surface. `quality`, `style`, `background`,
+    /// `output_format`, `moderation`, and `user` are
+    /// accepted and ignored.
+    async fn post_images(&self, req: Request<Incoming>) -> HttpResponse {
+        let started = Instant::now();
+        let scope = match self.auth_scope(&req) {
+            Ok(scope) => scope,
+            Err(response) => return *response,
+        };
+        let body = match read_json_object(req).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        let body = &body;
+        let prompt = match body.get("prompt").and_then(Value::as_str) {
+            Some(prompt) if !prompt.trim().is_empty() => prompt,
+            _ => {
+                return invalid_request(
+                    "prompt must be a non-empty string",
+                    "prompt",
+                    "invalid_prompt",
+                );
+            }
+        };
+        if prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+            return invalid_request(
+                &format!("prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"),
+                "prompt",
+                "prompt_too_long",
+            );
+        }
+        let count = match body.get("n") {
+            None | Some(Value::Null) => 1,
+            Some(value) => match value.as_u64() {
+                Some(count) if (1..=MAX_IMAGE_COUNT).contains(&count) => count,
+                _ => {
+                    return invalid_request(
+                        &format!("n must be an integer between 1 and {MAX_IMAGE_COUNT}"),
+                        "n",
+                        "invalid_n",
+                    );
+                }
+            },
+        };
+        let size = match body.get("size") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(size)) if !size.is_empty() && size.len() <= 32 => {
+                Some(size.as_str())
+            }
+            Some(_) => {
+                return invalid_request(
+                    "size must be a string of at most 32 characters",
+                    "size",
+                    "invalid_size",
+                );
+            }
+        };
+        // b64_json is the only format, and the default: a
+        // url answer would need a retention store and a
+        // serving surface this endpoint does not have.
+        match body.get("response_format") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) if value.eq_ignore_ascii_case("b64_json") => {}
+            Some(Value::String(value)) if value.len() <= 32 => {
+                return invalid_request(
+                    &format!("response_format `{value}` is not supported: use b64_json"),
+                    "response_format",
+                    "unsupported_response_format",
+                );
+            }
+            Some(_) => {
+                return invalid_request(
+                    "response_format is not supported: use b64_json",
+                    "response_format",
+                    "unsupported_response_format",
+                );
+            }
+        }
+        let model = match self.resolve_model(body, &scope) {
+            Ok(model) => model,
+            Err(response) => return *response,
+        };
+        // A declared model prompt precedes the generation
+        // instruction, as on completions.
+        let custom_prompt = self
+            .config
+            .models
+            .iter()
+            .find(|decl| decl.name == model)
+            .and_then(|decl| {
+                decl.prompt
+                    .clone()
+                    .or_else(|| self.config.model_prompts.get(&decl.name).cloned())
+            });
+        let mut instruction = generation_prompt(prompt, count, size);
+        if let Some(custom) = &custom_prompt {
+            instruction = format!("system: {custom}\n\n{instruction}");
+        }
+        // The volatile session is created before any turn
+        // and deleted on every exit. Without a web
+        // credential creation fails explicitly and no turn
+        // is sent: the harvest needs the web adapter.
+        let session_id = match self
+            .client
+            .create_volatile(&model, CloseStrategy::Delete)
+            .await
+        {
+            Ok(session_id) => session_id,
+            Err(err) => {
+                return json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": err}}));
+            }
+        };
+        let mut guard = VolatileGuard {
+            client: self.client.clone(),
+            session_id: Some(session_id.clone()),
+            strategy: CloseStrategy::Delete,
+        };
+        let wait_s = match self.config.reply_wait_s {
+            0 => MAX_WAIT_S,
+            wait => wait.min(MAX_WAIT_S),
+        };
+        let turn = self
+            .ask_turn_content(
+                instruction,
+                Some(session_id.clone()),
+                Some(wait_s),
+                started,
+                None,
+            )
+            .await;
+        let outcome = match turn {
+            Ok(_) => {
+                self.client
+                    .harvest_images(&session_id, count as usize)
+                    .await
+            }
+            Err(response) => {
+                guard.close().await;
+                return *response;
+            }
+        };
+        guard.close().await;
+        match outcome {
+            Ok(images) => {
+                use base64::Engine;
+                let total: usize = images.iter().map(Vec::len).sum();
+                log(&format!(
+                    "images model={model} n={count} size={} prompt_chars={} \
+                     images={} bytes={total} in {:.1}s",
+                    size.unwrap_or("-"),
+                    prompt.chars().count(),
+                    images.len(),
+                    started.elapsed().as_secs_f32(),
+                ));
+                let created = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "created": created,
+                        "data": images.iter().map(|bytes| json!({
+                            "b64_json": base64::engine::general_purpose::STANDARD
+                                .encode(bytes),
+                        })).collect::<Vec<Value>>(),
+                    }),
+                )
             }
             Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": err}})),
         }
@@ -2708,6 +2899,285 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&raw)
         );
+    }
+
+    /// A tunnel responder for one image generation: the
+    /// lifecycle routes, a history carrying one media
+    /// reference in the proven shapes, and `fs.read`
+    /// paging the image in two pages by offset. With
+    /// `with_image` false the history carries no
+    /// reference.
+    fn images_responder(with_image: bool) -> NoiseResponder {
+        Arc::new(move |_, path, body| {
+            let (status, reply) = if path == "/session/start" {
+                (200, json!({"session_id": VOLATILE_ID}))
+            } else if path.starts_with("/chat/history") {
+                let events = if with_image {
+                    json!([
+                        {"event_name": "message.user", "seq": 1,
+                         "payload": {"content": "draw"}},
+                        {"event_name": "delta.presentation", "seq": 2,
+                         "payload": {"resources": [
+                             {"path": "sandbox://workspace/blob:\
+                                       11111111-2222-3333-4444-555555555555",
+                              "mime": "image/webp", "width": 64,
+                              "height": 64, "byte_len": 11},
+                             {"path": "workspace/blob:\
+                                       11111111-2222-3333-4444-555555555555"},
+                         ]}},
+                    ])
+                } else {
+                    json!([{"event_name": "message.assistant", "seq": 1,
+                            "payload": {"content": "no image"}}])
+                };
+                (200, json!({"chat_events": events}))
+            } else if path == "/fs/read" {
+                // Two pages by offset: "image-" then "bytes".
+                if body["offset"].as_u64().unwrap_or(0) == 0 {
+                    (
+                        200,
+                        json!({"data_base64": "aW1hZ2Ut", "eof": false,
+                                 "len": 6, "offset": 0, "read_only": true}),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({"data_base64": "Ynl0ZXM=", "eof": true,
+                                 "len": 5, "offset": 6, "read_only": true}),
+                    )
+                }
+            } else if path == "/session/delete" {
+                (200, json!({"deleted": true}))
+            } else {
+                (200, json!({"ok": true}))
+            };
+            vec![FakeFrame::Response(
+                status,
+                serde_json::to_vec(&reply).unwrap(),
+                true,
+            )]
+        })
+    }
+
+    /// Serve the images world: fake web gateway, fake
+    /// Noise tunnel, a gadget answering the generation
+    /// turn. The harvest poll is shortened so the
+    /// no-image case fails fast.
+    async fn images_server(
+        config: Config,
+        with_image: bool,
+    ) -> (
+        TestServer<FakeGadget, FakeReplyWait>,
+        Arc<Mutex<Vec<RecordedNoiseRequest>>>,
+        Arc<FakeGadget>,
+    ) {
+        let (gateway_url, recorded) = start_fake_noise(images_responder(with_image)).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "Here it is."}));
+        let mut shim = shim_with_web_noise(config, gadget.clone(), &gateway_url);
+        shim.client.harvest_poll_bound = Duration::from_millis(300);
+        shim.client.harvest_poll_interval = Duration::from_millis(10);
+        (serve_shim(shim).await, recorded, gadget)
+    }
+
+    async fn images_post(
+        port: u16,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
+        http_request(port, "POST", "/v1/images/generations", Some(body), headers).await
+    }
+
+    #[tokio::test]
+    async fn post_images_returns_b64_and_deletes_session() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, gadget) = images_server(config_with_web(&base), true).await;
+        let (status, _, raw) = images_post(
+            server.port,
+            r#"{"prompt": "a red bicycle", "n": 2, "size": "1024x1024",
+                "quality": "high", "style": "vivid"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let body = json_body(&raw);
+        assert!(body["created"].is_u64());
+        let data = body["data"].as_array().unwrap();
+        // One reference harvested, at most n: the count is
+        // a request, not a guarantee.
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["b64_json"], "aW1hZ2UtYnl0ZXM=");
+        // Start, rename, history, two fs.read pages, delete:
+        // the volatile session never survives the request.
+        let paths = noise_paths(&recorded);
+        assert_eq!(paths.first().map(String::as_str), Some("/session/start"));
+        assert_eq!(paths.get(1).map(String::as_str), Some("/session/rename"));
+        assert!(
+            paths.iter().any(|path| path.starts_with("/chat/history")),
+            "{paths:?}"
+        );
+        assert_eq!(
+            paths.iter().filter(|path| *path == "/fs/read").count(),
+            2,
+            "{paths:?}"
+        );
+        assert_eq!(paths.last().map(String::as_str), Some("/session/delete"));
+        // The turn ran in the volatile session and carried
+        // the count, the size, and the prompt.
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+        assert!(asks[0].0.contains("exactly 2 images"), "{}", asks[0].0);
+        assert!(asks[0].0.contains("1024x1024"), "{}", asks[0].0);
+        assert!(asks[0].0.contains("a red bicycle"), "{}", asks[0].0);
+    }
+
+    #[tokio::test]
+    async fn post_images_auth_scope_and_omitted_model() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let config = Config {
+            api_keys: vec![scoped_key("scoped", &["alice"])],
+            models: vec![
+                decl("alice", ModelKind::Session(THREAD_ID.to_string())),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_with_web(&base)
+        };
+        let (server, recorded, gadget) = images_server(config, true).await;
+        // No key: the completions denial.
+        let (status, _, raw) = images_post(server.port, r#"{"prompt": "x"}"#, &[]).await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        // A model outside the scope: denied. Unknown: 404.
+        let (status, _, raw) = images_post(
+            server.port,
+            r#"{"model": "bob", "prompt": "x"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        let (status, _, raw) = images_post(
+            server.port,
+            r#"{"model": "nope", "prompt": "x"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
+        assert!(recorded.lock().unwrap().is_empty());
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        // Omitted model under a single-model scope serves,
+        // in a volatile session, not the bound session.
+        let (status, _, raw) = images_post(
+            server.port,
+            r#"{"prompt": "x"}"#,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+    }
+
+    #[tokio::test]
+    async fn post_images_field_errors_are_named_400() {
+        let cases: [(&str, &str, &str); 9] = [
+            (r#"{}"#, "invalid_prompt", "prompt"),
+            (r#"{"prompt": ""}"#, "invalid_prompt", "prompt"),
+            (r#"{"prompt": 7}"#, "invalid_prompt", "prompt"),
+            (r#"{"prompt": "x", "n": 0}"#, "invalid_n", "n"),
+            (r#"{"prompt": "x", "n": 5}"#, "invalid_n", "n"),
+            (r#"{"prompt": "x", "n": 1.5}"#, "invalid_n", "n"),
+            (r#"{"prompt": "x", "size": 7}"#, "invalid_size", "size"),
+            (
+                r#"{"prompt": "x", "response_format": "url"}"#,
+                "unsupported_response_format",
+                "response_format",
+            ),
+            (
+                r#"{"prompt": "x", "response_format": "png"}"#,
+                "unsupported_response_format",
+                "response_format",
+            ),
+        ];
+        for (body, code, param) in cases {
+            let gadget = Arc::new(FakeGadget::new());
+            let server = serve_with(
+                config_open(),
+                gadget.clone(),
+                Arc::new(FakeReplyWait::new()),
+            )
+            .await;
+            let (status, _, raw) = images_post(server.port, body, &[]).await;
+            assert_eq!(status, 400, "{body}");
+            let error = &json_body(&raw)["error"];
+            assert_eq!(error["code"], code, "{body}");
+            assert_eq!(error["param"], param, "{body}");
+            assert_eq!(error["type"], "invalid_request_error", "{body}");
+            assert!(gadget.ask_calls.lock().unwrap().is_empty(), "{body}");
+        }
+        // Past the prompt bound, named; the bound itself
+        // is exact in the module constant.
+        let long = format!(
+            r#"{{"prompt": "{}"}}"#,
+            "a".repeat(MAX_IMAGE_PROMPT_CHARS + 1)
+        );
+        let gadget = Arc::new(FakeGadget::new());
+        let server = serve_with(
+            config_open(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let (status, _, raw) = images_post(server.port, &long, &[]).await;
+        assert_eq!(status, 400);
+        assert_eq!(json_body(&raw)["error"]["code"], "prompt_too_long");
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_images_no_image_is_502_and_still_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, _) = images_server(config_with_web(&base), false).await;
+        let (status, _, raw) = images_post(server.port, r#"{"prompt": "x"}"#, &[]).await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("produced no image"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert_eq!(
+            noise_paths(&recorded).last().map(String::as_str),
+            Some("/session/delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn post_images_without_web_credential_fails_explicitly() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "never"}));
+        let server = serve_with(
+            config_open(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let (status, _, raw) = images_post(server.port, r#"{"prompt": "x"}"#, &[]).await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("web credential not configured"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
     }
 
     fn gadget_with_reply(reply: Value) -> Arc<FakeGadget> {
