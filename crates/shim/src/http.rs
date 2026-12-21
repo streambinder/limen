@@ -26,7 +26,7 @@ use crate::client::{Adapter, Client, Operation, candidates, log_failure};
 use crate::config::{ApiKey, CloseStrategy, Config, MAX_WAIT_S, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::{ImageInput, extract_image};
-use crate::images::generation_prompt;
+use crate::images::{edit_prompt, generation_prompt, image_extension, parse_multipart};
 use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, reachable_names, resolve_session_source, select_omitted_model};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
@@ -53,6 +53,17 @@ const MAX_IMAGE_PROMPT_CHARS: usize = 4000;
 
 /// The largest image count one request may ask for.
 const MAX_IMAGE_COUNT: u64 = 4;
+
+/// The largest reference file one edit may stage.
+const MAX_IMAGE_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+/// The most reference files one edit may stage.
+const MAX_IMAGE_REFERENCES: usize = 4;
+
+/// The largest multipart body one edit may send: four
+/// references and one mask at the file bound, plus the
+/// form overhead.
+const MAX_EDIT_BODY_BYTES: usize = 52 * 1024 * 1024;
 
 /// The response body type: JSON bodies and SSE streams alike.
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -159,6 +170,136 @@ async fn read_json_object(
     match body {
         Value::Object(map) => Ok(map),
         _ => Err(Box::new(error_400_invalid_json())),
+    }
+}
+
+/// The validated fields both image endpoints share.
+struct ImageFields {
+    prompt: String,
+    count: u64,
+    size: Option<String>,
+}
+
+/// Validate the shared image fields with named 400
+/// errors: `prompt` required and bounded, `n` an
+/// integer 1 to 4, `size` a short string, and
+/// `response_format` `b64_json` only, the default: a
+/// url answer would need a retention store and a
+/// serving surface these endpoints do not have.
+fn validate_image_fields(
+    prompt: Option<&str>,
+    count: Option<&str>,
+    size: Option<&str>,
+    response_format: Option<&str>,
+) -> Result<ImageFields, Box<HttpResponse>> {
+    let prompt = match prompt {
+        Some(prompt) if !prompt.trim().is_empty() => prompt,
+        _ => {
+            return Err(Box::new(invalid_request(
+                "prompt must be a non-empty string",
+                "prompt",
+                "invalid_prompt",
+            )));
+        }
+    };
+    if prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+        return Err(Box::new(invalid_request(
+            &format!("prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"),
+            "prompt",
+            "prompt_too_long",
+        )));
+    }
+    let count = match count {
+        None => 1,
+        Some(value) => match value.trim().parse::<u64>() {
+            Ok(count) if (1..=MAX_IMAGE_COUNT).contains(&count) => count,
+            _ => {
+                return Err(Box::new(invalid_request(
+                    &format!("n must be an integer between 1 and {MAX_IMAGE_COUNT}"),
+                    "n",
+                    "invalid_n",
+                )));
+            }
+        },
+    };
+    let size = match size {
+        None => None,
+        Some(size) if !size.is_empty() && size.len() <= 32 => Some(size.to_string()),
+        Some(_) => {
+            return Err(Box::new(invalid_request(
+                "size must be a string of at most 32 characters",
+                "size",
+                "invalid_size",
+            )));
+        }
+    };
+    match response_format {
+        None => {}
+        Some(value) if value.eq_ignore_ascii_case("b64_json") => {}
+        Some(value) if value.len() <= 32 => {
+            return Err(Box::new(invalid_request(
+                &format!("response_format `{value}` is not supported: use b64_json"),
+                "response_format",
+                "unsupported_response_format",
+            )));
+        }
+        Some(_) => {
+            return Err(Box::new(invalid_request(
+                "response_format is not supported: use b64_json",
+                "response_format",
+                "unsupported_response_format",
+            )));
+        }
+    }
+    Ok(ImageFields {
+        prompt: prompt.to_string(),
+        count,
+        size,
+    })
+}
+
+/// One JSON string field for the shared validation: an
+/// absent or null field is `None`, a string is itself,
+/// and any other shape is a sentinel the validation
+/// refuses by name.
+fn json_string_field(value: Option<&Value>) -> Option<String> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => Some("\u{1}invalid-field-shape-past-every-bound".to_string()),
+    }
+}
+
+/// The JSON `n` field for the shared validation: an
+/// absent or null field is `None`, an unsigned integer
+/// is its text, and any other shape is a sentinel.
+fn json_count_field(value: Option<&Value>) -> Option<String> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "\u{1}invalid-field-shape-past-every-bound".to_string()),
+        ),
+    }
+}
+
+/// Read one request body under a byte bound. Past the
+/// bound the answer is a named 400, never a truncated
+/// body read as a form.
+async fn read_bounded_body(
+    req: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<Bytes, Box<HttpResponse>> {
+    let limited = http_body_util::Limited::new(req.into_body(), max_bytes);
+    match limited.collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(_) => Err(Box::new(invalid_request(
+            &format!("request body exceeds {max_bytes} bytes"),
+            "image",
+            "body_too_large",
+        ))),
     }
 }
 
@@ -492,6 +633,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 "/v1/chat/completions" => self.post_completions(req).await,
                 "/v1/audio/speech" => self.post_speech(req).await,
                 "/v1/images/generations" => self.post_images(req).await,
+                "/v1/images/edits" => self.post_image_edits(req).await,
                 _ => not_found(),
             },
             _ => unsupported_method(),
@@ -673,77 +815,185 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Ok(body) => body,
             Err(response) => return *response,
         };
-        let body = &body;
-        let prompt = match body.get("prompt").and_then(Value::as_str) {
-            Some(prompt) if !prompt.trim().is_empty() => prompt,
-            _ => {
-                return invalid_request(
-                    "prompt must be a non-empty string",
-                    "prompt",
-                    "invalid_prompt",
-                );
-            }
+        let fields = match validate_image_fields(
+            body.get("prompt").and_then(Value::as_str),
+            json_count_field(body.get("n")).as_deref(),
+            json_string_field(body.get("size")).as_deref(),
+            json_string_field(body.get("response_format")).as_deref(),
+        ) {
+            Ok(fields) => fields,
+            Err(response) => return *response,
         };
-        if prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
-            return invalid_request(
-                &format!("prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"),
-                "prompt",
-                "prompt_too_long",
-            );
-        }
-        let count = match body.get("n") {
-            None | Some(Value::Null) => 1,
-            Some(value) => match value.as_u64() {
-                Some(count) if (1..=MAX_IMAGE_COUNT).contains(&count) => count,
-                _ => {
-                    return invalid_request(
-                        &format!("n must be an integer between 1 and {MAX_IMAGE_COUNT}"),
-                        "n",
-                        "invalid_n",
-                    );
-                }
-            },
-        };
-        let size = match body.get("size") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(size)) if !size.is_empty() && size.len() <= 32 => {
-                Some(size.as_str())
-            }
-            Some(_) => {
-                return invalid_request(
-                    "size must be a string of at most 32 characters",
-                    "size",
-                    "invalid_size",
-                );
-            }
-        };
-        // b64_json is the only format, and the default: a
-        // url answer would need a retention store and a
-        // serving surface this endpoint does not have.
-        match body.get("response_format") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(value)) if value.eq_ignore_ascii_case("b64_json") => {}
-            Some(Value::String(value)) if value.len() <= 32 => {
-                return invalid_request(
-                    &format!("response_format `{value}` is not supported: use b64_json"),
-                    "response_format",
-                    "unsupported_response_format",
-                );
-            }
-            Some(_) => {
-                return invalid_request(
-                    "response_format is not supported: use b64_json",
-                    "response_format",
-                    "unsupported_response_format",
-                );
-            }
-        }
-        let model = match self.resolve_model(body, &scope) {
+        let model = match self.resolve_model(&body, &scope) {
             Ok(model) => model,
             Err(response) => return *response,
         };
-        // A declared model prompt precedes the generation
-        // instruction, as on completions.
+        let instruction = self.with_model_prompt(
+            &model,
+            generation_prompt(&fields.prompt, fields.count, fields.size.as_deref()),
+        );
+        self.run_image_turn("images", &model, instruction, &fields, &[], started)
+            .await
+    }
+
+    /// The images edits endpoint: OpenAI multipart shape
+    /// in, a `data` array of `b64_json` images out. Auth
+    /// and model resolution match generations exactly.
+    /// Each reference and the mask stage through the web
+    /// adapter under a unique path and delete after the
+    /// request; the edit always runs in a fresh volatile
+    /// session, deleted after the harvest. `n`, `size`,
+    /// and the mask are conveyed in the prompt as
+    /// requests, not guarantees. `url` is a named 400, as
+    /// on generations. `quality`, `background`,
+    /// `output_format`, `input_fidelity`, `moderation`,
+    /// and `user` are accepted and ignored.
+    async fn post_image_edits(&self, req: Request<Incoming>) -> HttpResponse {
+        let started = Instant::now();
+        let scope = match self.auth_scope(&req) {
+            Ok(scope) => scope,
+            Err(response) => return *response,
+        };
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = match read_bounded_body(req, MAX_EDIT_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        let form = match parse_multipart(&content_type, &body) {
+            Ok(form) => form,
+            Err(err) => {
+                return invalid_request(&err, "image", "invalid_multipart");
+            }
+        };
+        let text_field = |name: &str| {
+            form.iter()
+                .find(|field| field.name == name && field.filename.is_none())
+                .and_then(|field| field.text())
+        };
+        let references: Vec<&crate::images::MultipartField> = form
+            .iter()
+            .filter(|field| field.name == "image" || field.name == "image[]")
+            .collect();
+        let masks: Vec<&crate::images::MultipartField> =
+            form.iter().filter(|field| field.name == "mask").collect();
+        if references.is_empty() || references.len() > MAX_IMAGE_REFERENCES {
+            return invalid_request(
+                &format!("image must carry 1 to {MAX_IMAGE_REFERENCES} files"),
+                "image",
+                "invalid_image",
+            );
+        }
+        if masks.len() > 1 {
+            return invalid_request("mask must carry at most one file", "mask", "invalid_mask");
+        }
+        // Every file validates before anything stages:
+        // supported format by magic bytes, file bound.
+        let mut files: Vec<(&[u8], &'static str, bool)> = Vec::new();
+        for (field, is_mask) in references
+            .iter()
+            .map(|field| (*field, false))
+            .chain(masks.iter().map(|field| (*field, true)))
+        {
+            let param = if is_mask { "mask" } else { "image" };
+            if field.data.len() > MAX_IMAGE_FILE_BYTES {
+                return invalid_request(
+                    &format!("{param} file exceeds {MAX_IMAGE_FILE_BYTES} bytes"),
+                    param,
+                    "image_too_large",
+                );
+            }
+            match image_extension(&field.data) {
+                Some(extension) => files.push((&field.data, extension, is_mask)),
+                None => {
+                    return invalid_request(
+                        &format!("{param} file must be a PNG, JPEG, GIF, or WebP image"),
+                        param,
+                        "invalid_image",
+                    );
+                }
+            }
+        }
+        let fields = match validate_image_fields(
+            text_field("prompt"),
+            text_field("n"),
+            text_field("size"),
+            text_field("response_format"),
+        ) {
+            Ok(fields) => fields,
+            Err(response) => return *response,
+        };
+        let mut model_body = serde_json::Map::new();
+        if let Some(model) = text_field("model") {
+            model_body.insert("model".to_string(), Value::String(model.to_string()));
+        }
+        let model = match self.resolve_model(&model_body, &scope) {
+            Ok(model) => model,
+            Err(response) => return *response,
+        };
+        // Stage every file before the session starts. A
+        // staging failure deletes what staged and sends
+        // no turn: the missing web credential fails here
+        // with its explicit error.
+        let mut staged: Vec<String> = Vec::new();
+        let mut mask_path: Option<String> = None;
+        for (bytes, extension, is_mask) in &files {
+            match self.client.stage_reference(bytes, extension).await {
+                Ok(path) => {
+                    if *is_mask {
+                        mask_path = Some(path.clone());
+                    }
+                    staged.push(path);
+                }
+                Err(err) => {
+                    for path in &staged {
+                        self.client.delete_staged(path).await;
+                    }
+                    return json_response(
+                        StatusCode::BAD_GATEWAY,
+                        &json!({"error": {"message": err}}),
+                    );
+                }
+            }
+        }
+        let reference_paths: Vec<String> = staged
+            .iter()
+            .filter(|path| Some(*path) != mask_path.as_ref())
+            .cloned()
+            .collect();
+        let instruction = self.with_model_prompt(
+            &model,
+            edit_prompt(
+                &fields.prompt,
+                fields.count,
+                fields.size.as_deref(),
+                &reference_paths,
+                mask_path.as_deref(),
+            ),
+        );
+        let response = self
+            .run_image_turn(
+                "image edits",
+                &model,
+                instruction,
+                &fields,
+                &staged,
+                started,
+            )
+            .await;
+        for path in &staged {
+            self.client.delete_staged(path).await;
+        }
+        response
+    }
+
+    /// A declared model prompt precedes the image
+    /// instruction, as on completions.
+    fn with_model_prompt(&self, model: &str, instruction: String) -> String {
         let custom_prompt = self
             .config
             .models
@@ -754,17 +1004,30 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     .clone()
                     .or_else(|| self.config.model_prompts.get(&decl.name).cloned())
             });
-        let mut instruction = generation_prompt(prompt, count, size);
-        if let Some(custom) = &custom_prompt {
-            instruction = format!("system: {custom}\n\n{instruction}");
+        match custom_prompt {
+            Some(custom) => format!("system: {custom}\n\n{instruction}"),
+            None => instruction,
         }
-        // The volatile session is created before any turn
-        // and deleted on every exit. Without a web
-        // credential creation fails explicitly and no turn
-        // is sent: the harvest needs the web adapter.
+    }
+
+    /// One image turn in a fresh volatile session,
+    /// deleted after the harvest on every exit, whatever
+    /// channel the model binds to. The harvest excludes
+    /// the staged reference paths of an edit. Without a
+    /// web credential creation fails explicitly and no
+    /// turn is sent: the harvest needs the web adapter.
+    async fn run_image_turn(
+        &self,
+        label: &str,
+        model: &str,
+        instruction: String,
+        fields: &ImageFields,
+        exclude: &[String],
+        started: Instant,
+    ) -> HttpResponse {
         let session_id = match self
             .client
-            .create_volatile(&model, CloseStrategy::Delete)
+            .create_volatile(model, CloseStrategy::Delete)
             .await
         {
             Ok(session_id) => session_id,
@@ -793,7 +1056,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         let outcome = match turn {
             Ok(_) => {
                 self.client
-                    .harvest_images(&session_id, count as usize)
+                    .harvest_images_excluding(&session_id, fields.count as usize, exclude)
                     .await
             }
             Err(response) => {
@@ -807,10 +1070,11 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 use base64::Engine;
                 let total: usize = images.iter().map(Vec::len).sum();
                 log(&format!(
-                    "images model={model} n={count} size={} prompt_chars={} \
+                    "{label} model={model} n={} size={} prompt_chars={} \
                      images={} bytes={total} in {:.1}s",
-                    size.unwrap_or("-"),
-                    prompt.chars().count(),
+                    fields.count,
+                    fields.size.as_deref().unwrap_or("-"),
+                    fields.prompt.chars().count(),
                     images.len(),
                     started.elapsed().as_secs_f32(),
                 ));
@@ -2154,22 +2418,35 @@ mod tests {
         body: Option<&str>,
         headers: &[(&str, &str)],
     ) -> (u16, Option<String>, Vec<u8>) {
+        http_request_bytes(port, method, path, body.map(str::as_bytes), headers).await
+    }
+
+    async fn http_request_bytes(
+        port: u16,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
         if let Some(body) = body {
-            request.push_str(&format!(
-                "Content-Length: {}\r\nContent-Type: application/json\r\n",
-                body.len()
-            ));
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            if !headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+            {
+                request.push_str("Content-Type: application/json\r\n");
+            }
         }
         for (key, value) in headers {
             request.push_str(&format!("{key}: {value}\r\n"));
         }
         request.push_str("\r\n");
-        if let Some(body) = body {
-            request.push_str(body);
-        }
         stream.write_all(request.as_bytes()).await.unwrap();
+        if let Some(body) = body {
+            stream.write_all(body).await.unwrap();
+        }
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 65536];
         // Read until the header block is complete.
@@ -3168,6 +3445,421 @@ mod tests {
         )
         .await;
         let (status, _, raw) = images_post(server.port, r#"{"prompt": "x"}"#, &[]).await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("web credential not configured"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    /// A tunnel responder for one image edit: chunked
+    /// `fs.write` staging with a size ledger, `fs.stat`,
+    /// the lifecycle routes, a history carrying the
+    /// staged reference beside the edited
+    /// `imagine_media` result, `fs.read` paging, and
+    /// `fs.delete`. With `with_image` false the history
+    /// carries only the staged reference.
+    fn edits_responder(with_image: bool) -> NoiseResponder {
+        let sizes: Arc<Mutex<std::collections::HashMap<String, u64>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        Arc::new(move |_, path, body| {
+            let (status, reply) = if path == "/fs/write" {
+                let encoded = body["data_base64"].as_str().unwrap_or_default();
+                let padding = encoded.bytes().rev().take_while(|b| *b == b'=').count();
+                let written = (encoded.len() / 4 * 3).saturating_sub(padding) as u64;
+                let staged_path = body["path"].as_str().unwrap_or_default().to_string();
+                let mut sizes = sizes.lock().unwrap();
+                if body["overwrite"] == json!(true) {
+                    sizes.insert(staged_path.clone(), written);
+                } else {
+                    *sizes.entry(staged_path.clone()).or_default() += written;
+                }
+                (
+                    200,
+                    json!({"path": staged_path, "bytes_written": written,
+                           "append": body["append"]}),
+                )
+            } else if path == "/fs/stat" {
+                let staged_path = body["path"].as_str().unwrap_or_default();
+                let size = sizes.lock().unwrap().get(staged_path).copied().unwrap_or(0);
+                (
+                    200,
+                    json!({"path": staged_path, "kind": "file", "size": size,
+                           "modified_ms": 1, "read_only": false}),
+                )
+            } else if path == "/session/start" {
+                (200, json!({"session_id": VOLATILE_ID}))
+            } else if path.starts_with("/chat/history") {
+                let staged: Vec<Value> = sizes
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|staged_path| json!({"path": format!("sandbox://{staged_path}")}))
+                    .collect();
+                let mut resources = staged;
+                if with_image {
+                    resources.push(json!({
+                        "path": "workspace/imagine_media/edit-1.webp",
+                        "mime_type": "image/webp", "width": 64,
+                        "height": 64, "size_bytes": 11,
+                    }));
+                }
+                (
+                    200,
+                    json!({"chat_events": [
+                        {"event_name": "delta.presentation", "seq": 1,
+                         "payload": {"resources": resources}},
+                    ]}),
+                )
+            } else if path == "/fs/read" {
+                if body["offset"].as_u64().unwrap_or(0) == 0 {
+                    (
+                        200,
+                        json!({"data_base64": "ZWRpdGVkLQ==", "eof": false,
+                                 "len": 7, "offset": 0, "read_only": true}),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({"data_base64": "Ynl0ZXM=", "eof": true,
+                                 "len": 5, "offset": 7, "read_only": true}),
+                    )
+                }
+            } else if path == "/session/delete" {
+                (200, json!({"deleted": true}))
+            } else if path == "/fs/delete" {
+                (200, json!({"path": body["path"]}))
+            } else {
+                (200, json!({"ok": true}))
+            };
+            vec![FakeFrame::Response(
+                status,
+                serde_json::to_vec(&reply).unwrap(),
+                true,
+            )]
+        })
+    }
+
+    /// Serve the edits world: fake web gateway, fake
+    /// Noise tunnel, a gadget answering the edit turn.
+    /// The harvest poll and the upload chunk shrink so
+    /// the no-image case fails fast and staging chunks.
+    async fn edits_server(
+        config: Config,
+        with_image: bool,
+    ) -> (
+        TestServer<FakeGadget, FakeReplyWait>,
+        Arc<Mutex<Vec<RecordedNoiseRequest>>>,
+        Arc<FakeGadget>,
+    ) {
+        let (gateway_url, recorded) = start_fake_noise(edits_responder(with_image)).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "Edited."}));
+        let mut shim = shim_with_web_noise(config, gadget.clone(), &gateway_url);
+        shim.client.harvest_poll_bound = Duration::from_millis(300);
+        shim.client.harvest_poll_interval = Duration::from_millis(10);
+        shim.client.upload_chunk_bytes = 8;
+        (serve_shim(shim).await, recorded, gadget)
+    }
+
+    /// One multipart form body: text fields and file
+    /// fields under one boundary.
+    fn multipart_body(parts: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, filename, data) in parts {
+            body.extend_from_slice(b"--BOUNDARY\r\nContent-Disposition: form-data; ");
+            body.extend_from_slice(format!("name=\"{name}\"").as_bytes());
+            if let Some(filename) = filename {
+                body.extend_from_slice(format!("; filename=\"{filename}\"").as_bytes());
+            }
+            body.extend_from_slice(b"\r\n\r\n");
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--BOUNDARY--\r\n");
+        body
+    }
+
+    const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nreference-bytes-here";
+
+    async fn edits_post(
+        port: u16,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
+        let mut all_headers = vec![("Content-Type", "multipart/form-data; boundary=BOUNDARY")];
+        all_headers.extend_from_slice(headers);
+        http_request_bytes(port, "POST", "/v1/images/edits", Some(body), &all_headers).await
+    }
+
+    #[tokio::test]
+    async fn post_image_edits_stages_harvests_and_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, gadget) = edits_server(config_with_web(&base), true).await;
+        let body = multipart_body(&[
+            ("prompt", None, b"make it blue"),
+            ("n", None, b"2"),
+            ("size", None, b"1024x1024"),
+            ("quality", None, b"high"),
+            ("image", Some("ref.png"), PNG_BYTES),
+            ("mask", Some("mask.png"), PNG_BYTES),
+        ]);
+        let (status, _, raw) = edits_post(server.port, &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let answer = json_body(&raw);
+        assert!(answer["created"].is_u64());
+        let data = answer["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["b64_json"], "ZWRpdGVkLWJ5dGVz");
+        // Staging chunks, stat, session, history, read
+        // pages, session delete, staged deletes: nothing
+        // survives the request.
+        let paths = noise_paths(&recorded);
+        assert_eq!(paths.first().map(String::as_str), Some("/fs/write"));
+        assert!(paths.iter().any(|path| path == "/fs/stat"), "{paths:?}");
+        assert!(
+            paths.iter().filter(|path| *path == "/fs/write").count() > 2,
+            "{paths:?}"
+        );
+        assert_eq!(
+            paths.iter().filter(|path| *path == "/fs/delete").count(),
+            2,
+            "{paths:?}"
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/delete")
+                .count(),
+            1,
+            "{paths:?}"
+        );
+        // The first chunk overwrites, the rest append,
+        // and every chunk carries the proven fields.
+        let writes: Vec<Value> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path == "/fs/write")
+            .map(|request| request.body.clone())
+            .collect();
+        assert_eq!(writes[0]["overwrite"], true);
+        assert_eq!(writes[0]["append"], false);
+        assert_eq!(writes[0]["create_parent"], true);
+        assert_eq!(writes[1]["overwrite"], false);
+        assert_eq!(writes[1]["append"], true);
+        assert_eq!(writes[1]["offset"], 8);
+        // The turn ran in the volatile session and cited
+        // the reference, the mask, the count, and the size.
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+        assert!(
+            asks[0].0.contains("exactly 2 edited images"),
+            "{}",
+            asks[0].0
+        );
+        assert!(asks[0].0.contains("1024x1024"), "{}", asks[0].0);
+        assert!(
+            asks[0].0.contains("sandbox://workspace/user/files/"),
+            "{}",
+            asks[0].0
+        );
+        assert!(
+            asks[0].0.contains("mask image is sandbox://"),
+            "{}",
+            asks[0].0
+        );
+        assert!(asks[0].0.contains("make it blue"), "{}", asks[0].0);
+    }
+
+    #[tokio::test]
+    async fn post_image_edits_auth_scope_and_omitted_model() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let config = Config {
+            api_keys: vec![scoped_key("scoped", &["alice"])],
+            models: vec![
+                decl("alice", ModelKind::Session(THREAD_ID.to_string())),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_with_web(&base)
+        };
+        let (server, recorded, gadget) = edits_server(config, true).await;
+        let form = |model: Option<&str>| {
+            let mut parts: Vec<(&str, Option<&str>, &[u8])> =
+                vec![("prompt", None, b"x"), ("image", Some("r.png"), PNG_BYTES)];
+            if let Some(model) = model {
+                parts.push(("model", None, model.as_bytes()));
+            }
+            multipart_body(&parts)
+        };
+        // No key: the generations denial.
+        let (status, _, raw) = edits_post(server.port, &form(None), &[]).await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        // A model outside the scope: denied. Unknown: 404.
+        let (status, _, _) = edits_post(
+            server.port,
+            &form(Some("bob")),
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _, raw) = edits_post(
+            server.port,
+            &form(Some("nope")),
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
+        assert!(recorded.lock().unwrap().is_empty());
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        // Omitted model under a single-model scope serves,
+        // in a volatile session, not the bound session.
+        let (status, _, raw) = edits_post(
+            server.port,
+            &form(None),
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+    }
+
+    #[tokio::test]
+    async fn post_image_edits_field_and_file_errors_are_named_400() {
+        let cases: Vec<(Vec<u8>, &str, &str)> = vec![
+            (
+                multipart_body(&[("image", Some("r.png"), PNG_BYTES)]),
+                "invalid_prompt",
+                "prompt",
+            ),
+            (
+                multipart_body(&[("prompt", None, b"x")]),
+                "invalid_image",
+                "image",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("image", Some("r.txt"), b"plain text"),
+                ]),
+                "invalid_image",
+                "image",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                    ("mask", Some("m.txt"), b"plain text"),
+                ]),
+                "invalid_image",
+                "mask",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("n", None, b"0"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                ]),
+                "invalid_n",
+                "n",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("response_format", None, b"url"),
+                    ("image", Some("r.png"), PNG_BYTES),
+                ]),
+                "unsupported_response_format",
+                "response_format",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("image", Some("a.png"), PNG_BYTES),
+                    ("image", Some("b.png"), PNG_BYTES),
+                    ("image", Some("c.png"), PNG_BYTES),
+                    ("image", Some("d.png"), PNG_BYTES),
+                    ("image", Some("e.png"), PNG_BYTES),
+                ]),
+                "invalid_image",
+                "image",
+            ),
+        ];
+        for (body, code, param) in cases {
+            let gadget = Arc::new(FakeGadget::new());
+            let server = serve_with(
+                config_open(),
+                gadget.clone(),
+                Arc::new(FakeReplyWait::new()),
+            )
+            .await;
+            let (status, _, raw) = edits_post(server.port, &body, &[]).await;
+            assert_eq!(status, 400, "{code}");
+            let error = &json_body(&raw)["error"];
+            assert_eq!(error["code"], code);
+            assert_eq!(error["param"], param);
+            assert_eq!(error["type"], "invalid_request_error");
+            assert!(gadget.ask_calls.lock().unwrap().is_empty(), "{code}");
+        }
+        // A non-multipart body is the named 400.
+        let gadget = Arc::new(FakeGadget::new());
+        let server = serve_with(
+            config_open(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let (status, _, raw) =
+            http_request(server.port, "POST", "/v1/images/edits", Some("{}"), &[]).await;
+        assert_eq!(status, 400);
+        assert_eq!(json_body(&raw)["error"]["code"], "invalid_multipart");
+    }
+
+    #[tokio::test]
+    async fn post_image_edits_no_image_is_502_and_still_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, _) = edits_server(config_with_web(&base), false).await;
+        let body = multipart_body(&[("prompt", None, b"x"), ("image", Some("r.png"), PNG_BYTES)]);
+        let (status, _, raw) = edits_post(server.port, &body, &[]).await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("produced no image"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        let paths = noise_paths(&recorded);
+        assert!(
+            paths.iter().any(|path| path == "/session/delete"),
+            "{paths:?}"
+        );
+        assert!(paths.iter().any(|path| path == "/fs/delete"), "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn post_image_edits_without_web_credential_fails_explicitly() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "never"}));
+        let server = serve_with(
+            config_open(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let body = multipart_body(&[("prompt", None, b"x"), ("image", Some("r.png"), PNG_BYTES)]);
+        let (status, _, raw) = edits_post(server.port, &body, &[]).await;
         assert_eq!(status, 502);
         assert!(
             json_body(&raw)["error"]["message"]

@@ -12,10 +12,11 @@ service. The gadget service talks to Muse.
 Limen is a bridge. It exposes Muse as a plain OpenAI-compatible API.
 Any OpenAI client can use it. The shim accepts
 `POST /v1/chat/completions`, `POST /v1/audio/speech`,
-`POST /v1/images/generations`, and `GET /v1/models`. It
+`POST /v1/images/generations`,
+`POST /v1/images/edits`, and `GET /v1/models`. It
 returns standard `chat.completion` objects, OpenAI SSE
-chunks, raw speech audio bytes, and generated images
-as `b64_json`.
+chunks, raw speech audio bytes, and generated and
+edited images as `b64_json`.
 The OpenAI Chat API reference describes that surface:
 <https://platform.openai.com/docs/api-reference/chat>.
 
