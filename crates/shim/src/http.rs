@@ -6912,4 +6912,156 @@ mod tests {
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         );
     }
+
+    /// A tunnel responder whose close routes answer the
+    /// scripted statuses in order, then 200.
+    fn flaky_close_responder(close_statuses: Vec<u16>) -> NoiseResponder {
+        let statuses = Arc::new(Mutex::new(close_statuses));
+        Arc::new(move |_, path, _| {
+            let (status, body) = match path {
+                "/session/start" => (200, json!({"session_id": VOLATILE_ID})),
+                "/session/archive" | "/session/delete" => {
+                    let status = {
+                        let mut queue = statuses.lock().unwrap();
+                        if queue.is_empty() {
+                            200
+                        } else {
+                            queue.remove(0)
+                        }
+                    };
+                    (status, json!({"archived": true, "deleted": true}))
+                }
+                _ => (200, json!({"ok": true})),
+            };
+            vec![FakeFrame::Response(
+                status,
+                serde_json::to_vec(&body).unwrap(),
+                true,
+            )]
+        })
+    }
+
+    #[tokio::test]
+    async fn volatile_close_retries_transient_failure() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) = start_fake_noise(flaky_close_responder(vec![502, 429])).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Delete))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "gone"}));
+        let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
+        shim.client.close_retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        let server = serve_shim(shim).await;
+        let (status, _, _) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        // Start, rename, then three delete attempts: the
+        // inline 502 and two background retries.
+        assert!(wait_for_noise(&recorded, 5, Duration::from_secs(5)).await);
+        assert_eq!(
+            noise_paths(&recorded),
+            [
+                "/session/start",
+                "/session/rename",
+                "/session/delete",
+                "/session/delete",
+                "/session/delete",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn volatile_close_retry_exhaustion_keeps_the_reply() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(flaky_close_responder(vec![502, 502, 502, 502])).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "still here"}));
+        let mut shim = shim_with_web_noise(config, gadget, &gateway_url);
+        shim.client.close_retry_delays = vec![Duration::from_millis(10), Duration::from_millis(10)];
+        let server = serve_shim(shim).await;
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"model": "scratch", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            json_body(&raw)["choices"][0]["message"]["content"],
+            "still here"
+        );
+        // Inline attempt plus the two bounded retries, then
+        // the session stays for the sweep: no fourth attempt.
+        assert!(wait_for_noise(&recorded, 5, Duration::from_secs(5)).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let paths = noise_paths(&recorded);
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/archive")
+                .count(),
+            3,
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_uses_model_strategy_from_title() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let old = now_ms - 7_200_000;
+        let sessions = json!({"sessions": [
+            {"session_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+             "title": "limen-volatile-guest-aaaa1111", "archived": false,
+             "updated_at_ms": old},
+            {"session_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+             "title": "limen-volatile-scratch-bbbb2222", "archived": false,
+             "updated_at_ms": old},
+            {"session_id": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+             "title": "limen-volatile-unknown-cccc3333", "archived": false,
+             "updated_at_ms": old},
+        ]});
+        let (gateway_url, recorded) = start_fake_noise(lifecycle_responder(sessions, 200)).await;
+        let config = Config {
+            models: vec![
+                decl("guest", ModelKind::Volatile(CloseStrategy::Delete)),
+                decl("scratch", ModelKind::Volatile(CloseStrategy::Archive)),
+            ],
+            ..config_with_web(&base)
+        };
+        let shim = shim_with_web_noise(config, Arc::new(FakeGadget::new()), &gateway_url);
+        shim.client.sweep_orphans().await;
+        let recorded = recorded.lock().unwrap();
+        let closes: Vec<(&str, &str)> = recorded[1..]
+            .iter()
+            .map(|request| {
+                (
+                    request.path.as_str(),
+                    request.body["session_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        // Delete-purge model deletes, archive model and the
+        // unknown model take the global archive default.
+        assert_eq!(
+            closes,
+            [
+                ("/session/delete", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                ("/session/archive", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+                ("/session/archive", "cccccccc-cccc-cccc-cccc-cccccccccccc"),
+            ]
+        );
+    }
 }

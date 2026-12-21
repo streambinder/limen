@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-use crate::config::{CloseStrategy, Config, log};
+use crate::config::{CloseStrategy, Config, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::ImageInput;
 use crate::images::{decode_fs_page, media_refs, write_chunks};
@@ -327,6 +327,52 @@ const SWEEP_FIRST_DELAY: Duration = Duration::from_secs(30);
 /// The orphan sweep period after the first run.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
+/// The backoff before each volatile close retry. The first
+/// close attempt runs inline; a transient tunnel failure
+/// (429, 502, transport) retries in the background on this
+/// schedule, so the response never waits on the retries and
+/// the orphan sweep stays the last resort, not the first.
+const CLOSE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+/// Whether one close failure is transient: a rate limit, a
+/// gateway error, a timeout, or a transport failure below
+/// the lifecycle layer. A refused or malformed lifecycle
+/// answer and a missing credential never retry.
+fn close_is_transient(error: &str) -> bool {
+    if error == MISSING_WEB_CREDENTIAL {
+        return false;
+    }
+    if ["status 429", "status 502", "status 503", "status 504"]
+        .iter()
+        .any(|status| error.contains(status))
+    {
+        return true;
+    }
+    if error.ends_with("timed out") {
+        return true;
+    }
+    // Lifecycle answers carry the `web ` prefix; anything
+    // else is a transport failure from the tunnel connect
+    // or exchange.
+    !error.starts_with("web ")
+}
+
+/// The model name one volatile title carries: the title
+/// minus the prefix and the random suffix. `None` when the
+/// title is not a volatile title shape.
+fn volatile_title_model(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix(VOLATILE_TITLE_PREFIX)?;
+    let (model, suffix) = rest.rsplit_once('-')?;
+    if model.is_empty() || suffix.len() != 8 {
+        return None;
+    }
+    Some(model)
+}
+
 /// How long the media harvest polls session history for
 /// a generated media reference past the finished turn:
 /// the presentation event may land after the reply text.
@@ -483,6 +529,9 @@ pub struct Client<G: Gadget> {
     /// One `fs.write` chunk of the media upload; tests
     /// shrink it to script multi-chunk staging.
     pub upload_chunk_bytes: usize,
+    /// The backoff before each volatile close retry; tests
+    /// shorten it.
+    pub close_retry_delays: Vec<Duration>,
     marks: Arc<Mutex<HashMap<String, MarkWindow>>>,
 }
 
@@ -503,6 +552,7 @@ impl<G: Gadget> Clone for Client<G> {
             harvest_page_bytes: self.harvest_page_bytes,
             harvest_max_image_bytes: self.harvest_max_image_bytes,
             upload_chunk_bytes: self.upload_chunk_bytes,
+            close_retry_delays: self.close_retry_delays.clone(),
             marks: self.marks.clone(),
         }
     }
@@ -534,6 +584,7 @@ impl<G: Gadget + 'static> Client<G> {
             harvest_page_bytes: HARVEST_PAGE_BYTES,
             harvest_max_image_bytes: HARVEST_MAX_IMAGE_BYTES,
             upload_chunk_bytes: UPLOAD_CHUNK_BYTES,
+            close_retry_delays: CLOSE_RETRY_DELAYS.to_vec(),
             marks: Arc::new(Mutex::new(HashMap::new())),
         };
         // The orphan sweep runs beside the refresh loop,
@@ -1089,27 +1140,103 @@ impl<G: Gadget + 'static> Client<G> {
         Ok(session_id)
     }
 
-    /// Close a volatile session per strategy. A failure
-    /// logs one line with operation, adapter, and cause,
-    /// and leaves the session to the orphan sweep; it never
-    /// fails a completed reply.
-    pub async fn close_volatile(&self, session_id: &str, strategy: CloseStrategy) {
-        let outcome = match strategy {
+    /// One close attempt per strategy.
+    async fn attempt_close(&self, session_id: &str, strategy: CloseStrategy) -> Result<(), String> {
+        match strategy {
             CloseStrategy::Archive => self.session_archive(session_id).await,
             CloseStrategy::Delete => self.session_delete(session_id).await,
-        };
-        if outcome.is_ok() {
-            log(&format!(
-                "volatile session closed strategy={} session={session_id}",
-                strategy.name()
-            ));
         }
     }
 
+    /// The close retries after the inline attempt failed
+    /// transiently: one attempt per backoff delay, each
+    /// outcome logged. Exhaustion leaves the session to
+    /// the orphan sweep.
+    async fn retry_close(&self, session_id: &str, strategy: CloseStrategy, first_error: String) {
+        let mut error = first_error;
+        for (index, delay) in self.close_retry_delays.iter().enumerate() {
+            tokio::time::sleep(*delay).await;
+            let attempt = index + 2;
+            match self.attempt_close(session_id, strategy).await {
+                Ok(()) => {
+                    log(&format!(
+                        "volatile session closed strategy={} session={session_id} attempt={attempt}",
+                        strategy.name()
+                    ));
+                    return;
+                }
+                Err(err) => {
+                    log(&format!(
+                        "volatile close retry failed strategy={} session={session_id} attempt={attempt} error={err}",
+                        strategy.name()
+                    ));
+                    if !close_is_transient(&err) {
+                        error = err;
+                        break;
+                    }
+                    error = err;
+                }
+            }
+        }
+        log(&format!(
+            "volatile close exhausted strategy={} session={session_id} error={error}; orphan sweep owns it",
+            strategy.name()
+        ));
+    }
+
+    /// Close a volatile session per strategy. The first
+    /// attempt runs inline; a transient tunnel failure
+    /// retries in the background with bounded backoff, so
+    /// the response never waits on the retries. A final
+    /// failure leaves the session to the orphan sweep; it
+    /// never fails a completed reply.
+    pub async fn close_volatile(&self, session_id: &str, strategy: CloseStrategy) {
+        match self.attempt_close(session_id, strategy).await {
+            Ok(()) => log(&format!(
+                "volatile session closed strategy={} session={session_id}",
+                strategy.name()
+            )),
+            Err(err) if close_is_transient(&err) && !self.close_retry_delays.is_empty() => {
+                log(&format!(
+                    "volatile close retry scheduled strategy={} session={session_id} error={err}",
+                    strategy.name()
+                ));
+                let client = self.clone();
+                let session_id = session_id.to_string();
+                tokio::spawn(async move {
+                    client.retry_close(&session_id, strategy, err).await;
+                });
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The close strategy one orphan title resolves to:
+    /// the declared volatile model the title names, else
+    /// the global default.
+    fn orphan_strategy(&self, title: &str) -> CloseStrategy {
+        let Some(model) = volatile_title_model(title) else {
+            return self.config.volatile_strategy;
+        };
+        self.config
+            .models
+            .iter()
+            .find(|decl| decl.name == model)
+            .and_then(|decl| match decl.kind {
+                ModelKind::Volatile(strategy) => Some(strategy),
+                _ => None,
+            })
+            .unwrap_or(self.config.volatile_strategy)
+    }
+
     /// One orphan sweep: list sessions, remove the orphans
-    /// with the global close strategy, log each removal.
-    /// A list failure logs through the operation and ends
-    /// the sweep; the next period retries.
+    /// with the purge strategy of the model each title
+    /// names (the global default when the model is
+    /// unknown), log each removal. A transient close
+    /// failure retries inline on the close backoff: the
+    /// sweep already runs in the background. A list failure
+    /// logs through the operation and ends the sweep; the
+    /// next period retries.
     pub async fn sweep_orphans(&self) {
         let entries = match self.sessions_list().await {
             Ok(entries) => entries,
@@ -1119,17 +1246,27 @@ impl<G: Gadget + 'static> Client<G> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        for session_id in orphan_ids(&entries, now_ms) {
-            let strategy = self.config.volatile_strategy;
-            let outcome = match strategy {
-                CloseStrategy::Archive => self.session_archive(&session_id).await,
-                CloseStrategy::Delete => self.session_delete(&session_id).await,
-            };
-            if outcome.is_ok() {
-                log(&format!(
+        let orphans: Vec<(String, CloseStrategy)> = orphan_ids(&entries, now_ms)
+            .into_iter()
+            .map(|session_id| {
+                let strategy = entries
+                    .iter()
+                    .find(|entry| entry.session_id == session_id)
+                    .map(|entry| self.orphan_strategy(&entry.title))
+                    .unwrap_or(self.config.volatile_strategy);
+                (session_id, strategy)
+            })
+            .collect();
+        for (session_id, strategy) in orphans {
+            match self.attempt_close(&session_id, strategy).await {
+                Ok(()) => log(&format!(
                     "orphan sweep removed session={session_id} strategy={}",
                     strategy.name()
-                ));
+                )),
+                Err(err) if close_is_transient(&err) => {
+                    self.retry_close(&session_id, strategy, err).await;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -1376,6 +1513,41 @@ mod tests {
             entry("other", "work notes", false, now - bound - 1),
         ];
         assert_eq!(orphan_ids(&entries, now), ["old"]);
+    }
+
+    #[test]
+    fn close_transient_classification() {
+        for error in [
+            "web session.delete failed with status 429",
+            "web session.archive failed with status 502",
+            "web session.delete timed out",
+            "connection reset by peer",
+        ] {
+            assert!(close_is_transient(error), "{error}");
+        }
+        for error in [
+            "web session.delete failed with status 500",
+            "web session.delete failed: refused",
+            "web channel degraded: the gateway refused the tunnel",
+            MISSING_WEB_CREDENTIAL,
+        ] {
+            assert!(!close_is_transient(error), "{error}");
+        }
+    }
+
+    #[test]
+    fn volatile_title_model_cases() {
+        assert_eq!(
+            volatile_title_model("limen-volatile-scratch-aaaa1111"),
+            Some("scratch")
+        );
+        assert_eq!(
+            volatile_title_model("limen-volatile-my_model-bbbb2222"),
+            Some("my_model")
+        );
+        assert_eq!(volatile_title_model("work notes"), None);
+        assert_eq!(volatile_title_model("limen-volatile--aaaa1111"), None);
+        assert_eq!(volatile_title_model("limen-volatile-scratch-short"), None);
     }
 
     #[test]
