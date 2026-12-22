@@ -18,11 +18,14 @@ use crate::replies::ReplyWait;
 /// discovery gives the agent name, lowercased and bound
 /// to the main session. A declared model of the same
 /// name wins and logs the collision. Token scopes are
-/// validated against the exposed models here, because
-/// a scope may name the default. Refuses to start with
-/// no discovered default, no declared model, and no
-/// web credential: a web credential alone lets the
-/// shim start in a web-only configuration, and declared
+/// validated against the exposed models and declared
+/// decision models here, because a scope may name the
+/// default, and a decision model named as the default
+/// refuses startup. Refuses to start with no
+/// discovered default, no declared model or decision
+/// model, and no web credential: a web credential
+/// alone lets the shim start in a web-only
+/// configuration, and declared models or decision
 /// models alone serve through the gadget adapter.
 pub async fn startup<G: Gadget>(config: &mut Config, gadget: &G) -> Result<(), String> {
     let discovered = discover_muse_name(gadget, config.discovery_wait, config.discovery_poll).await;
@@ -36,9 +39,13 @@ pub async fn startup<G: Gadget>(config: &mut Config, gadget: &G) -> Result<(), S
         log(&format!("discovered Muse model `{name}`"));
         config.default_model = Some(name);
     }
-    if config.default_model.is_none() && config.web_cookie.is_none() && config.models.is_empty() {
+    if config.default_model.is_none()
+        && config.web_cookie.is_none()
+        && config.models.is_empty()
+        && config.dms.is_empty()
+    {
         return Err(
-            "no Muse model found: identity discovery failed, SHIM_WEB_COOKIE is not set, and no SHIM_MODEL_<NAME> model is declared"
+            "no Muse model found: identity discovery failed, SHIM_WEB_COOKIE is not set, and no SHIM_MODEL_<NAME> model or SHIM_DM_<NAME> decision model is declared"
                 .to_string(),
         );
     }
@@ -192,6 +199,43 @@ mod tests {
         let gadget = fake_with_identity(None);
         startup(&mut config, &gadget).await.unwrap();
         assert!(config.default_model.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_starts_with_declared_dms_only() {
+        use crate::config::{DmChannel, DmDecl};
+        let mut config = Config {
+            default_model: None,
+            dms: vec![DmDecl {
+                name: "ops".to_string(),
+                channel: DmChannel::Main,
+                prompt: None,
+            }],
+            discovery_wait: Duration::from_secs(0),
+            ..Config::test_default()
+        };
+        let gadget = fake_with_identity(None);
+        startup(&mut config, &gadget).await.unwrap();
+        assert!(config.default_model.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_dm_named_as_default_model() {
+        use crate::config::{DmChannel, DmDecl};
+        let mut config = Config {
+            default_model: None,
+            dms: vec![DmDecl {
+                name: "muse".to_string(),
+                channel: DmChannel::Main,
+                prompt: None,
+            }],
+            discovery_wait: Duration::from_secs(0),
+            ..Config::test_default()
+        };
+        let gadget = fake_with_identity(Some("Muse"));
+        let err = startup(&mut config, &gadget).await.unwrap_err();
+        assert!(err.contains("SHIM_DM_MUSE"), "{err}");
+        assert!(err.contains("default model"), "{err}");
     }
 
     #[tokio::test]

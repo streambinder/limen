@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::client::{Adapter, Client, Operation, candidates, log_failure};
-use crate::config::{ApiKey, CloseStrategy, Config, DmChannel, MAX_WAIT_S, ModelKind, log};
+use crate::config::{ApiKey, CloseStrategy, Config, DmChannel, DmDecl, MAX_WAIT_S, ModelKind, log};
 use crate::decisions::{
     DecisionError, DecisionRequest, MAX_DECISIONS_BODY_BYTES, answers_value, classifier_prompt,
     correction_prompt, parse_request, validate_reply,
@@ -35,7 +35,10 @@ use crate::images::{
     edit_prompt, generation_prompt, image_extension, parse_multipart, video_prompt,
 };
 use crate::json::{is_truthy, py_str, python_dumps};
-use crate::model::{model_list, reachable_names, resolve_session_source, select_omitted_model};
+use crate::model::{
+    model_list, reachable_dm_names, reachable_names, resolve_session_source, select_omitted_dm,
+    select_omitted_model,
+};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
 use crate::responses::{
@@ -719,6 +722,27 @@ enum HybridOutcome {
     Aborted,
 }
 
+/// The decision model one decisions request resolved
+/// to: the name echoed in the response, the session it
+/// binds to, and the prompt that precedes the
+/// classifier instruction. The implicit decision model
+/// carries the resolved model name and prompt.
+struct ResolvedDm {
+    name: String,
+    channel: DmChannel,
+    prompt: Option<String>,
+}
+
+impl ResolvedDm {
+    fn from_decl(decl: &DmDecl) -> ResolvedDm {
+        ResolvedDm {
+            name: decl.name.clone(),
+            channel: decl.channel.clone(),
+            prompt: decl.prompt.clone(),
+        }
+    }
+}
+
 /// The shim: configuration, the generic client over the
 /// web and gadget adapters, and the reply drop. Handlers
 /// call client operations; no handler touches an adapter.
@@ -733,9 +757,12 @@ pub struct Shim<G: Gadget, R: ReplyWait> {
     /// The Videos job store: bounded records and
     /// finished bytes between create and download.
     pub videos: Arc<VideoStore>,
-    /// Serializes classifier turns on a shared
-    /// `SHIM_DM_CHANNEL` session.
-    pub dm_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes classifier turns per shared session
+    /// identity: `main`, a session UUID, or a title
+    /// being resolved. Turns on different sessions run
+    /// in parallel; turns on one session, through any
+    /// decision model bound to it, serialize.
+    pub dm_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 // Manual Clone: the derived one would demand G: Clone and R: Clone,
@@ -748,7 +775,7 @@ impl<G: Gadget, R: ReplyWait> Clone for Shim<G, R> {
             replies: self.replies.clone(),
             conversations: self.conversations.clone(),
             videos: self.videos.clone(),
-            dm_lock: self.dm_lock.clone(),
+            dm_locks: self.dm_locks.clone(),
         }
     }
 }
@@ -767,7 +794,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             replies,
             conversations,
             videos: Arc::new(VideoStore::default()),
-            dm_lock: Arc::new(tokio::sync::Mutex::new(())),
+            dm_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         shim.spawn_conversation_expiry();
         shim
@@ -958,6 +985,119 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }}),
             )))
         }
+    }
+
+    /// Resolve the decision model of one decisions
+    /// request. With decision models declared, the
+    /// `model` field names a decision model: an explicit
+    /// name matched case-insensitively, or the single
+    /// decision model the token reaches when omitted. A
+    /// decision model outside the token scope, and an
+    /// omitted field under a scope that reaches no
+    /// decision model, are denied before any session
+    /// starts. A model name is a named 400: models do
+    /// not classify while decision models are declared.
+    /// An omitted field reaching several decision models
+    /// is a named 400 `model_required`; an unknown name
+    /// is 404 `model_not_found`, as on completions. With
+    /// no decision model declared, one implicit volatile
+    /// decision model serves through model resolution
+    /// exactly as completions resolves it, prompt
+    /// included.
+    fn resolve_dm(
+        &self,
+        body: &serde_json::Map<String, Value>,
+        scope: &Option<HashSet<String>>,
+    ) -> Result<ResolvedDm, Box<HttpResponse>> {
+        if self.config.dms.is_empty() {
+            let model = self.resolve_model(body, scope)?;
+            let prompt = self.declared_prompt(&model);
+            return Ok(ResolvedDm {
+                name: model,
+                channel: DmChannel::Volatile,
+                prompt,
+            });
+        }
+        let model_raw = body
+            .get("model")
+            .map(|v| {
+                if is_truthy(v) {
+                    py_str(v)
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        // Every declared name is lowercase; the request
+        // name is lowercased and matched
+        // case-insensitively.
+        let explicit = model_raw.trim().to_ascii_lowercase();
+        let reachable = reachable_dm_names(&self.config, scope);
+        let pick = |name: &str| {
+            self.config
+                .dms
+                .iter()
+                .find(|dm| dm.name == name)
+                .map(ResolvedDm::from_decl)
+        };
+        if explicit.is_empty() {
+            return match select_omitted_dm(&reachable) {
+                Some(name) => Ok(pick(&name).expect("reachable decision model is declared")),
+                None if reachable.is_empty() => Err(Box::new(deny())),
+                None => Err(Box::new(json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"error": {
+                        "message": "no model specified and the token reaches several decision models; name one in the model field",
+                        "type": "invalid_request_error",
+                        "param": "model",
+                        "code": "model_required",
+                    }}),
+                ))),
+            };
+        }
+        if reachable.contains(&explicit) {
+            return Ok(pick(&explicit).expect("reachable decision model is declared"));
+        }
+        if self.config.dms.iter().any(|dm| dm.name == explicit) {
+            // A real decision model outside the token
+            // scope.
+            return Err(Box::new(deny()));
+        }
+        if crate::model::exposed_names(&self.config).contains(&explicit) {
+            // A model name while decision models are
+            // declared: models do not classify.
+            return Err(Box::new(json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"error": {
+                    "message": format!("The model `{explicit}` is a model, not a decision model; name a decision model in the model field"),
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found",
+                }}),
+            )));
+        }
+        // Unknown names, slash forms included, do not
+        // exist.
+        Err(Box::new(json_response(
+            StatusCode::NOT_FOUND,
+            &json!({"error": {
+                "message": format!("The model `{explicit}` does not exist"),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found",
+            }}),
+        )))
+    }
+
+    /// The serialization lock of one shared session
+    /// identity, created on first use.
+    fn dm_lock(&self, identity: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.dm_locks
+            .lock()
+            .unwrap()
+            .entry(identity.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn responses_error(error: ResponseError) -> HttpResponse {
@@ -2262,16 +2402,18 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
 
     /// The classifier decisions endpoint: the Decisions
     /// shape in, typed answers with probabilities out.
-    /// Auth and model resolution match completions
-    /// exactly, the omitted-model precedence included.
-    /// Requests run in the `SHIM_DM_CHANNEL` session:
-    /// a fresh volatile session deleted after the
-    /// request by default, or a shared main, UUID, or
-    /// title session the operator configured, serialized
-    /// and never deleted. A shared session keeps the
-    /// state in its transcript; the operator chose that
-    /// isolation trade. The model channel never decides
-    /// this.
+    /// The `model` field names a declared decision
+    /// model, authorized against token scope; with no
+    /// decision model declared, one implicit volatile
+    /// decision model serves through model resolution.
+    /// A volatile decision model runs each request in a
+    /// fresh session deleted after it. A main, UUID, or
+    /// title decision model runs in that shared session:
+    /// turns serialize per session identity, held
+    /// through correction turns, and the session is
+    /// never deleted. A shared session keeps the state
+    /// in its transcript; the operator chose that
+    /// isolation trade.
     /// One turn answers the whole batch. A reply that
     /// does not validate gets at most two correction
     /// turns for the failed questions only, then a named
@@ -2305,14 +2447,25 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Ok(request) => request,
             Err(error) => return Self::decision_error(error),
         };
-        let model = match self.resolve_model(&body, &scope) {
-            Ok(model) => model,
+        // Authorization completes before any session
+        // starts too: a denied token starts nothing.
+        let resolved = match self.resolve_dm(&body, &scope) {
+            Ok(resolved) => resolved,
             Err(response) => return *response,
         };
+        let model = resolved.name.clone();
         let (noul, choice, score) = request.counts();
-        let instruction = self.with_model_prompt(&model, classifier_prompt(&request));
+        let instruction = Self::with_prompt(resolved.prompt.clone(), classifier_prompt(&request));
         let deadline = started + self.config.decisions_timeout;
-        // Resolve the DM channel session. Volatile
+        let timeout = || {
+            log(&format!(
+                "decisions timeout model={model} noul={noul} choice={choice} \
+                 score={score} in {:.1}s",
+                started.elapsed().as_secs_f32(),
+            ));
+            Self::decision_error(Self::decisions_timeout_error())
+        };
+        // Resolve the decision model session. Volatile
         // creation and title resolution run on their own
         // task under the deadline. A volatile start that
         // lands past the deadline deletes through a
@@ -2321,26 +2474,18 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         // missing-credential error: the gadget credential
         // cannot create or resolve sessions. Main and a
         // configured UUID need no lifecycle call, so the
-        // gadget candidate serves them. Shared channels
-        // serialize on one lock, held through correction
-        // turns, and never delete their session.
+        // gadget candidate serves them. Shared sessions
+        // serialize on the lock of their session
+        // identity, so two decision models bound to one
+        // session serialize and different sessions run
+        // in parallel.
+        let acquire = |identity: String| {
+            let lock = self.dm_lock(&identity);
+            async move { tokio::time::timeout_at(deadline.into(), lock.lock_owned()).await }
+        };
         let mut guard: Option<VolatileGuard<G>> = None;
         let mut dm_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
-        if self.config.dm_channel.is_shared() {
-            match tokio::time::timeout_at(deadline.into(), self.dm_lock.clone().lock_owned()).await
-            {
-                Ok(guard) => dm_guard = Some(guard),
-                Err(_) => {
-                    log(&format!(
-                        "decisions timeout model={model} noul={noul} choice={choice} \
-                         score={score} in {:.1}s",
-                        started.elapsed().as_secs_f32(),
-                    ));
-                    return Self::decision_error(Self::decisions_timeout_error());
-                }
-            }
-        }
-        let session_id: Option<String> = match &self.config.dm_channel {
+        let session_id: Option<String> = match &resolved.channel {
             DmChannel::Volatile => {
                 let client = self.client.clone();
                 let create_model = model.clone();
@@ -2372,23 +2517,41 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                                     .await;
                             }
                         });
-                        log(&format!(
-                            "decisions timeout model={model} noul={noul} choice={choice} \
-                             score={score} in {:.1}s",
-                            started.elapsed().as_secs_f32(),
-                        ));
-                        return Self::decision_error(Self::decisions_timeout_error());
+                        return timeout();
                     }
                 }
             }
-            DmChannel::Main => None,
-            DmChannel::Session(uuid) => Some(uuid.clone()),
+            DmChannel::Main => {
+                match acquire("main".to_string()).await {
+                    Ok(guard) => dm_guard = Some(guard),
+                    Err(_) => return timeout(),
+                }
+                None
+            }
+            DmChannel::Session(uuid) => {
+                match acquire(uuid.clone()).await {
+                    Ok(guard) => dm_guard = Some(guard),
+                    Err(_) => return timeout(),
+                }
+                Some(uuid.clone())
+            }
             DmChannel::Title(title) => {
+                // Resolution serializes per title, so
+                // concurrent first requests create one
+                // session; the turn then serializes on
+                // the resolved session identity, shared
+                // with any decision model bound to that
+                // session by UUID.
+                let resolve_guard = match acquire(format!("title:{title}")).await {
+                    Ok(guard) => guard,
+                    Err(_) => return timeout(),
+                };
                 let client = self.client.clone();
                 let title = title.clone();
                 let mut resolve = tokio::spawn(async move { client.resolve_title(&title).await });
-                match tokio::time::timeout_at(deadline.into(), &mut resolve).await {
-                    Ok(Ok(Ok(session_id))) => Some(session_id),
+                let session_id = match tokio::time::timeout_at(deadline.into(), &mut resolve).await
+                {
+                    Ok(Ok(Ok(session_id))) => session_id,
                     Ok(Ok(Err(message))) => {
                         return Self::decision_error(Self::decisions_backend_error(message));
                     }
@@ -2397,15 +2560,14 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                             "classifier session resolution failed".to_string(),
                         ));
                     }
-                    Err(_) => {
-                        log(&format!(
-                            "decisions timeout model={model} noul={noul} choice={choice} \
-                             score={score} in {:.1}s",
-                            started.elapsed().as_secs_f32(),
-                        ));
-                        return Self::decision_error(Self::decisions_timeout_error());
-                    }
+                    Err(_) => return timeout(),
+                };
+                drop(resolve_guard);
+                match acquire(session_id.clone()).await {
+                    Ok(guard) => dm_guard = Some(guard),
+                    Err(_) => return timeout(),
                 }
+                Some(session_id)
             }
         };
         let outcome = tokio::time::timeout_at(
@@ -2578,17 +2740,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     /// A declared model prompt precedes the image
     /// instruction, as on completions.
     fn with_model_prompt(&self, model: &str, instruction: String) -> String {
-        let custom_prompt = self
-            .config
-            .models
-            .iter()
-            .find(|decl| decl.name == model)
-            .and_then(|decl| {
-                decl.prompt
-                    .clone()
-                    .or_else(|| self.config.model_prompts.get(&decl.name).cloned())
-            });
-        match custom_prompt {
+        Self::with_prompt(self.declared_prompt(model), instruction)
+    }
+
+    /// A declared prompt precedes the instruction as a
+    /// system line. No prompt leaves it unchanged.
+    fn with_prompt(prompt: Option<String>, instruction: String) -> String {
+        match prompt {
             Some(custom) => format!("system: {custom}\n\n{instruction}"),
             None => instruction,
         }
@@ -4360,7 +4518,7 @@ impl Stream for FrameStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, ModelDecl};
+    use crate::config::{Config, DmDecl, ModelDecl};
     use crate::gadget::fake::{FakeGadget, io_error};
     use crate::gadget::{GadgetError, SocketItem};
     use crate::noise::tests::{
@@ -9158,6 +9316,14 @@ mod tests {
         }
     }
 
+    fn dm_decl(name: &str, channel: DmChannel) -> DmDecl {
+        DmDecl {
+            name: name.to_string(),
+            channel,
+            prompt: None,
+        }
+    }
+
     /// A tunnel responder for the session lifecycle routes:
     /// start answers the volatile id, list answers the
     /// scripted sessions, archive and delete answer the
@@ -10752,13 +10918,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_decisions_main_channel_gadget_only() {
+    async fn post_decisions_main_dm_gadget_only() {
         // No web credential: main needs no lifecycle
         // call, so the gadget candidate serves and the
         // shared session is never deleted.
         let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
         let config = Config {
-            dm_channel: DmChannel::Main,
+            dms: vec![dm_decl("ops", DmChannel::Main)],
             ..config_open()
         };
         let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
@@ -10770,10 +10936,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_decisions_uuid_channel_gadget_only() {
+    async fn post_decisions_uuid_dm_gadget_only() {
         let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
         let config = Config {
-            dm_channel: DmChannel::Session(THREAD_ID.to_string()),
+            dms: vec![dm_decl("ops", DmChannel::Session(THREAD_ID.to_string()))],
             ..config_open()
         };
         let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
@@ -10785,10 +10951,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_decisions_title_channel_without_web_fails_explicitly() {
+    async fn post_decisions_title_dm_without_web_fails_explicitly() {
         let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
         let config = Config {
-            dm_channel: DmChannel::Title("classifier".to_string()),
+            dms: vec![dm_decl("ops", DmChannel::Title("classifier".to_string()))],
             ..config_open()
         };
         let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
@@ -10806,7 +10972,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_decisions_title_channel_web_reuses_and_never_deletes() {
+    async fn post_decisions_title_dm_web_reuses_and_never_deletes() {
         let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
         let sessions = json!({"sessions": [
             {"session_id": THREAD_ID, "title": "classifier",
@@ -10815,7 +10981,7 @@ mod tests {
         let (gateway_url, recorded) = start_fake_noise(lifecycle_responder(sessions, 200)).await;
         let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
         let config = Config {
-            dm_channel: DmChannel::Title("classifier".to_string()),
+            dms: vec![dm_decl("ops", DmChannel::Title("classifier".to_string()))],
             ..config_with_web(&base)
         };
         let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
@@ -10831,14 +10997,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_decisions_shared_channel_serializes_turns() {
+    async fn post_decisions_shared_dm_serializes_turns() {
         let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
             Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
             Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
         ]));
         *gadget.ask_sleep.lock().unwrap() = Duration::from_millis(300);
         let config = Config {
-            dm_channel: DmChannel::Main,
+            dms: vec![dm_decl("ops", DmChannel::Main)],
             ..config_open()
         };
         let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
@@ -10877,6 +11043,313 @@ mod tests {
         assert_eq!(status, 502, "{}", String::from_utf8_lossy(&raw));
         assert_eq!(json_body(&raw)["error"]["code"], "backend_error");
         assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_dm_scope_grants_and_denies() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let mut triage = dm_decl("triage", DmChannel::Volatile);
+        triage.prompt = Some("Judge only the state.".to_string());
+        let config = Config {
+            api_keys: vec![
+                scoped_key("dmkey", &["triage"]),
+                scoped_key("guestkey", &["guest"]),
+                scoped_key("emptykey", &[]),
+                api_key("fullkey"),
+            ],
+            models: vec![decl("guest", ModelKind::Volatile(CloseStrategy::Delete))],
+            dms: vec![triage],
+            // The global volatile strategy archives; a
+            // volatile decision model still deletes.
+            volatile_strategy: CloseStrategy::Archive,
+            ..config_with_web(&base)
+        };
+        let (server, recorded, gadget) = decisions_server(
+            config,
+            vec![DECISIONS_REPLY, DECISIONS_REPLY, DECISIONS_REPLY],
+        )
+        .await;
+        let named = |name: &str| {
+            DECISIONS_BODY.replace("\"state\"", &format!("\"model\": \"{name}\", \"state\""))
+        };
+        // A model-only token classifies nothing, named
+        // or omitted, and an empty scope authorizes
+        // nothing. Denial starts no session.
+        for (body, key) in [
+            (DECISIONS_BODY.to_string(), "guestkey"),
+            (named("triage"), "guestkey"),
+            (DECISIONS_BODY.to_string(), "emptykey"),
+            (named("triage"), "emptykey"),
+        ] {
+            let (status, _, raw) = decisions_post(
+                server.port,
+                &body,
+                &[("Authorization", &format!("Bearer {key}"))],
+            )
+            .await;
+            assert_eq!(status, 403, "{key}");
+            assert_denied(&raw);
+        }
+        // A model name while decision models are
+        // declared is a named 400, in scope or not. An
+        // unknown name is 404, as on completions.
+        for (name, key, status_want) in [
+            ("guest", "guestkey", 400),
+            ("guest", "dmkey", 400),
+            ("muse", "fullkey", 400),
+            ("nope", "dmkey", 404),
+        ] {
+            let (status, _, raw) = decisions_post(
+                server.port,
+                &named(name),
+                &[("Authorization", &format!("Bearer {key}"))],
+            )
+            .await;
+            assert_eq!(status, status_want, "{name} {key}");
+            assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
+        }
+        assert!(recorded.lock().unwrap().is_empty());
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        // The DM-scoped token classifies: explicit name
+        // in any case, omitted name under the single
+        // reachable decision model, and the unscoped
+        // token naming it. The name echoes lowercase.
+        for (body, key) in [
+            (named("TRIAGE"), "dmkey"),
+            (DECISIONS_BODY.to_string(), "dmkey"),
+            (named("triage"), "fullkey"),
+        ] {
+            let (status, _, raw) = decisions_post(
+                server.port,
+                &body,
+                &[("Authorization", &format!("Bearer {key}"))],
+            )
+            .await;
+            assert_eq!(status, 200, "{key}: {}", String::from_utf8_lossy(&raw));
+            assert_eq!(json_body(&raw)["model"], "triage");
+        }
+        // Every volatile session deletes, never
+        // archives, and carries the decisions title.
+        // Deletes close in the background; wait for all
+        // three to land.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while noise_paths(&recorded)
+            .iter()
+            .filter(|path| *path == "/session/delete")
+            .count()
+            < 3
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let paths = noise_paths(&recorded);
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/start")
+                .count(),
+            3,
+            "{paths:?}"
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/delete")
+                .count(),
+            3,
+            "{paths:?}"
+        );
+        assert!(!paths.iter().any(|path| path == "/session/archive"));
+        let rename = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.path == "/session/rename")
+            .unwrap()
+            .clone();
+        assert!(
+            rename.body["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("limen-decisions-triage-"),
+            "{}",
+            rename.body["title"]
+        );
+        // The decision model prompt precedes the
+        // classifier instruction on every request.
+        {
+            let asks = gadget.ask_calls.lock().unwrap();
+            assert_eq!(asks.len(), 3);
+            assert!(
+                asks.iter()
+                    .all(|ask| ask.0.starts_with("system: Judge only the state.")),
+                "{}",
+                asks[0].0
+            );
+        }
+        // Decision models never list as models: the
+        // DM-scoped token lists nothing, the model
+        // token lists its model only.
+        let (status, _, raw) = http_request(
+            server.port,
+            "GET",
+            "/v1/models",
+            None,
+            &[("Authorization", "Bearer dmkey")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(json_body(&raw)["data"].as_array().unwrap().is_empty());
+        let (status, _, raw) = http_request(
+            server.port,
+            "GET",
+            "/v1/models",
+            None,
+            &[("Authorization", "Bearer guestkey")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let data = json_body(&raw)["data"].clone();
+        assert_eq!(data.as_array().unwrap().len(), 1);
+        assert_eq!(data[0]["id"], "guest");
+    }
+
+    #[tokio::test]
+    async fn post_decisions_omitted_dm_several_reachable_is_400() {
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+        ]));
+        let mut audit = dm_decl("audit", DmChannel::Session(THREAD_ID.to_string()));
+        audit.prompt = Some("Audit the state.".to_string());
+        let config = Config {
+            dms: vec![audit, dm_decl("ops", DmChannel::Main)],
+            ..config_open()
+        };
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        // Several reachable decision models and no
+        // name: a named 400, no turn. There is no
+        // default decision model.
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 400);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_required");
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        // An explicit name selects its session, in any
+        // case, echoed lowercase. The prompt precedes
+        // the instruction on the shared session too.
+        let body = DECISIONS_BODY.replace("\"state\"", "\"model\": \"AUDIT\", \"state\"");
+        let (status, _, raw) = decisions_post(server.port, &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["model"], "audit");
+        let body = DECISIONS_BODY.replace("\"state\"", "\"model\": \"ops\", \"state\"");
+        let (status, _, raw) = decisions_post(server.port, &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["model"], "ops");
+        {
+            let asks = gadget.ask_calls.lock().unwrap();
+            assert_eq!(asks.len(), 2);
+            assert_eq!(asks[0].1.as_deref(), Some(THREAD_ID));
+            assert!(
+                asks[0].0.starts_with("system: Audit the state."),
+                "{}",
+                asks[0].0
+            );
+            assert_eq!(asks[1].1, None);
+        }
+        // A decision model name is not a model: the
+        // completions surface answers 404, and the
+        // models list holds models only.
+        let (status, _, raw) = post(
+            server.port,
+            r#"{"model": "audit", "messages": [{"role": "user", "content": "hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
+        let (status, _, raw) = http_request(server.port, "GET", "/v1/models", None, &[]).await;
+        assert_eq!(status, 200);
+        let data = json_body(&raw)["data"].clone();
+        assert_eq!(data.as_array().unwrap().len(), 1);
+        assert_eq!(data[0]["id"], "muse");
+    }
+
+    #[tokio::test]
+    async fn post_decisions_dm_sessions_parallel_and_serialize() {
+        let other = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+        ]));
+        *gadget.ask_sleep.lock().unwrap() = Duration::from_millis(300);
+        let config = Config {
+            dms: vec![
+                dm_decl("alias", DmChannel::Session(THREAD_ID.to_string())),
+                dm_decl("one", DmChannel::Session(THREAD_ID.to_string())),
+                dm_decl("two", DmChannel::Session(other.to_string())),
+            ],
+            ..config_open()
+        };
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let named = |name: &str| {
+            DECISIONS_BODY.replace("\"state\"", &format!("\"model\": \"{name}\", \"state\""))
+        };
+        // Two decision models on two sessions classify
+        // in parallel: two 300ms turns overlap.
+        let one = named("one");
+        let two = named("two");
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            decisions_post(server.port, &one, &[]),
+            decisions_post(server.port, &two, &[]),
+        );
+        assert_eq!(first.0, 200);
+        assert_eq!(second.0, 200);
+        assert!(
+            started.elapsed() < Duration::from_millis(550),
+            "turns serialized across sessions: {:?}",
+            started.elapsed()
+        );
+        // Two decision models on one session serialize:
+        // the lock is per session, not per name.
+        let alias = named("alias");
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            decisions_post(server.port, &one, &[]),
+            decisions_post(server.port, &alias, &[]),
+        );
+        assert_eq!(first.0, 200);
+        assert_eq!(second.0, 200);
+        assert!(
+            started.elapsed() >= Duration::from_millis(550),
+            "turns overlapped in one session: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_volatile_dm_without_web_fails_explicitly() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
+        let config = Config {
+            dms: vec![dm_decl("triage", DmChannel::Volatile)],
+            ..config_open()
+        };
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let body = DECISIONS_BODY.replace("\"state\"", "\"model\": \"triage\", \"state\"");
+        let (status, _, raw) = decisions_post(server.port, &body, &[]).await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("web credential not configured"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

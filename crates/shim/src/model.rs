@@ -81,6 +81,33 @@ pub fn reachable_names(config: &Config, scope: &Option<HashSet<String>>) -> Vec<
         .collect()
 }
 
+/// The decision models one token may reach: the
+/// declared names in declaration order, narrowed by the
+/// token scope over the union namespace. `None` scope
+/// reaches every declared decision model.
+pub fn reachable_dm_names(config: &Config, scope: &Option<HashSet<String>>) -> Vec<String> {
+    config
+        .dms
+        .iter()
+        .map(|dm| dm.name.clone())
+        .filter(|name| scope.as_ref().is_none_or(|scope| scope.contains(name)))
+        .collect()
+}
+
+/// Select the decision model for a request that omits
+/// it: the single reachable decision model of the
+/// token. A declared registry has no default decision
+/// model, so several reachable names pick none and the
+/// handler answers the named error. An explicit name
+/// never reaches this function: it wins before
+/// selection.
+pub fn select_omitted_dm(reachable: &[String]) -> Option<String> {
+    match reachable {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
 /// Select the model for a request that omits it, by
 /// precedence: the single reachable model of the token,
 /// then the default model when the token reaches it.
@@ -120,7 +147,7 @@ pub fn model_list(names: &[String], context_window: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CloseStrategy, ModelDecl, ModelKind};
+    use crate::config::{CloseStrategy, DmChannel, DmDecl, ModelDecl, ModelKind};
 
     fn decl(name: &str) -> ModelDecl {
         ModelDecl {
@@ -204,6 +231,49 @@ mod tests {
         assert_eq!(reachable_names(&config, &guest), ["guest"]);
         let empty = Some(HashSet::new());
         assert!(reachable_names(&config, &empty).is_empty());
+    }
+
+    #[test]
+    fn reachable_dm_names_filtered_by_scope() {
+        let config = Config {
+            dms: vec![
+                DmDecl {
+                    name: "audit".to_string(),
+                    channel: DmChannel::Main,
+                    prompt: None,
+                },
+                DmDecl {
+                    name: "triage".to_string(),
+                    channel: DmChannel::Volatile,
+                    prompt: None,
+                },
+            ],
+            ..config()
+        };
+        assert_eq!(reachable_dm_names(&config, &None), ["audit", "triage"]);
+        let triage = Some(HashSet::from(["triage".to_string()]));
+        assert_eq!(reachable_dm_names(&config, &triage), ["triage"]);
+        // A model-only scope reaches no decision model.
+        let guest = Some(HashSet::from(["guest".to_string()]));
+        assert!(reachable_dm_names(&config, &guest).is_empty());
+        let empty = Some(HashSet::new());
+        assert!(reachable_dm_names(&config, &empty).is_empty());
+        // Decision models never join the model listing.
+        assert_eq!(
+            reachable_names(&config, &None),
+            ["muse", "guest", "scratch"]
+        );
+    }
+
+    #[test]
+    fn select_omitted_dm_single_reachable_only() {
+        let names = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            select_omitted_dm(&names(&["triage"])),
+            Some("triage".to_string())
+        );
+        assert_eq!(select_omitted_dm(&names(&["audit", "triage"])), None);
+        assert_eq!(select_omitted_dm(&names(&[])), None);
     }
 
     #[test]

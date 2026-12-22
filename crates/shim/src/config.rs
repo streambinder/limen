@@ -116,9 +116,12 @@ pub struct Config {
     /// Deadline of one classifier decision request,
     /// from `SHIM_DECISIONS_TIMEOUT_S`.
     pub decisions_timeout: Duration,
-    /// The session classifier decisions run in, from
-    /// `SHIM_DM_CHANNEL`. Volatile unless configured.
-    pub dm_channel: DmChannel,
+    /// Decision models the operator declares through
+    /// `SHIM_DM_<NAME>` keys, sorted by exposed name.
+    /// Empty means one implicit volatile decision model
+    /// serves classifier decisions through model
+    /// resolution.
+    pub dms: Vec<DmDecl>,
 }
 
 /// The session classifier decisions run in. The values
@@ -143,6 +146,17 @@ impl DmChannel {
     pub fn is_shared(&self) -> bool {
         !matches!(self, DmChannel::Volatile)
     }
+}
+
+/// One decision model the operator declares: the
+/// exposed name, the session it binds to, and its
+/// prompt. The name is disjoint from every model name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmDecl {
+    pub name: String,
+    pub channel: DmChannel,
+    /// The prompt from `SHIM_DM_<NAME>_PROMPT`, if set.
+    pub prompt: Option<String>,
 }
 
 /// How a volatile session closes at the end of its request.
@@ -212,7 +226,7 @@ impl Default for Config {
             responses_max_conversations: DEFAULT_RESPONSES_MAX_CONVERSATIONS,
             responses_idle_ttl: Duration::from_secs(DEFAULT_RESPONSES_IDLE_TTL_S),
             decisions_timeout: Duration::from_secs(DEFAULT_DECISIONS_TIMEOUT_S),
-            dm_channel: DmChannel::Volatile,
+            dms: Vec::new(),
         }
     }
 }
@@ -280,8 +294,9 @@ pub fn parse_model_prompts(
 }
 
 /// One API key with its optional scope: `None` is full
-/// access, `Some` holds the model names the key may
-/// reach. An empty set authorizes nothing.
+/// access, `Some` holds the model and decision model
+/// names the key may reach, in one set over the union
+/// namespace. An empty set authorizes nothing.
 #[derive(Debug, Clone)]
 pub struct ApiKey {
     pub key: String,
@@ -289,18 +304,19 @@ pub struct ApiKey {
 }
 
 /// Parse `SHIM_API_KEYS`: comma-separated items, each a
-/// key or a key with a model scope. The scope form
-/// `key=model1+model2` limits the key to those models;
-/// the default model is named like any other. Scope
-/// names are lowercased. A token may contain only
-/// letters, digits, and `-._~/`. A colon scope, a
-/// duplicate key value, an empty key, or a token
-/// outside that set fails startup, so a misconfigured
-/// key never silently opens or closes access. Errors
-/// name the entry and scope, never the token value.
-/// Scope names are validated against the exposed
-/// models at startup, after discovery names the
-/// default model.
+/// key or a key with a scope. The scope form
+/// `key=name1+name2` limits the key to those models and
+/// decision models, in one set over the union
+/// namespace; the default model is named like any
+/// other. Scope names are lowercased. A token may
+/// contain only letters, digits, and `-._~/`. A colon
+/// scope, a duplicate key value, an empty key, or a
+/// token outside that set fails startup, so a
+/// misconfigured key never silently opens or closes
+/// access. Errors name the entry and scope, never the
+/// token value. Scope names are validated against the
+/// exposed models and declared decision models at
+/// startup, after discovery names the default model.
 pub fn parse_api_keys(raw: &str) -> Result<Vec<ApiKey>, String> {
     let mut keys = Vec::new();
     for (index, item) in raw.split(',').enumerate() {
@@ -317,7 +333,7 @@ pub fn parse_api_keys(raw: &str) -> Result<Vec<ApiKey>, String> {
             (key, Some(set))
         } else if item.contains(':') {
             return Err(format!(
-                "SHIM_API_KEYS entry {entry} uses a colon scope, which is not supported; scope by model as key=model1+model2"
+                "SHIM_API_KEYS entry {entry} uses a colon scope, which is not supported; scope by name as key=name1+name2"
             ));
         } else {
             (item, None)
@@ -376,20 +392,50 @@ fn validate_api_token(
     }
 }
 
-/// Validate every token scope against the exposed
-/// models: the declared names plus the default model
-/// when discovery named it. A scope naming anything
+/// Refuse a name declared as both a model and a
+/// decision model. The two namespaces are disjoint, so
+/// a scope name and a request name each mean one
+/// thing.
+pub fn check_declared_name_collisions(models: &[ModelDecl], dms: &[DmDecl]) -> Result<(), String> {
+    for dm in dms {
+        if models.iter().any(|model| model.name == dm.name) {
+            let upper = dm.name.to_ascii_uppercase();
+            return Err(format!(
+                "{:?} is declared as both a model (SHIM_MODEL_{upper}) and a decision model (SHIM_DM_{upper}); model and decision model names must be disjoint",
+                dm.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the name namespaces and every token scope
+/// after discovery names the default model: a decision
+/// model named as the default model refuses startup,
+/// and a scope may name declared models, declared
+/// decision models, and the default model, in one set
+/// over the union namespace. A scope naming anything
 /// else refuses startup, so a typo cannot silently
 /// widen or narrow access.
 pub fn validate_scopes(config: &Config) -> Result<(), String> {
+    check_declared_name_collisions(&config.models, &config.dms)?;
+    if let Some(default) = &config.default_model
+        && config.dms.iter().any(|dm| &dm.name == default)
+    {
+        let upper = default.to_ascii_uppercase();
+        return Err(format!(
+            "SHIM_DM_{upper} declares {default:?}, which is also the discovered default model; model and decision model names must be disjoint"
+        ));
+    }
     for key in &config.api_keys {
         let Some(scope) = &key.scope else { continue };
         for name in scope {
-            let declared = config.models.iter().any(|model| &model.name == name);
+            let declared = config.models.iter().any(|model| &model.name == name)
+                || config.dms.iter().any(|dm| &dm.name == name);
             let default = config.default_model.as_deref() == Some(name.as_str());
             if !declared && !default {
                 return Err(format!(
-                    "SHIM_API_KEYS scope names an undeclared model {name:?}"
+                    "SHIM_API_KEYS scope names an undeclared model or decision model {name:?}"
                 ));
             }
         }
@@ -449,16 +495,23 @@ fn parse_model_value(
     ))
 }
 
-/// Parse `SHIM_DM_CHANNEL`: `volatile` (the default,
-/// also empty), `main`, `session:<uuid>`, a bare uuid,
-/// or `title:<session title>`, like a model channel
-/// value. `volatile:delete` is accepted as the same
-/// volatile channel; any other value fails startup
-/// with a named error.
-pub fn parse_dm_channel(raw: &str) -> Result<DmChannel, String> {
+/// Parse one `SHIM_DM_<NAME>` value: `volatile` or
+/// `volatile:delete` for a fresh session per request,
+/// deleted on every exit, `main`, `session:<uuid>`, a
+/// bare uuid, or `title:<session title>` for a shared
+/// session. Decision state is deleted, never archived:
+/// `volatile:archive` fails startup, and the global
+/// volatile strategy never applies. Anything else is a
+/// named error.
+fn parse_dm_value(key: &str, raw: &str) -> Result<DmChannel, String> {
     let value = raw.trim();
     match value {
-        "" | "volatile" | "volatile:delete" => return Ok(DmChannel::Volatile),
+        "volatile" | "volatile:delete" => return Ok(DmChannel::Volatile),
+        "volatile:archive" => {
+            return Err(format!(
+                "{key}={value:?} archives decision state; decision sessions are deleted, use volatile"
+            ));
+        }
         "main" => return Ok(DmChannel::Main),
         _ => {}
     }
@@ -467,43 +520,53 @@ pub fn parse_dm_channel(raw: &str) -> Result<DmChannel, String> {
         if is_uuid(&uuid) {
             return Ok(DmChannel::Session(uuid));
         }
-        return Err(format!(
-            "SHIM_DM_CHANNEL session value is not a UUID: {uuid:?}"
-        ));
+        return Err(format!("{key} session value is not a UUID: {uuid:?}"));
     }
     if let Some(title) = value.strip_prefix("title:") {
         let title = title.trim();
         if !title.is_empty() {
             return Ok(DmChannel::Title(title.to_string()));
         }
-        return Err("SHIM_DM_CHANNEL title value is empty".to_string());
+        return Err(format!("{key} title value is empty"));
     }
     let uuid = value.to_ascii_lowercase();
     if is_uuid(&uuid) {
         return Ok(DmChannel::Session(uuid));
     }
     Err(format!(
-        "SHIM_DM_CHANNEL={value:?} is not volatile, main, session:<uuid>, a uuid, or title:<title>"
+        "{key}={value:?} is not volatile, main, session:<uuid>, a uuid, or title:<title>"
     ))
 }
 
-/// Parse the `SHIM_MODEL_<NAME>` declarations from an
-/// environment iterator. The exposed name is the suffix
-/// in lowercase; letters, digits, and underscores only.
-/// A `SHIM_MODEL_<NAME>_PROMPT` key carries the prompt
-/// of the named model: the model must be declared, the
-/// prompt non-empty. Declarations come back sorted by
-/// name, so the models list is deterministic. A
-/// duplicate name, an invalid name, or an invalid value
-/// fails startup.
-pub fn parse_model_declarations(
+/// One parsed declaration: the exposed name, the
+/// parsed value, and the prompt companion, if set.
+struct Declaration<V> {
+    name: String,
+    value: V,
+    prompt: Option<String>,
+}
+
+/// Parse the declarations under one environment prefix,
+/// the shared grammar of models and decision models.
+/// The exposed name is the suffix in lowercase; letters,
+/// digits, and underscores only, underscores preserved.
+/// A `<prefix><NAME>_PROMPT` key carries the prompt of
+/// the named declaration, so a name ending in `_PROMPT`
+/// cannot be declared: the declaration must exist, the
+/// prompt is trimmed and non-empty, and one prompt per
+/// declaration. Declarations come back sorted by name.
+/// A duplicate name in any case, an invalid name, or an
+/// invalid value fails startup with a named error.
+fn parse_declarations<V>(
     vars: impl Iterator<Item = (String, String)>,
-    default_strategy: CloseStrategy,
-) -> Result<Vec<ModelDecl>, String> {
-    let mut models: Vec<ModelDecl> = Vec::new();
+    prefix: &str,
+    noun: &str,
+    mut parse_value: impl FnMut(&str, &str) -> Result<V, String>,
+) -> Result<Vec<Declaration<V>>, String> {
+    let mut declarations: Vec<Declaration<V>> = Vec::new();
     let mut prompts: Vec<(String, String, String)> = Vec::new();
     for (key, value) in vars {
-        let Some(suffix) = key.strip_prefix("SHIM_MODEL_") else {
+        let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
         };
         if suffix.is_empty()
@@ -511,11 +574,11 @@ pub fn parse_model_declarations(
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return Err(format!("{key} is not a valid model declaration name"));
+            return Err(format!("{key} is not a valid {noun} declaration name"));
         }
         if let Some(base) = suffix.strip_suffix("_PROMPT") {
             if base.is_empty() {
-                return Err(format!("{key} is not a valid model declaration name"));
+                return Err(format!("{key} is not a valid {noun} declaration name"));
             }
             let prompt = value.trim().to_string();
             if prompt.is_empty() {
@@ -526,27 +589,86 @@ pub fn parse_model_declarations(
             continue;
         }
         let name = suffix.to_ascii_lowercase();
-        if models.iter().any(|model| model.name == name) {
-            return Err(format!("SHIM_MODEL_ declares {name:?} twice"));
+        if declarations.iter().any(|decl| decl.name == name) {
+            return Err(format!("{prefix} declares {name:?} twice"));
         }
-        let kind = parse_model_value(&key, &value, default_strategy)?;
-        models.push(ModelDecl {
+        let value = parse_value(&key, &value)?;
+        declarations.push(Declaration {
             name,
-            kind,
+            value,
             prompt: None,
         });
     }
     for (key, name, prompt) in prompts {
-        let Some(model) = models.iter_mut().find(|model| model.name == name) else {
-            return Err(format!("{key} has no declared model {name:?}"));
+        let Some(decl) = declarations.iter_mut().find(|decl| decl.name == name) else {
+            return Err(format!("{key} has no declared {noun} {name:?}"));
         };
-        if model.prompt.is_some() {
+        if decl.prompt.is_some() {
             return Err(format!("{key} declares the prompt of {name:?} twice"));
         }
-        model.prompt = Some(prompt);
+        decl.prompt = Some(prompt);
     }
-    models.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(models)
+    declarations.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(declarations)
+}
+
+/// Parse the `SHIM_MODEL_<NAME>` declarations from an
+/// environment iterator, with the shared declaration
+/// grammar. A volatile value without a suffix takes
+/// the global volatile strategy.
+pub fn parse_model_declarations(
+    vars: impl Iterator<Item = (String, String)>,
+    default_strategy: CloseStrategy,
+) -> Result<Vec<ModelDecl>, String> {
+    let declarations = parse_declarations(vars, "SHIM_MODEL_", "model", |key, value| {
+        parse_model_value(key, value, default_strategy)
+    })?;
+    Ok(declarations
+        .into_iter()
+        .map(|decl| ModelDecl {
+            name: decl.name,
+            kind: decl.value,
+            prompt: decl.prompt,
+        })
+        .collect())
+}
+
+/// Parse the `SHIM_DM_<NAME>` declarations from an
+/// environment iterator, with the shared declaration
+/// grammar. `SHIM_DM_CHANNEL` set to a non-empty value
+/// refuses startup and names the declaration form: it
+/// never parses as a decision model named `channel`.
+/// An empty value means unset, as elsewhere.
+pub fn parse_dm_declarations(
+    vars: impl Iterator<Item = (String, String)>,
+) -> Result<Vec<DmDecl>, String> {
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (key, value) in vars {
+        if key == "SHIM_DM_CHANNEL" {
+            if !value.trim().is_empty() {
+                return Err(
+                    "SHIM_DM_CHANNEL is not supported; declare a decision model with SHIM_DM_<NAME> instead"
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+        kept.push((key, value));
+    }
+    let declarations = parse_declarations(
+        kept.into_iter(),
+        "SHIM_DM_",
+        "decision model",
+        parse_dm_value,
+    )?;
+    Ok(declarations
+        .into_iter()
+        .map(|decl| DmDecl {
+            name: decl.name,
+            channel: decl.value,
+            prompt: decl.prompt,
+        })
+        .collect())
 }
 
 /// Parse `SHIM_WEB_COOKIE`: trim the value; an empty value means
@@ -615,7 +737,10 @@ impl Config {
     pub fn from_env() -> Result<Config, String> {
         let volatile_strategy =
             parse_volatile_strategy(&env::var("SHIM_VOLATILE_STRATEGY").unwrap_or_default())?;
-        let models = parse_model_declarations(env::vars(), volatile_strategy)?;
+        let vars: Vec<(String, String)> = env::vars().collect();
+        let models = parse_model_declarations(vars.iter().cloned(), volatile_strategy)?;
+        let dms = parse_dm_declarations(vars.into_iter())?;
+        check_declared_name_collisions(&models, &dms)?;
         let model_prompts = parse_model_prompts(
             &env::var("SHIM_SESSION_PROMPTS").unwrap_or_default(),
             &models,
@@ -682,7 +807,7 @@ impl Config {
                 DEFAULT_DECISIONS_TIMEOUT_S as usize,
                 1,
             )? as u64),
-            dm_channel: parse_dm_channel(&env::var("SHIM_DM_CHANNEL").unwrap_or_default())?,
+            dms,
         };
         Ok(config)
     }
@@ -752,7 +877,7 @@ mod tests {
         assert_eq!(config.responses_max_conversations, 32);
         assert_eq!(config.responses_idle_ttl, Duration::from_secs(3600));
         assert_eq!(config.decisions_timeout, Duration::from_secs(180));
-        assert_eq!(config.dm_channel, DmChannel::Volatile);
+        assert!(config.dms.is_empty());
     }
 
     #[test]
@@ -1025,37 +1150,210 @@ mod tests {
     }
 
     #[test]
-    fn parse_dm_channel_cases() {
-        for raw in ["", " volatile ", "volatile:delete"] {
-            assert_eq!(parse_dm_channel(raw), Ok(DmChannel::Volatile), "{raw:?}");
-        }
-        assert_eq!(parse_dm_channel("main"), Ok(DmChannel::Main));
-        let uuid = "12345678-1234-1234-1234-1234567890ab";
+    fn parse_dm_declarations_cases() {
+        let dms = parse_dm_declarations(
+            env_vars(&[
+                ("SHIM_DM_TRIAGE_QUEUE", "volatile"),
+                ("SHIM_DM_OPS", "main"),
+                (
+                    "SHIM_DM_AUDIT",
+                    "session:12345678-1234-1234-1234-1234567890AB",
+                ),
+                ("SHIM_DM_NOTES", "title: classifier notes "),
+                ("SHIM_DM_BARE", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                ("SHIM_DM_QUICK", "volatile:delete"),
+                ("UNRELATED", "volatile"),
+            ])
+            .into_iter(),
+        )
+        .unwrap();
+        // Sorted by name, underscores preserved, UUIDs
+        // and titles trimmed and lowercased as models do.
         assert_eq!(
-            parse_dm_channel(&format!("session:{}", uuid.to_uppercase())),
-            Ok(DmChannel::Session(uuid.to_string()))
+            dms,
+            [
+                DmDecl {
+                    name: "audit".to_string(),
+                    channel: DmChannel::Session("12345678-1234-1234-1234-1234567890ab".to_string()),
+                    prompt: None,
+                },
+                DmDecl {
+                    name: "bare".to_string(),
+                    channel: DmChannel::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                    prompt: None,
+                },
+                DmDecl {
+                    name: "notes".to_string(),
+                    channel: DmChannel::Title("classifier notes".to_string()),
+                    prompt: None,
+                },
+                DmDecl {
+                    name: "ops".to_string(),
+                    channel: DmChannel::Main,
+                    prompt: None,
+                },
+                DmDecl {
+                    name: "quick".to_string(),
+                    channel: DmChannel::Volatile,
+                    prompt: None,
+                },
+                DmDecl {
+                    name: "triage_queue".to_string(),
+                    channel: DmChannel::Volatile,
+                    prompt: None,
+                },
+            ]
         );
-        assert_eq!(
-            parse_dm_channel(uuid),
-            Ok(DmChannel::Session(uuid.to_string()))
+        assert!(
+            parse_dm_declarations(env_vars(&[]).into_iter())
+                .unwrap()
+                .is_empty()
         );
-        assert_eq!(
-            parse_dm_channel("title: classifier notes "),
-            Ok(DmChannel::Title("classifier notes".to_string()))
+        // An empty SHIM_DM_CHANNEL means unset and
+        // declares no decision model named channel.
+        assert!(
+            parse_dm_declarations(env_vars(&[("SHIM_DM_CHANNEL", "  ")]).into_iter())
+                .unwrap()
+                .is_empty()
         );
-        for raw in [
-            "sometimes",
-            "volatile:archive",
-            "volatile:keep",
-            "session:not-a-uuid",
-            "title:  ",
-            "Main",
-        ] {
-            let err = parse_dm_channel(raw).unwrap_err();
-            assert!(err.contains("SHIM_DM_CHANNEL"), "{raw:?}: {err}");
-        }
         assert!(!DmChannel::Volatile.is_shared());
         assert!(DmChannel::Main.is_shared());
+    }
+
+    #[test]
+    fn parse_dm_declarations_rejects_bad_input() {
+        for pairs in [
+            vec![("SHIM_DM_X", "sometimes")],
+            vec![("SHIM_DM_X", "volatile:archive")],
+            vec![("SHIM_DM_X", "volatile:keep")],
+            vec![("SHIM_DM_X", "session:not-a-uuid")],
+            vec![("SHIM_DM_X", "title:  ")],
+            vec![("SHIM_DM_X", "")],
+            vec![("SHIM_DM_X", "Main")],
+            vec![("SHIM_DM_", "volatile")],
+            vec![("SHIM_DM_A-B", "volatile")],
+            vec![("SHIM_DM_X", "volatile"), ("SHIM_DM_x", "main")],
+        ] {
+            let err = parse_dm_declarations(env_vars(&pairs).into_iter()).unwrap_err();
+            assert!(err.contains("SHIM_DM"), "{err}");
+        }
+        // SHIM_DM_CHANNEL refuses startup and names the
+        // declaration form, whatever value it carries.
+        for value in ["volatile", "main", "title:notes"] {
+            let err = parse_dm_declarations(env_vars(&[("SHIM_DM_CHANNEL", value)]).into_iter())
+                .unwrap_err();
+            assert!(err.contains("SHIM_DM_CHANNEL"), "{err}");
+            assert!(err.contains("SHIM_DM_<NAME>"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_dm_prompt_key_cases() {
+        let dms = parse_dm_declarations(
+            env_vars(&[
+                ("SHIM_DM_TRIAGE", "volatile"),
+                ("SHIM_DM_TRIAGE_PROMPT", "  Judge only the state.  "),
+                ("SHIM_DM_OPS", "main"),
+            ])
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(dms[0].name, "ops");
+        assert_eq!(dms[0].prompt, None);
+        assert_eq!(dms[1].name, "triage");
+        assert_eq!(dms[1].prompt, Some("Judge only the state.".to_string()));
+        for pairs in [
+            vec![("SHIM_DM_GHOST_PROMPT", "hi")],
+            vec![("SHIM_DM_X", "volatile"), ("SHIM_DM_X_PROMPT", "  ")],
+            vec![
+                ("SHIM_DM_X", "volatile"),
+                ("SHIM_DM_X_PROMPT", "one"),
+                ("SHIM_DM_x_PROMPT", "two"),
+            ],
+            vec![("SHIM_DM__PROMPT", "hi")],
+        ] {
+            let err = parse_dm_declarations(env_vars(&pairs).into_iter()).unwrap_err();
+            assert!(err.contains("SHIM_DM"), "{err}");
+        }
+    }
+
+    #[test]
+    fn dm_name_collisions_refuse() {
+        let models = parse_model_declarations(
+            env_vars(&[("SHIM_MODEL_TRIAGE", "volatile")]).into_iter(),
+            CloseStrategy::Archive,
+        )
+        .unwrap();
+        let dms =
+            parse_dm_declarations(env_vars(&[("SHIM_DM_triage", "main")]).into_iter()).unwrap();
+        let err = check_declared_name_collisions(&models, &dms).unwrap_err();
+        assert!(err.contains("SHIM_MODEL_TRIAGE"), "{err}");
+        assert!(err.contains("SHIM_DM_TRIAGE"), "{err}");
+        let disjoint =
+            parse_dm_declarations(env_vars(&[("SHIM_DM_OPS", "main")]).into_iter()).unwrap();
+        assert!(check_declared_name_collisions(&models, &disjoint).is_ok());
+    }
+
+    #[test]
+    fn validate_scopes_dm_cases() {
+        let config = Config {
+            default_model: Some("muse".to_string()),
+            models: vec![ModelDecl {
+                name: "guest".to_string(),
+                kind: ModelKind::Volatile(CloseStrategy::Delete),
+                prompt: None,
+            }],
+            dms: vec![DmDecl {
+                name: "triage".to_string(),
+                channel: DmChannel::Volatile,
+                prompt: None,
+            }],
+            // One scope set over the union namespace:
+            // model plus decision model, decision model
+            // alone, and unscoped all validate.
+            api_keys: parse_api_keys("k1=guest+triage,k2=TRIAGE,k3,k4=").unwrap(),
+            ..Config::default()
+        };
+        assert!(validate_scopes(&config).is_ok());
+        let unknown = Config {
+            api_keys: parse_api_keys("k1=ghost").unwrap(),
+            ..config.clone()
+        };
+        assert!(
+            validate_scopes(&unknown)
+                .unwrap_err()
+                .contains("undeclared model or decision model")
+        );
+        // A decision model named as the discovered
+        // default model refuses after discovery.
+        let default_collision = Config {
+            dms: vec![DmDecl {
+                name: "muse".to_string(),
+                channel: DmChannel::Main,
+                prompt: None,
+            }],
+            api_keys: Vec::new(),
+            ..config.clone()
+        };
+        let err = validate_scopes(&default_collision).unwrap_err();
+        assert!(err.contains("SHIM_DM_MUSE"), "{err}");
+        assert!(err.contains("default model"), "{err}");
+        // A decision model named as a declared model
+        // refuses in the same validation.
+        let declared_collision = Config {
+            dms: vec![DmDecl {
+                name: "guest".to_string(),
+                channel: DmChannel::Main,
+                prompt: None,
+            }],
+            api_keys: Vec::new(),
+            ..config
+        };
+        assert!(
+            validate_scopes(&declared_collision)
+                .unwrap_err()
+                .contains("disjoint")
+        );
     }
 
     #[test]

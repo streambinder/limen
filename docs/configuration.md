@@ -22,56 +22,62 @@ container health check tests for the gadget socket.
 
 ## Environment variables
 
-| Variable                           | Default                           | Meaning                                                                                                                                                                      |
-| ---------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MUSEGADGET_SOCKET`                | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                                                                            |
-| `SHIM_PORT`                        | `8001`                            | Port of the shim HTTP server                                                                                                                                                 |
-| `SHIM_TIMEOUT_S`                   | `1800`                            | Socket timeout for one turn                                                                                                                                                  |
-| `SHIM_CLIENT_MAX_CONCURRENCY`      | `2`                               | Background session cleanup calls the shim runs at once; further cleanup waits in line                                                                                        |
-| `SHIM_CLIENT_QUEUE`                | `4096`                            | Background cleanup calls that may wait in line before new cleanup fails as overloaded                                                                                        |
-| `SHIM_CLIENT_PACE_MS`              | `100`                             | Minimum spacing between background cleanup starts, in milliseconds                                                                                                           |
-| `SHIM_MODEL_<NAME>`                | (none)                            | One declared model per key; see [Models](capabilities.md#models)                                                                                                             |
-| `SHIM_MODEL_<NAME>_PROMPT`         | (none)                            | Prompt of the named declared model; see [Models](capabilities.md#models)                                                                                                     |
-| `SHIM_VOLATILE_STRATEGY`           | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                                                                        |
-| `SHIM_RESPONSES_MAX_CONVERSATIONS` | `32`                              | Live Responses conversations one token may hold; past the bound creation fails as `conversation_limit`                                                                       |
-| `SHIM_RESPONSES_IDLE_TTL_S`        | `3600`                            | Idle seconds before a Responses conversation closes under the model strategy                                                                                                 |
-| `SHIM_DECISIONS_TIMEOUT_S`         | `180`                             | Seconds one classifier decision request may take; past it the answer is 504 `classifier_timeout`                                                                             |
-| `SHIM_DM_CHANNEL`                  | `volatile`                        | Session classifier decisions run in: `volatile`, `main`, `session:<uuid>`, a bare UUID, or `title:<title>`; see [Classifier decisions](capabilities.md#classifier-decisions) |
-| `SHIM_REPLIES_DIR`                 | `/workspace/replies`              | Reply drop directory                                                                                                                                                         |
-| `SHIM_REPLY_WAIT_S`                | `600`                             | Seconds to wait for a reply                                                                                                                                                  |
-| `SHIM_API_KEYS`                    | (empty)                           | Comma-separated API keys, each optionally scoped                                                                                                                             |
-| `SHIM_WEB_COOKIE`                  | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent                                                     |
-| `SHIM_AUTO_MARK_READ`              | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                                                                            |
-| `SHIM_WEB_API_BASE`                | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                                                                                 |
-| `SHIM_WEB_COOKIE_BASE`             | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                                                                              |
-| `SHIM_VM_ID`                       | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                                                                            |
-| `MUSEGADGET_SDK_TOKEN`             | (none)                            | SDK token, written to the state directory at start                                                                                                                           |
-| `MUSEGADGET_STATE_DIR`             | `/var/lib/musegadget`             | State directory                                                                                                                                                              |
-| `MUSEGADGET_RUN_AS`                | `gadget`                          | Account that runs gadget commands                                                                                                                                            |
+| Variable                           | Default                           | Meaning                                                                                                                  |
+| ---------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `MUSEGADGET_SOCKET`                | `/run/musegadget/musegadget.sock` | Unix socket of the gadget service                                                                                        |
+| `SHIM_PORT`                        | `8001`                            | Port of the shim HTTP server                                                                                             |
+| `SHIM_TIMEOUT_S`                   | `1800`                            | Socket timeout for one turn                                                                                              |
+| `SHIM_CLIENT_MAX_CONCURRENCY`      | `2`                               | Background session cleanup calls the shim runs at once; further cleanup waits in line                                    |
+| `SHIM_CLIENT_QUEUE`                | `4096`                            | Background cleanup calls that may wait in line before new cleanup fails as overloaded                                    |
+| `SHIM_CLIENT_PACE_MS`              | `100`                             | Minimum spacing between background cleanup starts, in milliseconds                                                       |
+| `SHIM_MODEL_<NAME>`                | (none)                            | One declared model per key; see [Models](capabilities.md#models)                                                         |
+| `SHIM_MODEL_<NAME>_PROMPT`         | (none)                            | Prompt of the named declared model; see [Models](capabilities.md#models)                                                 |
+| `SHIM_VOLATILE_STRATEGY`           | `archive`                         | Global volatile close default, `archive` or `delete`; a per-model suffix overrides it                                    |
+| `SHIM_RESPONSES_MAX_CONVERSATIONS` | `32`                              | Live Responses conversations one token may hold; past the bound creation fails as `conversation_limit`                   |
+| `SHIM_RESPONSES_IDLE_TTL_S`        | `3600`                            | Idle seconds before a Responses conversation closes under the model strategy                                             |
+| `SHIM_DECISIONS_TIMEOUT_S`         | `180`                             | Seconds one classifier decision request may take; past it the answer is 504 `classifier_timeout`                         |
+| `SHIM_DM_<NAME>`                   | (none)                            | One declared decision model per key; see [Classifier decisions](capabilities.md#classifier-decisions)                    |
+| `SHIM_DM_<NAME>_PROMPT`            | (none)                            | Prompt of the named declared decision model; see [Classifier decisions](capabilities.md#classifier-decisions)            |
+| `SHIM_REPLIES_DIR`                 | `/workspace/replies`              | Reply drop directory                                                                                                     |
+| `SHIM_REPLY_WAIT_S`                | `600`                             | Seconds to wait for a reply                                                                                              |
+| `SHIM_API_KEYS`                    | (empty)                           | Comma-separated API keys, each optionally scoped                                                                         |
+| `SHIM_WEB_COOKIE`                  | (none)                            | Web session cookie seed for the web channel, `Cookie` header form; one-time seed, the shim renews it; empty means absent |
+| `SHIM_AUTO_MARK_READ`              | `true`                            | Mark shim conversations read after each completed turn; `false` disables marking on both channels                        |
+| `SHIM_WEB_API_BASE`                | `https://api.muse.ai`             | Plain-HTTPS gateway base for the web channel                                                                             |
+| `SHIM_WEB_COOKIE_BASE`             | `https://muse.ai`                 | Web session base the cookie derivation talks to                                                                          |
+| `SHIM_VM_ID`                       | (none)                            | Optional VM ID override for the Noise tunnel; derived from the session when unset                                        |
+| `MUSEGADGET_SDK_TOKEN`             | (none)                            | SDK token, written to the state directory at start                                                                       |
+| `MUSEGADGET_STATE_DIR`             | `/var/lib/musegadget`             | State directory                                                                                                          |
+| `MUSEGADGET_RUN_AS`                | `gadget`                          | Account that runs gadget commands                                                                                        |
 
 With no `SHIM_API_KEYS` set, the shim is open. Use that mode on
 trusted networks only. With keys set, every `/v1/*` request needs a
 matching `Authorization: Bearer` header. A missing or wrong key gets
 a 403 with `invalid_api_key`. `/healthz` stays open.
 
-A key may carry a scope: `key=model1+model2` limits the key
-to those models, and `key=` authorizes nothing. The
+A key may carry a scope: `key=name1+name2` limits the key
+to those names, and `key=` authorizes nothing. A scope
+names models and decision models in one set. The
 default model is named in a scope like any other model;
 a scope that excludes it blocks it. A scope name that is
-not an exposed model fails startup, as does a duplicate
-key-value. A scoped key never reaches a model outside
-its scope. A token may contain only letters, digits, and
+not an exposed model or a declared decision model fails
+startup, as does a duplicate key-value. A scoped key
+never reaches a model or a decision model outside its
+scope. A token may contain only letters, digits, and
 `-._~/`; whitespace or any other character fails startup.
 A client that sends no model gets the single
 model its key reaches, or the default model when the key
-reaches it.
+reaches it. A decisions client that sends no model gets
+the single decision model its key reaches.
 
 Example: one key with full access and one key limited to a
-declared model. The model name must be declared:
+declared model and a declared decision model. Both names
+must be declared:
 
 ```sh
 SHIM_MODEL_SCRATCH=volatile
-SHIM_API_KEYS=EXAMPLE-KEY-1,EXAMPLE-KEY-2=scratch
+SHIM_DM_TRIAGE=volatile
+SHIM_API_KEYS=EXAMPLE-KEY-1,EXAMPLE-KEY-2=scratch+triage
 ```
 
 ### Web channel
