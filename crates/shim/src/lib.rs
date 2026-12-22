@@ -9,6 +9,7 @@ pub mod model;
 pub mod noise;
 pub mod prompt;
 pub mod replies;
+pub mod responses;
 pub mod server;
 pub mod tools;
 pub mod translator;

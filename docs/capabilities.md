@@ -374,6 +374,76 @@ adapter. Without a web credential the request fails
 with an explicit missing-credential error and nothing
 stages or sends. See [Routing](#routing).
 
+## Responses and conversations
+
+`POST /v1/responses` creates a response in the OpenAI
+shape. Send `model` and `input`, as a string or as
+typed input items. The answer carries an `id`, an
+`output` array, and zero usage counts: the backend
+reports no token counts, so zero means unreported.
+
+```bash
+curl https://<host>/v1/responses \
+  -H "Authorization: Bearer <key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "scratch", "input": "Summarize this batch"}'
+```
+
+A stored response chains. Send the next turn with
+`previous_response_id` set to the earlier response ID
+and only the new input. The same live session serves
+every chained turn, so session creation happens once
+per conversation. A client that manages its own
+lifecycle creates a conversation first and binds
+responses to it:
+
+```bash
+curl https://<host>/v1/conversations \
+  -H "Authorization: Bearer <key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "scratch", "metadata": {"job": "batch-1"}}'
+curl https://<host>/v1/responses \
+  -H "Authorization: Bearer <key>" \
+  -H "Content-Type: application/json" \
+  -d '{"conversation": "conv_...", "input": "Next item"}'
+```
+
+`GET /v1/conversations/{id}` reads the conversation.
+`DELETE /v1/conversations/{id}` ends it. A volatile
+model session then closes under the model archive or
+delete strategy. A session, title, or default model
+conversation only unmaps: the bound session stays.
+Initial `items` on conversation creation, at most
+20, forward with the first bound response. Creating
+a conversation alone sends no turn.
+
+Auth and model resolution match completions. A
+conversation binds its model at creation. A chained
+turn may omit the model; a different model is a
+named 400. Conversation and response IDs belong to
+the token that created them: another token reads
+them as not found. At most 32 live conversations
+per token serve by default, and a conversation idle
+for one hour closes. Both bounds are configurable;
+see [Configuration](configuration.md#environment-variables).
+Concurrent turns on one conversation run one at a
+time.
+
+`store: false` runs one volatile session for the
+request and closes it after the turn. Its response
+ID does not chain. `instructions` applies to the
+request that carries it. Function tools work as on
+completions, with `function_call` output items and
+`function_call_output` input items. Hosted tool
+types, such as web search, are a named 400.
+
+With `stream: true` the answer is typed
+server-sent events: `response.created`,
+`response.output_text.delta`, and
+`response.completed` among them, each with a
+sequence number. A failure mid-stream ends with
+`response.failed`.
+
 ## Models
 
 With no model configuration, the shim exposes one model

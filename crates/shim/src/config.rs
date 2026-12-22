@@ -38,6 +38,10 @@ pub const DEFAULT_CLIENT_MAX_CONCURRENCY: usize = 2;
 pub const DEFAULT_CLIENT_QUEUE: usize = 4096;
 /// Minimum spacing between background cleanup starts.
 pub const DEFAULT_CLIENT_PACE_MS: u64 = 100;
+/// Live correlated conversations one token may hold.
+pub const DEFAULT_RESPONSES_MAX_CONVERSATIONS: usize = 32;
+/// Idle seconds before a correlated conversation closes.
+pub const DEFAULT_RESPONSES_IDLE_TTL_S: u64 = 3600;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -100,6 +104,12 @@ pub struct Config {
     /// Minimum spacing between background cleanup starts,
     /// from `SHIM_CLIENT_PACE_MS`.
     pub client_pace: Duration,
+    /// Live correlated conversations per token, from
+    /// `SHIM_RESPONSES_MAX_CONVERSATIONS`.
+    pub responses_max_conversations: usize,
+    /// Idle bound of a correlated conversation, from
+    /// `SHIM_RESPONSES_IDLE_TTL_S`.
+    pub responses_idle_ttl: Duration,
 }
 
 /// How a volatile session closes at the end of its request.
@@ -166,6 +176,8 @@ impl Default for Config {
             client_max_concurrency: DEFAULT_CLIENT_MAX_CONCURRENCY,
             client_queue: DEFAULT_CLIENT_QUEUE,
             client_pace: Duration::from_millis(DEFAULT_CLIENT_PACE_MS),
+            responses_max_conversations: DEFAULT_RESPONSES_MAX_CONVERSATIONS,
+            responses_idle_ttl: Duration::from_secs(DEFAULT_RESPONSES_IDLE_TTL_S),
         }
     }
 }
@@ -582,6 +594,16 @@ impl Config {
                 "SHIM_CLIENT_PACE_MS",
                 DEFAULT_CLIENT_PACE_MS,
             )?),
+            responses_max_conversations: env_usize(
+                "SHIM_RESPONSES_MAX_CONVERSATIONS",
+                DEFAULT_RESPONSES_MAX_CONVERSATIONS,
+                1,
+            )?,
+            responses_idle_ttl: Duration::from_secs(env_usize(
+                "SHIM_RESPONSES_IDLE_TTL_S",
+                DEFAULT_RESPONSES_IDLE_TTL_S as usize,
+                1,
+            )? as u64),
         };
         Ok(config)
     }
@@ -648,6 +670,8 @@ mod tests {
         assert!(config.auto_mark_read);
         assert!(config.models.is_empty());
         assert_eq!(config.volatile_strategy, CloseStrategy::Archive);
+        assert_eq!(config.responses_max_conversations, 32);
+        assert_eq!(config.responses_idle_ttl, Duration::from_secs(3600));
     }
 
     #[test]
