@@ -27,7 +27,9 @@ use crate::client::{Adapter, Client, Operation, candidates, log_failure};
 use crate::config::{ApiKey, CloseStrategy, Config, MAX_WAIT_S, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::{ImageInput, extract_image};
-use crate::images::{edit_prompt, generation_prompt, image_extension, parse_multipart};
+use crate::images::{
+    edit_prompt, generation_prompt, image_extension, parse_multipart, video_prompt,
+};
 use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, reachable_names, resolve_session_source, select_omitted_model};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
@@ -43,6 +45,7 @@ use crate::tools::{
     parse_tools, tool_appendix, tools_active,
 };
 use crate::translator::StreamTranslator;
+use crate::videos::{JOB_DEADLINE_SECS, SharedJob, VideoStore, is_cancelled};
 use crate::widgets::distill;
 
 /// Slack past the reply wait bound for the hybrid drain:
@@ -71,6 +74,26 @@ const MAX_IMAGE_REFERENCES: usize = 4;
 /// references and one mask at the file bound, plus the
 /// form overhead.
 const MAX_EDIT_BODY_BYTES: usize = 52 * 1024 * 1024;
+
+/// The largest multipart body one video create may
+/// send: one reference file at the file bound, plus
+/// the form overhead.
+const MAX_VIDEO_BODY_BYTES: usize = 11 * 1024 * 1024;
+
+/// The `seconds` values the videos surface accepts,
+/// conveyed as requests, not guarantees.
+const VIDEO_SECONDS: [&str; 5] = ["4", "8", "12", "16", "20"];
+
+/// The `size` values the videos surface accepts,
+/// conveyed as requests, not guarantees.
+const VIDEO_SIZES: [&str; 6] = [
+    "720x1280",
+    "1280x720",
+    "1024x1792",
+    "1792x1024",
+    "1920x1080",
+    "1080x1920",
+];
 
 /// The response body type: JSON bodies and SSE streams alike.
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -275,6 +298,70 @@ fn validate_image_fields(
     })
 }
 
+/// The validated fields the videos create endpoint
+/// reads from either body form.
+struct VideoFields {
+    prompt: String,
+    seconds: String,
+    size: String,
+}
+
+/// Validate the videos fields with named 400 errors:
+/// `prompt` required and bounded, `seconds` in the
+/// Sora set defaulting to `4`, `size` in the Sora set
+/// defaulting to `720x1280`. Both values ride the
+/// prompt as requests, not guarantees.
+fn validate_video_fields(
+    prompt: Option<&str>,
+    seconds: Option<&str>,
+    size: Option<&str>,
+) -> Result<VideoFields, Box<HttpResponse>> {
+    let prompt = match prompt {
+        Some(prompt) if !prompt.trim().is_empty() => prompt,
+        _ => {
+            return Err(Box::new(invalid_request(
+                "prompt must be a non-empty string",
+                "prompt",
+                "invalid_prompt",
+            )));
+        }
+    };
+    if prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+        return Err(Box::new(invalid_request(
+            &format!("prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"),
+            "prompt",
+            "prompt_too_long",
+        )));
+    }
+    let seconds = match seconds {
+        None => "4".to_string(),
+        Some(value) if VIDEO_SECONDS.contains(&value.trim()) => value.trim().to_string(),
+        Some(_) => {
+            return Err(Box::new(invalid_request(
+                &format!("seconds must be one of {}", VIDEO_SECONDS.join(", ")),
+                "seconds",
+                "invalid_seconds",
+            )));
+        }
+    };
+    let size = match size {
+        None => "720x1280".to_string(),
+        Some(value) if VIDEO_SIZES.contains(&value.trim()) => value.trim().to_string(),
+        Some(_) => {
+            return Err(Box::new(invalid_request(
+                &format!("size must be one of {}", VIDEO_SIZES.join(", ")),
+                "size",
+                "invalid_size",
+            )));
+        }
+    };
+    Ok(VideoFields {
+        prompt: prompt.to_string(),
+        seconds,
+        size,
+    })
+}
+
 /// One JSON string field for the shared validation: an
 /// absent or null field is `None`, a string is itself,
 /// and any other shape is a sentinel the validation
@@ -308,13 +395,14 @@ fn json_count_field(value: Option<&Value>) -> Option<String> {
 async fn read_bounded_body(
     req: Request<Incoming>,
     max_bytes: usize,
+    param: &'static str,
 ) -> Result<Bytes, Box<HttpResponse>> {
     let limited = http_body_util::Limited::new(req.into_body(), max_bytes);
     match limited.collect().await {
         Ok(collected) => Ok(collected.to_bytes()),
         Err(_) => Err(Box::new(invalid_request(
             &format!("request body exceeds {max_bytes} bytes"),
-            "image",
+            param,
             "body_too_large",
         ))),
     }
@@ -638,6 +726,9 @@ pub struct Shim<G: Gadget, R: ReplyWait> {
     /// response ids to live sessions, bounded by cap
     /// and idle TTL.
     pub conversations: Arc<ConversationStore>,
+    /// The Videos job store: bounded records and
+    /// finished bytes between create and download.
+    pub videos: Arc<VideoStore>,
 }
 
 // Manual Clone: the derived one would demand G: Clone and R: Clone,
@@ -649,6 +740,7 @@ impl<G: Gadget, R: ReplyWait> Clone for Shim<G, R> {
             client: self.client.clone(),
             replies: self.replies.clone(),
             conversations: self.conversations.clone(),
+            videos: self.videos.clone(),
         }
     }
 }
@@ -666,6 +758,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             client,
             replies,
             conversations,
+            videos: Arc::new(VideoStore::default()),
         };
         shim.spawn_conversation_expiry();
         shim
@@ -722,6 +815,13 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             .path_and_query()
             .map(|pq| pq.as_str().to_string())
             .unwrap_or_else(|| req.uri().path().to_string());
+        // The videos surface reads query parameters
+        // (`variant` on content); every other surface
+        // keeps the exact-target match.
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path.to_string(), query.to_string()),
+            None => (target.clone(), String::new()),
+        };
         match method {
             Method::GET => match target.as_str() {
                 "/v1/models" => self.get_models(&req),
@@ -730,7 +830,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                     Some(id) if !id.is_empty() && !id.contains('/') => {
                         self.get_conversation(&req, id).await
                     }
-                    _ => not_found(),
+                    _ => self.get_videos(&req, &path, &query),
                 },
             },
             Method::POST => match target.as_str() {
@@ -740,13 +840,17 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 "/v1/audio/speech" => self.post_speech(req).await,
                 "/v1/images/generations" => self.post_images(req).await,
                 "/v1/images/edits" => self.post_image_edits(req).await,
+                "/v1/videos" => self.post_videos(req).await,
                 _ => not_found(),
             },
             Method::DELETE => match target.strip_prefix("/v1/conversations/") {
                 Some(id) if !id.is_empty() && !id.contains('/') => {
                     self.delete_conversation(&req, id).await
                 }
-                _ => not_found(),
+                _ => match path.strip_prefix("/v1/videos/") {
+                    Some(id) if !id.is_empty() && !id.contains('/') => self.delete_video(&req, id),
+                    _ => not_found(),
+                },
             },
             _ => unsupported_method(),
         }
@@ -2008,7 +2112,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let body = match read_bounded_body(req, MAX_EDIT_BODY_BYTES).await {
+        let body = match read_bounded_body(req, MAX_EDIT_BODY_BYTES, "image").await {
             Ok(body) => body,
             Err(response) => return *response,
         };
@@ -2250,6 +2354,443 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             }
             Err(err) => json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": err}})),
         }
+    }
+
+    /// The videos create endpoint: the Sora async job
+    /// form. Multipart is the Sora form; a JSON body
+    /// carries the same fields minus the reference
+    /// file. Auth and model resolution match
+    /// completions exactly. The job records queued,
+    /// the generation runs on a spawned task in a
+    /// fresh volatile session deleted after the
+    /// harvest, and the answer is the job object.
+    /// `seconds` and `size` ride the prompt as
+    /// requests, not guarantees. Without a web
+    /// credential create fails explicitly before a
+    /// record exists.
+    async fn post_videos(&self, req: Request<Incoming>) -> HttpResponse {
+        let (scope, owner) = match self.auth_identity(&req) {
+            Ok(identity) => identity,
+            Err(response) => return *response,
+        };
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        // One field set from either body form. The
+        // reference file rides multipart only.
+        let model_field: Option<String>;
+        let prompt_field: Option<String>;
+        let seconds_field: Option<String>;
+        let size_field: Option<String>;
+        let mut reference: Option<(Vec<u8>, &'static str)> = None;
+        if content_type.starts_with("multipart/form-data") {
+            let body = match read_bounded_body(req, MAX_VIDEO_BODY_BYTES, "input_reference").await {
+                Ok(body) => body,
+                Err(response) => return *response,
+            };
+            let form = match parse_multipart(
+                &content_type,
+                body,
+                MAX_IMAGE_FILE_BYTES,
+                MAX_VIDEO_BODY_BYTES,
+            )
+            .await
+            {
+                Ok(form) => form,
+                Err(err) => {
+                    // The multipart parser names image
+                    // parameters; this surface names its
+                    // own file field.
+                    let param = if err.param == "image" {
+                        "input_reference"
+                    } else {
+                        err.param
+                    };
+                    return invalid_request(&err.message, param, err.code);
+                }
+            };
+            let text_field = |name: &str| {
+                form.iter()
+                    .find(|field| field.name == name && field.filename.is_none())
+                    .and_then(|field| field.text())
+                    .map(str::to_string)
+            };
+            model_field = text_field("model");
+            prompt_field = text_field("prompt");
+            seconds_field = text_field("seconds");
+            size_field = text_field("size");
+            let references: Vec<&crate::images::MultipartField> = form
+                .iter()
+                .filter(|field| field.name == "input_reference")
+                .collect();
+            if references.len() > 1 {
+                return invalid_request(
+                    "input_reference must carry at most one file",
+                    "input_reference",
+                    "invalid_input_reference",
+                );
+            }
+            if let Some(field) = references.first() {
+                if field.filename.is_none() {
+                    return invalid_request(
+                        "input_reference must be an image file",
+                        "input_reference",
+                        "invalid_input_reference",
+                    );
+                }
+                if field.data.len() > MAX_IMAGE_FILE_BYTES {
+                    return invalid_request(
+                        &format!("input_reference file exceeds {MAX_IMAGE_FILE_BYTES} bytes"),
+                        "input_reference",
+                        "input_reference_too_large",
+                    );
+                }
+                match image_extension(&field.data) {
+                    Some(extension) => reference = Some((field.data.clone(), extension)),
+                    None => {
+                        return invalid_request(
+                            "input_reference file must be a PNG, JPEG, GIF, or WebP image",
+                            "input_reference",
+                            "invalid_input_reference",
+                        );
+                    }
+                }
+            }
+        } else {
+            let body = match read_json_object(req).await {
+                Ok(body) => body,
+                Err(response) => return *response,
+            };
+            if body
+                .get("input_reference")
+                .is_some_and(|value| !value.is_null())
+            {
+                return invalid_request(
+                    "input_reference rides the multipart form, not JSON",
+                    "input_reference",
+                    "invalid_input_reference",
+                );
+            }
+            model_field = json_string_field(body.get("model"));
+            prompt_field = match body.get("prompt") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return invalid_request(
+                        "prompt must be a non-empty string",
+                        "prompt",
+                        "invalid_prompt",
+                    );
+                }
+            };
+            seconds_field = match body.get("seconds") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .map(|seconds| seconds.to_string())
+                        .unwrap_or_else(|| "\u{1}invalid".to_string()),
+                ),
+            };
+            size_field = json_string_field(body.get("size"));
+        }
+        let fields = match validate_video_fields(
+            prompt_field.as_deref(),
+            seconds_field.as_deref(),
+            size_field.as_deref(),
+        ) {
+            Ok(fields) => fields,
+            Err(response) => return *response,
+        };
+        let mut model_body = serde_json::Map::new();
+        if let Some(model) = model_field {
+            model_body.insert("model".to_string(), Value::String(model));
+        }
+        let model = match self.resolve_model(&model_body, &scope) {
+            Ok(model) => model,
+            Err(response) => return *response,
+        };
+        if let Err(err) = self.client.require_web(Operation::MediaHarvest) {
+            return json_response(StatusCode::BAD_GATEWAY, &json!({"error": {"message": err}}));
+        }
+        let job = match self.videos.create(
+            &owner,
+            &model,
+            &fields.prompt,
+            &fields.seconds,
+            &fields.size,
+        ) {
+            Ok(job) => job,
+            Err(error) => return Self::responses_error(error),
+        };
+        let object = job.lock().unwrap().object();
+        log(&format!(
+            "videos job created job={} model={model} seconds={} size={} prompt_chars={}",
+            object["id"].as_str().unwrap_or_default(),
+            fields.seconds,
+            fields.size,
+            fields.prompt.chars().count(),
+        ));
+        let shim = self.clone();
+        tokio::spawn(async move {
+            shim.run_video_job(job, fields, reference).await;
+        });
+        json_response(StatusCode::OK, &object)
+    }
+
+    /// One video job on its task: stage the reference,
+    /// run one turn in a fresh volatile session,
+    /// harvest the video to the job deadline, store
+    /// the bytes, and delete the session and the
+    /// staged file on every exit. Client delete marks
+    /// the job cancelled; the task stops at its next
+    /// check and still closes the session.
+    async fn run_video_job(
+        &self,
+        job: SharedJob,
+        fields: VideoFields,
+        reference: Option<(Vec<u8>, &'static str)>,
+    ) {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(JOB_DEADLINE_SECS);
+        let (job_id, model) = {
+            let job = job.lock().unwrap();
+            (job.id.clone(), job.model.clone())
+        };
+        self.videos.mark_in_progress(&job);
+        let mut staged: Option<String> = None;
+        let outcome = self
+            .video_job_inner(&job, &model, &fields, reference, deadline, &mut staged)
+            .await;
+        if let Some(path) = &staged {
+            self.client.delete_staged(path).await;
+        }
+        match outcome {
+            Ok((bytes, mime)) => {
+                let total = bytes.len();
+                if self.videos.complete(&job, bytes, mime) {
+                    log(&format!(
+                        "videos job completed job={job_id} model={model} bytes={total} in {:.1}s",
+                        started.elapsed().as_secs_f32(),
+                    ));
+                } else if !is_cancelled(&job) {
+                    self.videos.fail(
+                        &job,
+                        "video_too_large",
+                        "the finished video does not fit the job store".to_string(),
+                    );
+                    log(&format!(
+                        "videos job failed job={job_id} model={model} code=video_too_large"
+                    ));
+                }
+            }
+            Err((code, message)) => {
+                if !is_cancelled(&job) {
+                    self.videos.fail(&job, code, message);
+                    log(&format!(
+                        "videos job failed job={job_id} model={model} code={code} in {:.1}s",
+                        started.elapsed().as_secs_f32(),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn video_job_inner(
+        &self,
+        job: &SharedJob,
+        model: &str,
+        fields: &VideoFields,
+        reference: Option<(Vec<u8>, &'static str)>,
+        deadline: Instant,
+        staged: &mut Option<String>,
+    ) -> Result<(Vec<u8>, String), (&'static str, String)> {
+        if let Some((bytes, extension)) = &reference {
+            let path = self
+                .client
+                .stage_reference(bytes, extension)
+                .await
+                .map_err(|err| ("video_generation_failed", err))?;
+            *staged = Some(path);
+        }
+        if is_cancelled(job) {
+            return Err(("video_generation_failed", "job deleted".to_string()));
+        }
+        let session_id = self
+            .client
+            .create_volatile(model, CloseStrategy::Delete)
+            .await
+            .map_err(|err| ("video_generation_failed", err))?;
+        *job.lock().unwrap().session_id.lock().unwrap() = Some(session_id.clone());
+        let mut guard = VolatileGuard {
+            client: self.client.clone(),
+            session_id: Some(session_id.clone()),
+            strategy: CloseStrategy::Delete,
+        };
+        let instruction = self.with_model_prompt(
+            model,
+            video_prompt(
+                &fields.prompt,
+                &fields.seconds,
+                &fields.size,
+                staged.as_deref(),
+            ),
+        );
+        let wait_s = match self.config.reply_wait_s {
+            0 => MAX_WAIT_S,
+            wait => wait.min(MAX_WAIT_S),
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+        let turn_started = Instant::now();
+        let turn = self
+            .ask_turn_result(
+                instruction,
+                Some(session_id.clone()),
+                Some(wait_s.min(remaining.max(1))),
+                turn_started,
+                None,
+            )
+            .await;
+        // A turn that fails inside the wait bound is a
+        // refusal and fails the job. A turn that runs
+        // past the wait bound may still finish: the
+        // harvest keeps polling history to the job
+        // deadline.
+        if let Err(message) = turn
+            && turn_started.elapsed() < Duration::from_secs(wait_s.min(remaining.max(1)))
+        {
+            guard.close().await;
+            return Err(("video_generation_failed", message));
+        }
+        if is_cancelled(job) {
+            guard.close().await;
+            return Err(("video_generation_failed", "job deleted".to_string()));
+        }
+        let exclude: Vec<String> = staged.iter().cloned().collect();
+        let cancelled = job.lock().unwrap().cancelled.clone();
+        let outcome = self
+            .client
+            .harvest_video(&session_id, deadline, &exclude, &cancelled)
+            .await;
+        guard.close().await;
+        outcome.map_err(|message| {
+            let code = if message.contains("exceeds") {
+                "video_too_large"
+            } else if message.contains("before the job deadline") {
+                "video_timeout"
+            } else {
+                "video_generation_failed"
+            };
+            (code, message)
+        })
+    }
+
+    /// The videos read surface: list, poll, and
+    /// content, scoped to the presenting token.
+    /// Another token's job and an unknown id answer
+    /// the same 404 `video_not_found`.
+    fn get_videos(&self, req: &Request<Incoming>, path: &str, query: &str) -> HttpResponse {
+        if path != "/v1/videos" && !path.starts_with("/v1/videos/") {
+            return not_found();
+        }
+        let (_scope, owner) = match self.auth_identity(req) {
+            Ok(identity) => identity,
+            Err(response) => return *response,
+        };
+        if path == "/v1/videos" {
+            let data: Vec<Value> = self
+                .videos
+                .list(&owner)
+                .iter()
+                .map(|job| job.lock().unwrap().object())
+                .collect();
+            return json_response(StatusCode::OK, &json!({"object": "list", "data": data}));
+        }
+        let rest = path.strip_prefix("/v1/videos/").unwrap_or_default();
+        let (id, content) = match rest.strip_suffix("/content") {
+            Some(id) => (id, true),
+            None => (rest, false),
+        };
+        if id.is_empty() || id.contains('/') {
+            return not_found();
+        }
+        let Some(job) = self.videos.get(&owner, id) else {
+            return Self::video_not_found();
+        };
+        if !content {
+            return json_response(StatusCode::OK, &job.lock().unwrap().object());
+        }
+        let variant = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("variant="))
+            .unwrap_or("video");
+        if variant != "video" {
+            return invalid_request(
+                &format!("variant `{variant}` is not supported: use video"),
+                "variant",
+                "unsupported_variant",
+            );
+        }
+        let job = job.lock().unwrap();
+        match (&job.content, &job.error) {
+            (Some((bytes, mime)), _) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime.clone())
+                .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                .body(Full::new(Bytes::from(bytes.clone())).boxed())
+                .unwrap(),
+            (None, Some((_, message))) => Self::responses_error(ResponseError {
+                status: 409,
+                message: format!("video job failed: {message}"),
+                param: None,
+                code: "video_failed".to_string(),
+            }),
+            (None, None) => Self::responses_error(ResponseError {
+                status: 409,
+                message: "video job is not completed yet".to_string(),
+                param: None,
+                code: "video_not_ready".to_string(),
+            }),
+        }
+    }
+
+    /// Delete one video job: the record and its bytes
+    /// leave at once, a running turn cancels best
+    /// effort, and the job task still closes the
+    /// volatile session.
+    fn delete_video(&self, req: &Request<Incoming>, id: &str) -> HttpResponse {
+        let (_scope, owner) = match self.auth_identity(req) {
+            Ok(identity) => identity,
+            Err(response) => return *response,
+        };
+        let Some(job) = self.videos.remove(&owner, id) else {
+            return Self::video_not_found();
+        };
+        let (job_id, session_id) = {
+            let job = job.lock().unwrap();
+            job.cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            (job.id.clone(), job.session_id.lock().unwrap().clone())
+        };
+        self.client.cancel(session_id.as_deref());
+        log(&format!("videos job deleted job={job_id}"));
+        json_response(
+            StatusCode::OK,
+            &json!({"id": job_id, "object": "video", "deleted": true}),
+        )
+    }
+
+    fn video_not_found() -> HttpResponse {
+        Self::responses_error(ResponseError::new(
+            404,
+            "video not found",
+            "id",
+            "video_not_found",
+        ))
     }
 
     fn get_models(&self, req: &Request<Incoming>) -> HttpResponse {
@@ -5156,6 +5697,517 @@ mod tests {
 
     fn gadget_with_reply(reply: Value) -> Arc<FakeGadget> {
         Arc::new(FakeGadget::new().with_ask_replies(vec![Ok(reply)]))
+    }
+
+    /// A tunnel responder for one video job: lifecycle
+    /// routes, staging, a history carrying the widget
+    /// video entry beside an audio entry, `fs.read`
+    /// paging, and deletes. With `with_video` false the
+    /// history carries audio only.
+    fn videos_responder(with_video: bool) -> NoiseResponder {
+        let sizes: Arc<Mutex<std::collections::HashMap<String, u64>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        Arc::new(move |_, path, body| {
+            let (status, reply) = if path == "/session/start" {
+                (200, json!({"session_id": VOLATILE_ID}))
+            } else if path == "/fs/write" {
+                let encoded = body["data_base64"].as_str().unwrap_or_default();
+                let padding = encoded.bytes().rev().take_while(|b| *b == b'=').count();
+                let written = (encoded.len() / 4 * 3).saturating_sub(padding) as u64;
+                let staged_path = body["path"].as_str().unwrap_or_default().to_string();
+                let mut sizes = sizes.lock().unwrap();
+                if body["overwrite"] == json!(true) {
+                    sizes.insert(staged_path.clone(), written);
+                } else {
+                    *sizes.entry(staged_path.clone()).or_default() += written;
+                }
+                (
+                    200,
+                    json!({"path": staged_path, "bytes_written": written,
+                           "append": body["append"]}),
+                )
+            } else if path == "/fs/stat" {
+                let staged_path = body["path"].as_str().unwrap_or_default();
+                let size = sizes.lock().unwrap().get(staged_path).copied().unwrap_or(0);
+                (
+                    200,
+                    json!({"path": staged_path, "kind": "file", "size": size,
+                           "modified_ms": 1, "read_only": false}),
+                )
+            } else if path.starts_with("/chat/history") {
+                let widget = if with_video {
+                    json!({"data": {
+                        "videos": [{
+                            "path": "sandbox://workspace/video-projects/proj-1/clip-1.mp4",
+                            "mime": "video/mp4", "label": "clip",
+                            "size": 11, "duration": 4.0,
+                        }],
+                        "audios": [{
+                            "path": "sandbox://workspace/video-projects/proj-1/voice.mp4",
+                            "mime": "audio/mp4",
+                        }],
+                    }})
+                } else {
+                    json!({"data": {"audios": [{
+                        "path": "sandbox://workspace/video-projects/proj-1/voice.mp4",
+                        "mime": "audio/mp4",
+                    }]}})
+                };
+                (
+                    200,
+                    json!({"chat_events": [
+                        {"event_name": "message.assistant", "seq": 1,
+                         "payload": {"content": "Done.", "widget": widget}},
+                    ]}),
+                )
+            } else if path == "/fs/read" {
+                // Two pages by offset: "video-" then "bytes".
+                if body["offset"].as_u64().unwrap_or(0) == 0 {
+                    (
+                        200,
+                        json!({"data_base64": "dmlkZW8t", "eof": false,
+                               "len": 6, "offset": 0, "read_only": true}),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({"data_base64": "Ynl0ZXM=", "eof": true,
+                               "len": 5, "offset": 6, "read_only": true}),
+                    )
+                }
+            } else if path == "/session/delete" {
+                (200, json!({"deleted": true}))
+            } else {
+                (200, json!({"ok": true}))
+            };
+            vec![FakeFrame::Response(
+                status,
+                serde_json::to_vec(&reply).unwrap(),
+                true,
+            )]
+        })
+    }
+
+    /// Serve the videos world. The video poll interval
+    /// shrinks so the no-video case fails fast against
+    /// a shortened deadline through the poll loop: the
+    /// deadline itself stays the job constant, so the
+    /// no-video test deletes the job instead of waiting
+    /// it out.
+    async fn videos_server(
+        config: Config,
+        with_video: bool,
+    ) -> (
+        TestServer<FakeGadget, FakeReplyWait>,
+        Arc<Mutex<Vec<RecordedNoiseRequest>>>,
+        Arc<FakeGadget>,
+    ) {
+        let (gateway_url, recorded) = start_fake_noise(videos_responder(with_video)).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "Generating."}));
+        let mut shim = shim_with_web_noise(config, gadget.clone(), &gateway_url);
+        shim.client.video_poll_interval = Duration::from_millis(10);
+        shim.client.upload_chunk_bytes = 8;
+        (serve_shim(shim).await, recorded, gadget)
+    }
+
+    async fn videos_post(
+        port: u16,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
+        let mut all_headers = vec![("Content-Type", "multipart/form-data; boundary=BOUNDARY")];
+        all_headers.extend_from_slice(headers);
+        http_request_bytes(port, "POST", "/v1/videos", Some(body), &all_headers).await
+    }
+
+    /// Poll one job until it leaves the active states.
+    async fn videos_poll_done(port: u16, id: &str, headers: &[(&str, &str)]) -> Value {
+        for _ in 0..200 {
+            let (status, _, raw) =
+                http_request(port, "GET", &format!("/v1/videos/{id}"), None, headers).await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+            let job = json_body(&raw);
+            if job["status"] == "completed" || job["status"] == "failed" {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("job {id} never finished");
+    }
+
+    #[tokio::test]
+    async fn post_videos_create_poll_download_delete() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, gadget) = videos_server(config_with_web(&base), true).await;
+        let body = multipart_body(&[
+            ("prompt", None, b"a paper boat"),
+            ("seconds", None, b"8"),
+            ("size", None, b"1280x720"),
+            ("unknown_field", None, b"ignored"),
+            ("input_reference", Some("ref.png"), PNG_BYTES),
+        ]);
+        let (status, _, raw) = videos_post(server.port, &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let job = json_body(&raw);
+        assert_eq!(job["object"], "video");
+        assert_eq!(job["status"], "queued");
+        assert_eq!(job["progress"], 0);
+        assert_eq!(job["seconds"], "8");
+        assert_eq!(job["size"], "1280x720");
+        assert_eq!(job["prompt"], "a paper boat");
+        assert_eq!(job["error"], Value::Null);
+        let id = job["id"].as_str().unwrap().to_string();
+        let done = videos_poll_done(server.port, &id, &[]).await;
+        assert_eq!(done["status"], "completed", "{done}");
+        assert_eq!(done["progress"], 100);
+        assert!(done["completed_at"].is_u64());
+        // Content downloads the harvested bytes.
+        let (status, content_type, raw) = http_request(
+            server.port,
+            "GET",
+            &format!("/v1/videos/{id}/content"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(raw, b"video-bytes");
+        // A variant this surface does not serve is a
+        // named 400.
+        let (status, _, raw) = http_request(
+            server.port,
+            "GET",
+            &format!("/v1/videos/{id}/content?variant=thumbnail"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(json_body(&raw)["error"]["code"], "unsupported_variant");
+        // List carries the job; delete removes it.
+        let (status, _, raw) = http_request(server.port, "GET", "/v1/videos", None, &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["data"].as_array().unwrap().len(), 1);
+        let (status, _, raw) = http_request(
+            server.port,
+            "DELETE",
+            &format!("/v1/videos/{id}"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["deleted"], true);
+        let (status, _, raw) =
+            http_request(server.port, "GET", &format!("/v1/videos/{id}"), None, &[]).await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "video_not_found");
+        // Staging, session, history, read pages, session
+        // delete, staged delete: nothing survives.
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(15)).await);
+        let paths = noise_paths(&recorded);
+        assert!(paths.iter().any(|path| path == "/fs/write"), "{paths:?}");
+        assert!(paths.iter().any(|path| path == "/fs/delete"), "{paths:?}");
+        assert_eq!(
+            paths.iter().filter(|path| *path == "/fs/read").count(),
+            2,
+            "{paths:?}"
+        );
+        // The turn ran in the volatile session and
+        // carried the duration, the size, the staged
+        // reference, and the prompt.
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+        assert!(asks[0].0.contains("8 seconds"), "{}", asks[0].0);
+        assert!(asks[0].0.contains("1280x720"), "{}", asks[0].0);
+        assert!(
+            asks[0].0.contains("sandbox://workspace/user/files/"),
+            "{}",
+            asks[0].0
+        );
+        assert!(asks[0].0.contains("a paper boat"), "{}", asks[0].0);
+    }
+
+    #[tokio::test]
+    async fn post_videos_json_form_and_defaults() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, _, _) = videos_server(config_with_web(&base), true).await;
+        let (status, _, raw) = http_request(
+            server.port,
+            "POST",
+            "/v1/videos",
+            Some(r#"{"prompt": "a boat", "seconds": 12}"#),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let job = json_body(&raw);
+        assert_eq!(job["seconds"], "12");
+        assert_eq!(job["size"], "720x1280");
+        let id = job["id"].as_str().unwrap().to_string();
+        let done = videos_poll_done(server.port, &id, &[]).await;
+        assert_eq!(done["status"], "completed", "{done}");
+    }
+
+    #[tokio::test]
+    async fn post_videos_auth_scope_and_ownership() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let config = Config {
+            api_keys: vec![
+                scoped_key("scoped", &["alice"]),
+                scoped_key("other", &["alice"]),
+            ],
+            models: vec![
+                decl("alice", ModelKind::Session(THREAD_ID.to_string())),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_with_web(&base)
+        };
+        let (server, recorded, gadget) = videos_server(config, true).await;
+        let form = |model: Option<&str>| {
+            let mut parts: Vec<(&str, Option<&str>, &[u8])> = vec![("prompt", None, b"x")];
+            if let Some(model) = model {
+                parts.push(("model", None, model.as_bytes()));
+            }
+            multipart_body(&parts)
+        };
+        // No key: the completions denial, on create and
+        // on read alike.
+        let (status, _, raw) = videos_post(server.port, &form(None), &[]).await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        let (status, _, _) = http_request(server.port, "GET", "/v1/videos", None, &[]).await;
+        assert_eq!(status, 403);
+        // A model outside the scope: denied. Unknown: 404.
+        let (status, _, _) = videos_post(
+            server.port,
+            &form(Some("bob")),
+            &[("Authorization", concat!("Bearer ", "scoped"))],
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _, raw) = videos_post(
+            server.port,
+            &form(Some("nope")),
+            &[("Authorization", concat!("Bearer ", "scoped"))],
+        )
+        .await;
+        assert_eq!(status, 404, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
+        assert!(recorded.lock().unwrap().is_empty());
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        // Omitted model under a single-model scope
+        // serves, in a volatile session.
+        let (status, _, raw) = videos_post(
+            server.port,
+            &form(None),
+            &[("Authorization", concat!("Bearer ", "scoped"))],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let id = json_body(&raw)["id"].as_str().unwrap().to_string();
+        let done = videos_poll_done(
+            server.port,
+            &id,
+            &[("Authorization", concat!("Bearer ", "scoped"))],
+        )
+        .await;
+        assert_eq!(done["status"], "completed", "{done}");
+        assert_eq!(done["model"], "alice");
+        {
+            let asks = gadget.ask_calls.lock().unwrap();
+            assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+        }
+        // Another token sees the job as not found on
+        // poll, content, and delete alike.
+        for (method, path) in [
+            ("GET", format!("/v1/videos/{id}")),
+            ("GET", format!("/v1/videos/{id}/content")),
+            ("DELETE", format!("/v1/videos/{id}")),
+        ] {
+            let (status, _, raw) = http_request(
+                server.port,
+                method,
+                &path,
+                None,
+                &[("Authorization", concat!("Bearer ", "other"))],
+            )
+            .await;
+            assert_eq!(status, 404, "{method} {path}");
+            assert_eq!(json_body(&raw)["error"]["code"], "video_not_found");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_videos_field_errors_are_named_400() {
+        let cases: Vec<(Vec<u8>, &str, &str)> = vec![
+            (multipart_body(&[]), "invalid_prompt", "prompt"),
+            (
+                multipart_body(&[("prompt", None, b"")]),
+                "invalid_prompt",
+                "prompt",
+            ),
+            (
+                multipart_body(&[("prompt", Some("p.txt"), b"x")]),
+                "invalid_prompt",
+                "prompt",
+            ),
+            (
+                multipart_body(&[("prompt", None, b"x"), ("seconds", None, b"5")]),
+                "invalid_seconds",
+                "seconds",
+            ),
+            (
+                multipart_body(&[("prompt", None, b"x"), ("size", None, b"640x480")]),
+                "invalid_size",
+                "size",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("input_reference", Some("r.txt"), b"plain text"),
+                ]),
+                "invalid_input_reference",
+                "input_reference",
+            ),
+            (
+                multipart_body(&[
+                    ("prompt", None, b"x"),
+                    ("input_reference", Some("a.png"), PNG_BYTES),
+                    ("input_reference", Some("b.png"), PNG_BYTES),
+                ]),
+                "invalid_input_reference",
+                "input_reference",
+            ),
+            (
+                multipart_body(&[("prompt", None, b"x"), ("input_reference", None, b"x")]),
+                "invalid_input_reference",
+                "input_reference",
+            ),
+        ];
+        for (body, code, param) in cases {
+            let gadget = Arc::new(FakeGadget::new());
+            let server = serve_with(
+                config_open(),
+                gadget.clone(),
+                Arc::new(FakeReplyWait::new()),
+            )
+            .await;
+            let (status, _, raw) = videos_post(server.port, &body, &[]).await;
+            assert_eq!(status, 400, "{}", String::from_utf8_lossy(&raw));
+            let error = &json_body(&raw)["error"];
+            assert_eq!(error["code"], code);
+            assert_eq!(error["param"], param);
+            assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        }
+        // JSON shapes: bad seconds, a reference in JSON,
+        // a non-string prompt.
+        for (body, code, param) in [
+            (
+                r#"{"prompt": "x", "seconds": 5}"#,
+                "invalid_seconds",
+                "seconds",
+            ),
+            (
+                r#"{"prompt": "x", "input_reference": "ref.png"}"#,
+                "invalid_input_reference",
+                "input_reference",
+            ),
+            (r#"{"prompt": 7}"#, "invalid_prompt", "prompt"),
+            (r#"{"prompt": "x", "size": 7}"#, "invalid_size", "size"),
+        ] {
+            let gadget = Arc::new(FakeGadget::new());
+            let server = serve_with(
+                config_open(),
+                gadget.clone(),
+                Arc::new(FakeReplyWait::new()),
+            )
+            .await;
+            let (status, _, raw) =
+                http_request(server.port, "POST", "/v1/videos", Some(body), &[]).await;
+            assert_eq!(status, 400, "{body}");
+            let error = &json_body(&raw)["error"];
+            assert_eq!(error["code"], code, "{body}");
+            assert_eq!(error["param"], param, "{body}");
+            assert!(gadget.ask_calls.lock().unwrap().is_empty(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_videos_without_web_credential_fails_explicitly() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "never"}));
+        let server = serve_with(
+            config_open(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let body = multipart_body(&[("prompt", None, b"x")]);
+        let (status, _, raw) = videos_post(server.port, &body, &[]).await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("web credential not configured"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        // No record exists and no turn was sent.
+        let (status, _, raw) = http_request(server.port, "GET", "/v1/videos", None, &[]).await;
+        assert_eq!(status, 200);
+        assert!(json_body(&raw)["data"].as_array().unwrap().is_empty());
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_videos_content_not_ready_and_delete_running() {
+        // Audio-only history: the job stays running in
+        // the harvest poll, content answers not-ready,
+        // and delete removes it while the task closes
+        // the session.
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, _) = videos_server(config_with_web(&base), false).await;
+        let body = multipart_body(&[("prompt", None, b"x")]);
+        let (status, _, raw) = videos_post(server.port, &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let id = json_body(&raw)["id"].as_str().unwrap().to_string();
+        // Wait for the harvest poll to start.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !noise_paths(&recorded)
+            .iter()
+            .any(|path| path.starts_with("/chat/history"))
+        {
+            assert!(Instant::now() < deadline, "harvest poll never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (status, _, raw) = http_request(
+            server.port,
+            "GET",
+            &format!("/v1/videos/{id}/content"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(json_body(&raw)["error"]["code"], "video_not_ready");
+        let (status, _, _) = http_request(
+            server.port,
+            "DELETE",
+            &format!("/v1/videos/{id}"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _, _) =
+            http_request(server.port, "GET", &format!("/v1/videos/{id}"), None, &[]).await;
+        assert_eq!(status, 404);
     }
 
     #[tokio::test]

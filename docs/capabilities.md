@@ -374,6 +374,72 @@ adapter. Without a web credential the request fails
 with an explicit missing-credential error and nothing
 stages or sends. See [Routing](#routing).
 
+## Videos
+
+`POST /v1/videos` creates an asynchronous video job
+in the Sora form and answers the job object with
+status `queued`. Send multipart form data with
+`prompt`, and optionally `model`, `seconds`, `size`,
+and one `input_reference` image file. A JSON body
+carries the same fields minus the reference file.
+Auth and model resolution match completions exactly,
+the omitted-model precedence included.
+
+```bash
+curl https://<host>/v1/videos \
+  -H "Authorization: Bearer <key>" \
+  -F prompt="a paper boat on a calm pond" \
+  -F seconds=4 \
+  -F size=720x1280
+```
+
+Poll `GET /v1/videos/{id}` until the status is
+`completed`, then download the video from
+`GET /v1/videos/{id}/content`. `GET /v1/videos`
+lists your jobs, newest first. `DELETE
+/v1/videos/{id}` removes a job and its bytes, and
+stops a running job. A job belongs to the key that
+created it: another key reads it as not found.
+Content before completion answers 409
+`video_not_ready`; a failed job answers 409
+`video_failed` and its job object names the cause.
+Only the `video` content variant is served.
+
+`prompt` is required, non-empty, and at most 4000
+characters. `seconds` defaults to `4` and accepts
+`4`, `8`, `12`, `16`, and `20`. `size` defaults to
+`720x1280` and accepts `720x1280`, `1280x720`,
+`1024x1792`, `1792x1024`, `1920x1080`, and
+`1080x1920`. Both values are conveyed to the Muse
+in the generation prompt as requests: the result
+duration and size are not guaranteed, and the job
+echoes the requested values. `progress` is coarse:
+0 while queued, 50 while running, 100 when
+completed. `input_reference` carries one PNG, JPEG,
+GIF, or WebP file of at most 10 MiB; it stages for
+the turn, the prompt cites it as the starting
+frame, and it deletes after the job. Unknown fields
+are accepted and ignored.
+
+Generation always runs in a fresh volatile session,
+whatever channel the model binds to, and the
+session is deleted after the video is harvested.
+The bound session of a session or title model never
+sees a generation turn. A declared model prompt,
+when configured, precedes the generation
+instruction. At most 2 jobs run at once per key and
+4 in total; past the cap create answers 429
+`video_limit`. A job keeps its record and bytes for
+48 hours from creation, then answers as not found.
+Jobs live in memory: a restart drops every job.
+
+Videos need the web credential: the session
+lifecycle, the reference staging, and the media
+harvest ride the web adapter. Without a web
+credential create fails with an explicit
+missing-credential error and no job exists. See
+[Routing](#routing).
+
 ## Responses and conversations
 
 `POST /v1/responses` creates a response in the OpenAI

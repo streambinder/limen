@@ -156,7 +156,8 @@ pub async fn parse_multipart(
             .whole_stream(max_body_bytes as u64)
             .for_field("image", max_file_bytes as u64)
             .for_field("image[]", max_file_bytes as u64)
-            .for_field("mask", max_file_bytes as u64),
+            .for_field("mask", max_file_bytes as u64)
+            .for_field("input_reference", max_file_bytes as u64),
     );
     let stream = futures_util::stream::once(async move { Ok::<Bytes, Infallible>(body) });
     let mut multipart = multer::Multipart::with_constraints(stream, boundary, constraints);
@@ -203,15 +204,19 @@ fn map_multipart_error(
 ) -> MultipartError {
     match error {
         multer::Error::FieldSizeExceeded { field_name, .. } => {
-            let param = if field_name.as_deref() == Some("mask") {
-                "mask"
-            } else {
-                "image"
+            let param = match field_name.as_deref() {
+                Some("mask") => "mask",
+                Some("input_reference") => "input_reference",
+                _ => "image",
             };
             MultipartError {
                 message: format!("{param} file exceeds {max_file_bytes} bytes"),
                 param,
-                code: "image_too_large",
+                code: if param == "input_reference" {
+                    "input_reference_too_large"
+                } else {
+                    "image_too_large"
+                },
             }
         }
         multer::Error::StreamSizeExceeded { .. } => MultipartError {
@@ -377,6 +382,183 @@ fn is_media_path(path: &str) -> bool {
         )
 }
 
+/// The path prefix a generated video reference carries,
+/// after the `sandbox://` scheme is stripped. The live
+/// probe of cycle 014 confirmed the class:
+/// `workspace/video-projects/<project>/<file>.mp4`
+/// with a `video/mp4` mime type.
+const VIDEO_PREFIX: &str = "workspace/video-projects/";
+
+/// One generated video reference extracted from
+/// history: the `fs.read` path, which is also the
+/// deduplication key, and the mime type when the
+/// event carries one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoRef {
+    pub path: String,
+    pub mime: Option<String>,
+}
+
+impl VideoRef {
+    /// The content mime type: the harvested one, else
+    /// the file extension, else `video/mp4`.
+    pub fn content_mime(&self) -> String {
+        if let Some(mime) = &self.mime
+            && mime.starts_with("video/")
+        {
+            return mime.clone();
+        }
+        match self
+            .path
+            .rsplit('.')
+            .next()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("mov") => "video/quicktime".to_string(),
+            Some("webm") => "video/webm".to_string(),
+            Some("m4v") => "video/x-m4v".to_string(),
+            _ => "video/mp4".to_string(),
+        }
+    }
+}
+
+/// The video generation instruction for one job: one
+/// video, the duration and dimension requests, the
+/// staged reference cited by its sandbox path when one
+/// is present, then the prompt text verbatim. The
+/// duration and the size are requests to the backend,
+/// not guarantees.
+pub fn video_prompt(prompt: &str, seconds: &str, size: &str, reference: Option<&str>) -> String {
+    let mut instruction =
+        format!("Generate exactly 1 video, {seconds} seconds long, at size {size}.");
+    if let Some(reference) = reference {
+        instruction.push_str(&format!(
+            " Use the reference image sandbox://{reference} as the starting frame."
+        ));
+    }
+    instruction.push_str(&format!(
+        " Reply with the generated video and a short caption.\n\n{prompt}"
+    ));
+    instruction
+}
+
+/// The video references in one history value, in
+/// first-seen order, deduplicated by path. Widget
+/// `data.videos[]` entries, presentation resources
+/// with a video mime type, and sandbox paths in text
+/// count. Audio entries, remote URLs, and payload
+/// subtrees never count.
+pub fn video_refs(history: &Value) -> Vec<VideoRef> {
+    let mut refs: Vec<VideoRef> = Vec::new();
+    walk_video(history, &mut refs);
+    refs
+}
+
+fn walk_video(value: &Value, refs: &mut Vec<VideoRef>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(metadata)) = map.get("metadata")
+                && metadata.trim_start().starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<Value>(metadata)
+            {
+                walk_video(&parsed, refs);
+            }
+            let mime = map
+                .get("mime")
+                .or_else(|| map.get("mime_type"))
+                .and_then(Value::as_str);
+            // A non-video mime on the object itself rules
+            // its own path fields out; children still walk,
+            // a widget beside an audio entry keeps its
+            // video.
+            if mime.is_none_or(|mime| mime.starts_with("video/")) {
+                for key in ["path", "uri", "video_path"] {
+                    if let Some(Value::String(path)) = map.get(key) {
+                        push_video_ref(path, mime, refs);
+                    }
+                }
+            }
+            for (key, child) in map {
+                if key == "data_base64" || key == "request" || key == "audios" {
+                    continue;
+                }
+                walk_video(child, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_video(item, refs);
+            }
+        }
+        Value::String(text) => {
+            for token in text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+                push_video_ref(token, None, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Record one candidate string when it is a video
+/// reference not seen yet. The `sandbox://` scheme is
+/// stripped; anything else, remote URLs included, is
+/// not a reference the harvest can fetch.
+fn push_video_ref(candidate: &str, mime: Option<&str>, refs: &mut Vec<VideoRef>) {
+    let trimmed = candidate
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.'));
+    let path = trimmed.strip_prefix("sandbox://").unwrap_or(trimmed);
+    if !is_video_path(path, mime) || refs.iter().any(|seen| seen.path == path) {
+        return;
+    }
+    refs.push(VideoRef {
+        path: path.to_string(),
+        mime: mime.map(str::to_string),
+    });
+}
+
+/// Whether one path is a harvestable video reference:
+/// `workspace/video-projects/<project>/<file>` with
+/// plain segments and a video extension, or
+/// `workspace/blob:<id>` with a video mime type
+/// present. No path segment escapes its prefix.
+fn is_video_path(path: &str, mime: Option<&str>) -> bool {
+    if let Some(blob_id) = path.strip_prefix(BLOB_PREFIX) {
+        return mime.is_some_and(|mime| mime.starts_with("video/"))
+            && !blob_id.is_empty()
+            && blob_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    }
+    let Some(rest) = path.strip_prefix(VIDEO_PREFIX) else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let (Some(project), Some(file), None) = (segments.next(), segments.next(), segments.next())
+    else {
+        return false;
+    };
+    let plain = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !plain(project) || !plain(file) {
+        return false;
+    }
+    let Some((stem, extension)) = file.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "mp4" | "mov" | "webm" | "m4v"
+        )
+}
+
 /// One decoded `fs.read` page: the bytes and whether the
 /// file ends here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,6 +665,95 @@ mod tests {
             "Generate exactly 2 images at size 1024x1024. Reply \
              with the generated images and a short caption.\n\ntwo cats"
         );
+    }
+
+    #[test]
+    fn video_refs_extract_and_deduplicate() {
+        // The probe shape: a widget entry with mime,
+        // size, and duration, the same path in reply
+        // text, an audio entry beside it, a remote URL,
+        // and a presentation blob with a video mime.
+        let history = json!({"chat_events": [
+            {"event_name": "message.user", "seq": 1,
+             "payload": {"content": "make a video"}},
+            {"event_name": "delta.presentation", "seq": 2,
+             "payload": {"resources": [
+                 {"path": format!("sandbox://workspace/blob:{BLOB_B}"),
+                  "mime": "video/mp4"},
+                 {"path": "https://example.invalid/clip.mp4",
+                  "mime": "video/mp4"},
+             ]}},
+            {"event_name": "message.assistant", "seq": 3,
+             "payload": {
+                 "content": "Done: sandbox://workspace/video-projects/proj-1/clip-1.mp4",
+                 "widget": {"data": {
+                     "videos": [{
+                         "path": "sandbox://workspace/video-projects/proj-1/clip-1.mp4",
+                         "mime": "video/mp4", "label": "clip",
+                         "size": 4767601, "duration": 4.0,
+                     }],
+                     "audios": [{
+                         "path": "sandbox://workspace/video-projects/proj-1/voice.mp4",
+                         "mime": "audio/mp4",
+                     }],
+                 }},
+             }},
+        ]});
+        let refs = video_refs(&history);
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert_eq!(refs[0].path, format!("workspace/blob:{BLOB_B}"));
+        assert_eq!(refs[0].content_mime(), "video/mp4");
+        assert_eq!(refs[1].path, "workspace/video-projects/proj-1/clip-1.mp4");
+        // Audio alone is no video.
+        let audio_only = json!({"data": {"audios": [{
+            "path": "sandbox://workspace/video-projects/p/a.mp4",
+            "mime": "audio/mp4",
+        }]}});
+        assert!(video_refs(&audio_only).is_empty());
+        // A blob without a video mime is not a video.
+        assert!(video_refs(&json!({"path": format!("workspace/blob:{BLOB_A}")})).is_empty());
+        assert!(
+            video_refs(&json!({
+                "path": format!("workspace/blob:{BLOB_A}"), "mime": "image/webp",
+            }))
+            .is_empty()
+        );
+        // Escapes and wrong classes are not references.
+        for bad in [
+            "workspace/video-projects/../secret.mp4",
+            "workspace/video-projects/p/../../secret.mp4",
+            "workspace/video-projects/p/notes.txt",
+            "workspace/video-projects/clip.mp4",
+            "workspace/user/files/clip.mp4",
+        ] {
+            assert!(video_refs(&json!({"path": bad})).is_empty(), "{bad}");
+        }
+        // Extension mime fallback.
+        let mov = video_refs(&json!({
+            "path": "workspace/video-projects/p/clip.mov",
+        }));
+        assert_eq!(mov[0].content_mime(), "video/quicktime");
+    }
+
+    #[test]
+    fn video_prompt_shapes() {
+        assert_eq!(
+            video_prompt("a boat", "4", "720x1280", None),
+            "Generate exactly 1 video, 4 seconds long, at size 720x1280. \
+             Reply with the generated video and a short caption.\n\na boat"
+        );
+        let with_ref = video_prompt(
+            "a boat",
+            "8",
+            "1280x720",
+            Some("workspace/user/files/ref.png"),
+        );
+        assert!(with_ref.contains("8 seconds"), "{with_ref}");
+        assert!(
+            with_ref.contains("sandbox://workspace/user/files/ref.png"),
+            "{with_ref}"
+        );
+        assert!(with_ref.ends_with("a boat"), "{with_ref}");
     }
 
     #[test]
@@ -682,7 +953,11 @@ mod tests {
                 MultipartError {
                     message: format!("{param} file exceeds 4 bytes"),
                     param,
-                    code: "image_too_large",
+                    code: if param == "input_reference" {
+                        "input_reference_too_large"
+                    } else {
+                        "image_too_large"
+                    },
                 }
             );
         }
