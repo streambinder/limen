@@ -1,5 +1,6 @@
 pub mod client;
 pub mod config;
+pub mod decisions;
 pub mod gadget;
 pub mod http;
 pub mod image;

@@ -13,7 +13,7 @@ use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,7 +24,11 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::client::{Adapter, Client, Operation, candidates, log_failure};
-use crate::config::{ApiKey, CloseStrategy, Config, MAX_WAIT_S, ModelKind, log};
+use crate::config::{ApiKey, CloseStrategy, Config, DmChannel, MAX_WAIT_S, ModelKind, log};
+use crate::decisions::{
+    DecisionError, DecisionRequest, MAX_DECISIONS_BODY_BYTES, answers_value, classifier_prompt,
+    correction_prompt, parse_request, validate_reply,
+};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::{ImageInput, extract_image};
 use crate::images::{
@@ -729,6 +733,9 @@ pub struct Shim<G: Gadget, R: ReplyWait> {
     /// The Videos job store: bounded records and
     /// finished bytes between create and download.
     pub videos: Arc<VideoStore>,
+    /// Serializes classifier turns on a shared
+    /// `SHIM_DM_CHANNEL` session.
+    pub dm_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 // Manual Clone: the derived one would demand G: Clone and R: Clone,
@@ -741,6 +748,7 @@ impl<G: Gadget, R: ReplyWait> Clone for Shim<G, R> {
             replies: self.replies.clone(),
             conversations: self.conversations.clone(),
             videos: self.videos.clone(),
+            dm_lock: self.dm_lock.clone(),
         }
     }
 }
@@ -759,6 +767,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             replies,
             conversations,
             videos: Arc::new(VideoStore::default()),
+            dm_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         shim.spawn_conversation_expiry();
         shim
@@ -841,6 +850,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 "/v1/images/generations" => self.post_images(req).await,
                 "/v1/images/edits" => self.post_image_edits(req).await,
                 "/v1/videos" => self.post_videos(req).await,
+                "/v1/decisions" => self.post_decisions(req).await,
                 _ => not_found(),
             },
             Method::DELETE => match target.strip_prefix("/v1/conversations/") {
@@ -2248,6 +2258,321 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             self.client.delete_staged(path).await;
         }
         response
+    }
+
+    /// The classifier decisions endpoint: the Decisions
+    /// shape in, typed answers with probabilities out.
+    /// Auth and model resolution match completions
+    /// exactly, the omitted-model precedence included.
+    /// Requests run in the `SHIM_DM_CHANNEL` session:
+    /// a fresh volatile session deleted after the
+    /// request by default, or a shared main, UUID, or
+    /// title session the operator configured, serialized
+    /// and never deleted. A shared session keeps the
+    /// state in its transcript; the operator chose that
+    /// isolation trade. The model channel never decides
+    /// this.
+    /// One turn answers the whole batch. A reply that
+    /// does not validate gets at most two correction
+    /// turns for the failed questions only, then a named
+    /// 502 with no partial answers. One deadline bounds
+    /// the whole request. `session_id` and `user` are
+    /// accepted and ignored.
+    async fn post_decisions(&self, req: Request<Incoming>) -> HttpResponse {
+        let started = Instant::now();
+        let scope = match self.auth_scope(&req) {
+            Ok(scope) => scope,
+            Err(response) => return *response,
+        };
+        let bytes = match read_bounded_body(req, MAX_DECISIONS_BODY_BYTES, "body").await {
+            Ok(bytes) => bytes,
+            Err(response) => return *response,
+        };
+        let body: Value = if bytes.is_empty() {
+            Value::Object(Default::default())
+        } else {
+            match serde_json::from_slice(&bytes) {
+                Ok(body) => body,
+                Err(_) => return Self::decision_error(Self::invalid_json_error()),
+            }
+        };
+        let Value::Object(body) = body else {
+            return Self::decision_error(Self::invalid_json_error());
+        };
+        // Validation completes before any session starts,
+        // so a malformed request costs no turn.
+        let request = match parse_request(&body) {
+            Ok(request) => request,
+            Err(error) => return Self::decision_error(error),
+        };
+        let model = match self.resolve_model(&body, &scope) {
+            Ok(model) => model,
+            Err(response) => return *response,
+        };
+        let (noul, choice, score) = request.counts();
+        let instruction = self.with_model_prompt(&model, classifier_prompt(&request));
+        let deadline = started + self.config.decisions_timeout;
+        // Resolve the DM channel session. Volatile
+        // creation and title resolution run on their own
+        // task under the deadline. A volatile start that
+        // lands past the deadline deletes through a
+        // watcher and no turn is sent. Without a web
+        // credential both fail with the explicit
+        // missing-credential error: the gadget credential
+        // cannot create or resolve sessions. Main and a
+        // configured UUID need no lifecycle call, so the
+        // gadget candidate serves them. Shared channels
+        // serialize on one lock, held through correction
+        // turns, and never delete their session.
+        let mut guard: Option<VolatileGuard<G>> = None;
+        let mut dm_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        if self.config.dm_channel.is_shared() {
+            match tokio::time::timeout_at(deadline.into(), self.dm_lock.clone().lock_owned()).await
+            {
+                Ok(guard) => dm_guard = Some(guard),
+                Err(_) => {
+                    log(&format!(
+                        "decisions timeout model={model} noul={noul} choice={choice} \
+                         score={score} in {:.1}s",
+                        started.elapsed().as_secs_f32(),
+                    ));
+                    return Self::decision_error(Self::decisions_timeout_error());
+                }
+            }
+        }
+        let session_id: Option<String> = match &self.config.dm_channel {
+            DmChannel::Volatile => {
+                let client = self.client.clone();
+                let create_model = model.clone();
+                let mut create =
+                    tokio::spawn(async move { client.create_decisions(&create_model).await });
+                match tokio::time::timeout_at(deadline.into(), &mut create).await {
+                    Ok(Ok(Ok(session_id))) => {
+                        guard = Some(VolatileGuard {
+                            client: self.client.clone(),
+                            session_id: Some(session_id.clone()),
+                            strategy: CloseStrategy::Delete,
+                        });
+                        Some(session_id)
+                    }
+                    Ok(Ok(Err(message))) => {
+                        return Self::decision_error(Self::decisions_backend_error(message));
+                    }
+                    Ok(Err(_)) => {
+                        return Self::decision_error(Self::decisions_backend_error(
+                            "classifier session creation failed".to_string(),
+                        ));
+                    }
+                    Err(_) => {
+                        let client = self.client.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Ok(session_id)) = create.await {
+                                client
+                                    .close_volatile(&session_id, CloseStrategy::Delete)
+                                    .await;
+                            }
+                        });
+                        log(&format!(
+                            "decisions timeout model={model} noul={noul} choice={choice} \
+                             score={score} in {:.1}s",
+                            started.elapsed().as_secs_f32(),
+                        ));
+                        return Self::decision_error(Self::decisions_timeout_error());
+                    }
+                }
+            }
+            DmChannel::Main => None,
+            DmChannel::Session(uuid) => Some(uuid.clone()),
+            DmChannel::Title(title) => {
+                let client = self.client.clone();
+                let title = title.clone();
+                let mut resolve = tokio::spawn(async move { client.resolve_title(&title).await });
+                match tokio::time::timeout_at(deadline.into(), &mut resolve).await {
+                    Ok(Ok(Ok(session_id))) => Some(session_id),
+                    Ok(Ok(Err(message))) => {
+                        return Self::decision_error(Self::decisions_backend_error(message));
+                    }
+                    Ok(Err(_)) => {
+                        return Self::decision_error(Self::decisions_backend_error(
+                            "classifier session resolution failed".to_string(),
+                        ));
+                    }
+                    Err(_) => {
+                        log(&format!(
+                            "decisions timeout model={model} noul={noul} choice={choice} \
+                             score={score} in {:.1}s",
+                            started.elapsed().as_secs_f32(),
+                        ));
+                        return Self::decision_error(Self::decisions_timeout_error());
+                    }
+                }
+            }
+        };
+        let outcome = tokio::time::timeout_at(
+            deadline.into(),
+            self.run_decisions(session_id.as_deref(), instruction, &request, started),
+        )
+        .await;
+        if let Some(guard) = &mut guard {
+            guard.close().await;
+        }
+        drop(dm_guard);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok(Ok((answers, corrections))) => {
+                log(&format!(
+                    "decisions model={model} noul={noul} choice={choice} \
+                     score={score} corrections={corrections} in {:.1}s",
+                    started.elapsed().as_secs_f32(),
+                ));
+                json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "id": opaque_id("dec"),
+                        "model": model,
+                        "answers": answers,
+                        "usage": {
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                            "cost": 0,
+                        },
+                        "latency_ms": latency_ms,
+                    }),
+                )
+            }
+            Ok(Err((error, corrections))) => {
+                log(&format!(
+                    "decisions failed model={model} noul={noul} choice={choice} \
+                     score={score} corrections={corrections} code={} in {:.1}s",
+                    error.code,
+                    started.elapsed().as_secs_f32(),
+                ));
+                Self::decision_error(error)
+            }
+            Err(_) => {
+                log(&format!(
+                    "decisions timeout model={model} noul={noul} choice={choice} \
+                     score={score} in {:.1}s",
+                    started.elapsed().as_secs_f32(),
+                ));
+                Self::decision_error(Self::decisions_timeout_error())
+            }
+        }
+    }
+
+    /// One decision run inside its deadline, in the
+    /// channel session the handler resolved: send the
+    /// batch turn, validate, and correct the failed
+    /// questions at most twice. The handler owns the
+    /// volatile delete and the shared-channel lock.
+    async fn run_decisions(
+        &self,
+        session_id: Option<&str>,
+        instruction: String,
+        request: &DecisionRequest,
+        started: Instant,
+    ) -> Result<(Value, usize), (DecisionError, usize)> {
+        let backend = |message: String, corrections: usize| {
+            (Self::decisions_backend_error(message), corrections)
+        };
+        let mut answers: HashMap<String, crate::decisions::Answer> = HashMap::new();
+        let mut pending: Vec<&crate::decisions::Question> = request.questions.iter().collect();
+        let mut prompt = instruction;
+        for corrections in 0..=2usize {
+            // The turn wait never outlives the deadline.
+            let remaining =
+                (started + self.config.decisions_timeout).saturating_duration_since(Instant::now());
+            let wait_s = match self.config.reply_wait_s {
+                0 => MAX_WAIT_S,
+                wait => wait.min(MAX_WAIT_S),
+            }
+            .min(remaining.as_secs().saturating_add(1).max(1));
+            let content = match self
+                .ask_turn_result(
+                    prompt,
+                    session_id.map(str::to_string),
+                    Some(wait_s),
+                    started,
+                    None,
+                )
+                .await
+            {
+                Ok(content) => content,
+                Err(message) => return Err(backend(message, corrections)),
+            };
+            let validation = validate_reply(&content, &pending);
+            answers.extend(validation.answers);
+            if validation.defects.is_empty() {
+                return Ok((answers_value(request, &answers), corrections));
+            }
+            if corrections == 2 {
+                break;
+            }
+            pending = request
+                .questions
+                .iter()
+                .filter(|question| {
+                    validation
+                        .defects
+                        .iter()
+                        .any(|(alias, _)| *alias == question.alias)
+                })
+                .collect();
+            prompt = correction_prompt(request, &validation.defects);
+        }
+        Err((
+            DecisionError {
+                status: 502,
+                message: "classifier output did not validate after two \
+                          correction turns"
+                    .to_string(),
+                param: None,
+                code: "classifier_invalid_output",
+            },
+            2,
+        ))
+    }
+
+    /// The backend failure of the decisions surface:
+    /// a named 502 carrying the backend message, the
+    /// explicit missing-credential error included.
+    fn decisions_backend_error(message: String) -> DecisionError {
+        DecisionError {
+            status: 502,
+            message,
+            param: None,
+            code: "backend_error",
+        }
+    }
+
+    /// The deadline error of the decisions surface.
+    fn decisions_timeout_error() -> DecisionError {
+        DecisionError {
+            status: 504,
+            message: "classifier request timed out".to_string(),
+            param: None,
+            code: "classifier_timeout",
+        }
+    }
+
+    /// One decisions error in the OpenAI error shape.
+    fn decision_error(error: DecisionError) -> HttpResponse {
+        let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
+        json_response(status, &error.to_value())
+    }
+
+    /// The invalid-JSON error of the decisions surface,
+    /// in the same named shape as its other errors.
+    fn invalid_json_error() -> DecisionError {
+        DecisionError {
+            status: 400,
+            message: "invalid JSON body".to_string(),
+            param: None,
+            code: "invalid_json",
+        }
     }
 
     /// A declared model prompt precedes the image
@@ -10053,5 +10378,550 @@ mod tests {
         let (status, _, raw) = http_request(server.port, "GET", &path, None, &[]).await;
         assert_eq!(status, 404);
         assert_eq!(json_body(&raw)["error"]["code"], "conversation_not_found");
+    }
+    // -- classifier decisions (cycle 015) --------------------------------
+
+    const DECISIONS_BODY: &str = r#"{
+        "state": {"ticket": "the printer on floor two is jammed"},
+        "questions": {
+            "urgent": {"type": "noul", "instructions": "Is this urgent?"},
+            "team": {"type": "choice", "instructions": "Which team owns this?",
+                     "criteria": {"hardware": "physical devices", "network": null}},
+            "severity": {"type": "score", "instructions": "How severe is this?",
+                         "criteria": ["low", "medium", "high"]}
+        }
+    }"#;
+
+    const DECISIONS_REPLY: &str = r#"{"answers": {
+        "q1": {"type": "noul", "noul": 0.8},
+        "q2": {"type": "choice",
+               "probabilities": {"hardware": 0.7, "network": 0.3}},
+        "q3": {"type": "score",
+               "probabilities": {"0": 0.1, "1": 0.3, "2": 0.6}}
+    }}"#;
+
+    /// Serve the decisions world: fake web gateway,
+    /// fake Noise tunnel for the session lifecycle, a
+    /// gadget answering the scripted classifier replies
+    /// in order.
+    async fn decisions_server(
+        config: Config,
+        replies: Vec<&str>,
+    ) -> (
+        TestServer<FakeGadget, FakeReplyWait>,
+        Arc<Mutex<Vec<RecordedNoiseRequest>>>,
+        Arc<FakeGadget>,
+    ) {
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let gadget = Arc::new(
+            FakeGadget::new().with_ask_replies(
+                replies
+                    .into_iter()
+                    .map(|reply| Ok(json!({"ok": true, "reply": reply})))
+                    .collect(),
+            ),
+        );
+        let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
+        (server, recorded, gadget)
+    }
+
+    async fn decisions_post(
+        port: u16,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
+        http_request(port, "POST", "/v1/decisions", Some(body), headers).await
+    }
+
+    #[tokio::test]
+    async fn post_decisions_mixed_batch_one_turn_and_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let mut scratch = decl("scratch", ModelKind::Volatile(CloseStrategy::Archive));
+        scratch.prompt = Some("Classify carefully.".to_string());
+        let config = Config {
+            models: vec![scratch],
+            ..config_with_web(&base)
+        };
+        let (server, recorded, gadget) = decisions_server(config, vec![DECISIONS_REPLY]).await;
+        let body = DECISIONS_BODY.replace(
+            "\"state\"",
+            "\"model\": \"scratch\", \"session_id\": \"ignored\", \"user\": \"ignored\", \"state\"",
+        );
+        let (status, _, raw) = decisions_post(server.port, &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let answer = json_body(&raw);
+        assert!(
+            answer["id"].as_str().unwrap().starts_with("dec_"),
+            "{}",
+            answer["id"]
+        );
+        assert_eq!(answer["model"], "scratch");
+        assert_eq!(
+            answer["answers"]["urgent"],
+            json!({"type": "noul", "noul": 0.8})
+        );
+        assert_eq!(answer["answers"]["team"]["choice"], "hardware");
+        assert_eq!(answer["answers"]["team"]["confidence"], 0.7);
+        assert_eq!(answer["answers"]["severity"]["score"], 1.5);
+        assert_eq!(answer["usage"]["total_tokens"], 0);
+        assert_eq!(answer["usage"]["cost"], 0);
+        assert!(answer["latency_ms"].is_u64());
+        // One session, one turn, deleted after the
+        // request. The archive strategy of the model
+        // never applies: deletion is the contract.
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+        let paths = noise_paths(&recorded);
+        assert_eq!(
+            paths,
+            ["/session/start", "/session/rename", "/session/delete"]
+        );
+        let rename = recorded.lock().unwrap()[1].clone();
+        assert!(
+            rename.body["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("limen-decisions-scratch-"),
+            "{}",
+            rename.body["title"]
+        );
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+        // The declared model prompt precedes the
+        // classifier instruction. The caller keys never
+        // reach the model.
+        assert!(
+            asks[0].0.starts_with("system: Classify carefully."),
+            "{}",
+            asks[0].0
+        );
+        assert!(asks[0].0.contains("printer on floor two"), "{}", asks[0].0);
+        assert!(!asks[0].0.contains("\"urgent\""), "{}", asks[0].0);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_32_questions_one_session_one_turn() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let mut questions = serde_json::Map::new();
+        let mut answers = serde_json::Map::new();
+        for index in 1..=32 {
+            questions.insert(
+                format!("k{index}"),
+                json!({"type": "noul", "instructions": "Yes?"}),
+            );
+            answers.insert(format!("q{index}"), json!({"type": "noul", "noul": 0.5}));
+        }
+        let body = serde_json::to_string(&json!({
+            "state": "a state to judge",
+            "questions": questions,
+        }))
+        .unwrap();
+        let reply = serde_json::to_string(&json!({"answers": answers})).unwrap();
+        let (server, recorded, gadget) =
+            decisions_server(config_with_web(&base), vec![&reply]).await;
+        let (status, _, raw) = decisions_post(server.port, &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["answers"].as_object().unwrap().len(), 32);
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+        let paths = noise_paths(&recorded);
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/start")
+                .count(),
+            1,
+            "{paths:?}"
+        );
+        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_auth_scope_and_omitted_model() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let config = Config {
+            api_keys: vec![scoped_key("scoped", &["alice"])],
+            models: vec![
+                decl("alice", ModelKind::Session(THREAD_ID.to_string())),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_with_web(&base)
+        };
+        let (server, recorded, gadget) = decisions_server(config, vec![DECISIONS_REPLY]).await;
+        // No key: the completions denial.
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        // A model outside the scope: denied. Unknown: 404.
+        let bob = DECISIONS_BODY.replace("\"state\"", "\"model\": \"bob\", \"state\"");
+        let (status, _, raw) =
+            decisions_post(server.port, &bob, &[("Authorization", "Bearer scoped")]).await;
+        assert_eq!(status, 403);
+        assert_denied(&raw);
+        let nope = DECISIONS_BODY.replace("\"state\"", "\"model\": \"nope\", \"state\"");
+        let (status, _, raw) =
+            decisions_post(server.port, &nope, &[("Authorization", "Bearer scoped")]).await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_not_found");
+        assert!(recorded.lock().unwrap().is_empty());
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+        // Omitted model under a single-model scope
+        // serves, in a fresh session: the bound session
+        // of the model never sees the state.
+        let (status, _, raw) = decisions_post(
+            server.port,
+            DECISIONS_BODY,
+            &[("Authorization", "Bearer scoped")],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["model"], "alice");
+        {
+            let asks = gadget.ask_calls.lock().unwrap();
+            assert_eq!(asks.len(), 1);
+            assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+        }
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+        let rename = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.path == "/session/rename")
+            .unwrap()
+            .clone();
+        assert!(
+            rename.body["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("limen-decisions-alice-"),
+            "{}",
+            rename.body["title"]
+        );
+    }
+
+    #[tokio::test]
+    async fn post_decisions_validation_errors_cost_no_turn() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, gadget) =
+            decisions_server(config_with_web(&base), vec![DECISIONS_REPLY]).await;
+        let cases: [(String, &str); 6] = [
+            (
+                DECISIONS_BODY.replace("\"state\"", "\"stream\": true, \"state\""),
+                "unsupported_parameter",
+            ),
+            (
+                DECISIONS_BODY.replace("\"noul\"", "\"box\""),
+                "unsupported_question_type",
+            ),
+            (
+                r#"{"state": {"type": "image_url", "image_url": {"url": "x"}},
+                    "questions": {"a": {"type": "noul", "instructions": "Yes?"}}}"#
+                    .to_string(),
+                "invalid_state",
+            ),
+            (
+                r#"{"state": "x", "questions": {}}"#.to_string(),
+                "invalid_questions",
+            ),
+            ("{not json".to_string(), "invalid_json"),
+            (
+                format!(
+                    r#"{{"state": "{}", "questions":
+                        {{"a": {{"type": "noul", "instructions": "Yes?"}}}}}}"#,
+                    "a".repeat(MAX_DECISIONS_BODY_BYTES)
+                ),
+                "body_too_large",
+            ),
+        ];
+        for (body, code) in cases {
+            let (status, _, raw) = decisions_post(server.port, &body, &[]).await;
+            assert_eq!(status, 400, "{code}");
+            let error = &json_body(&raw)["error"];
+            assert_eq!(error["code"], code);
+            assert_eq!(error["type"], "invalid_request_error", "{code}");
+        }
+        // Validation completes before any session starts.
+        assert!(recorded.lock().unwrap().is_empty());
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_decisions_correction_asks_failed_only() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        // The first reply fails q2 only: the
+        // probabilities sum to 1.4. The correction reply
+        // also re-answers q1 with a different value.
+        // The valid q1 answer is not re-rolled.
+        let first = r#"{"answers": {
+            "q1": {"type": "noul", "noul": 0.8},
+            "q2": {"type": "choice",
+                   "probabilities": {"hardware": 0.9, "network": 0.5}},
+            "q3": {"type": "score",
+                   "probabilities": {"0": 0.1, "1": 0.3, "2": 0.6}}
+        }}"#;
+        let correction = r#"{"answers": {
+            "q1": {"type": "noul", "noul": 0.1},
+            "q2": {"type": "choice",
+                   "probabilities": {"hardware": 0.25, "network": 0.75}}
+        }}"#;
+        let (server, recorded, gadget) =
+            decisions_server(config_with_web(&base), vec![first, correction]).await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let answer = json_body(&raw);
+        assert_eq!(answer["answers"]["urgent"]["noul"], 0.8);
+        assert_eq!(answer["answers"]["team"]["choice"], "network");
+        assert_eq!(answer["answers"]["team"]["confidence"], 0.75);
+        assert_eq!(answer["answers"]["severity"]["score"], 1.5);
+        {
+            let asks = gadget.ask_calls.lock().unwrap();
+            assert_eq!(asks.len(), 2);
+            assert!(asks[1].0.contains("- q2:"), "{}", asks[1].0);
+            assert!(asks[1].0.contains("sum"), "{}", asks[1].0);
+            assert!(!asks[1].0.contains("\"q1\""), "{}", asks[1].0);
+            assert!(!asks[1].0.contains("\"q3\""), "{}", asks[1].0);
+        }
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_invalid_output_is_named_502_and_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (server, recorded, gadget) = decisions_server(
+            config_with_web(&base),
+            vec!["I cannot classify this.", "Still prose.", "No JSON here."],
+        )
+        .await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 502, "{}", String::from_utf8_lossy(&raw));
+        let body = json_body(&raw);
+        assert_eq!(body["error"]["code"], "classifier_invalid_output");
+        assert_eq!(body["error"]["type"], "server_error");
+        // No partial answers, no fabricated answer.
+        assert!(body.get("answers").is_none(), "{body}");
+        // One turn plus two correction turns, then stop.
+        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 3);
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+        assert_eq!(
+            noise_paths(&recorded).last().map(String::as_str),
+            Some("/session/delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn post_decisions_deadline_is_504_and_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let config = Config {
+            decisions_timeout: Duration::from_millis(200),
+            ..config_with_web(&base)
+        };
+        let (server, recorded, gadget) = decisions_server(config, vec![DECISIONS_REPLY]).await;
+        *gadget.ask_sleep.lock().unwrap() = Duration::from_secs(5);
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 504, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["error"]["code"], "classifier_timeout");
+        // The session still deletes past the deadline.
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_without_web_credential_fails_explicitly() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
+        let server = serve_with(
+            config_open(),
+            gadget.clone(),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 502);
+        let error = &json_body(&raw)["error"];
+        assert_eq!(error["code"], "backend_error");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("web credential not configured"),
+            "{}",
+            error["message"]
+        );
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_decisions_main_channel_gadget_only() {
+        // No web credential: main needs no lifecycle
+        // call, so the gadget candidate serves and the
+        // shared session is never deleted.
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
+        let config = Config {
+            dm_channel: DmChannel::Main,
+            ..config_open()
+        };
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_uuid_channel_gadget_only() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
+        let config = Config {
+            dm_channel: DmChannel::Session(THREAD_ID.to_string()),
+            ..config_open()
+        };
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1.as_deref(), Some(THREAD_ID));
+    }
+
+    #[tokio::test]
+    async fn post_decisions_title_channel_without_web_fails_explicitly() {
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
+        let config = Config {
+            dm_channel: DmChannel::Title("classifier".to_string()),
+            ..config_open()
+        };
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 502);
+        assert!(
+            json_body(&raw)["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("web credential not configured"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_decisions_title_channel_web_reuses_and_never_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let sessions = json!({"sessions": [
+            {"session_id": THREAD_ID, "title": "classifier",
+             "archived": false, "updated_at_ms": 1},
+        ]});
+        let (gateway_url, recorded) = start_fake_noise(lifecycle_responder(sessions, 200)).await;
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": DECISIONS_REPLY}));
+        let config = Config {
+            dm_channel: DmChannel::Title("classifier".to_string()),
+            ..config_with_web(&base)
+        };
+        let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1.as_deref(), Some(THREAD_ID));
+        drop(asks);
+        // Resolution lists only: no start, no delete of
+        // the shared session.
+        assert_eq!(noise_paths(&recorded), ["/api/session/list"]);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_shared_channel_serializes_turns() {
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+            Ok(json!({"ok": true, "reply": DECISIONS_REPLY})),
+        ]));
+        *gadget.ask_sleep.lock().unwrap() = Duration::from_millis(300);
+        let config = Config {
+            dm_channel: DmChannel::Main,
+            ..config_open()
+        };
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            decisions_post(server.port, DECISIONS_BODY, &[]),
+            decisions_post(server.port, DECISIONS_BODY, &[]),
+        );
+        assert_eq!(first.0, 200);
+        assert_eq!(second.0, 200);
+        // Two 300ms turns on one shared session run in
+        // sequence, not in parallel.
+        assert!(
+            started.elapsed() >= Duration::from_millis(550),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(gadget.ask_calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn post_decisions_backend_failure_is_502_and_deletes() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let gadget = gadget_with_reply(json!({
+            "ok": false, "error": "turn refused", "status": 500,
+        }));
+        let server = serve_shim(shim_with_web_noise(
+            config_with_web(&base),
+            gadget,
+            &gateway_url,
+        ))
+        .await;
+        let (status, _, raw) = decisions_post(server.port, DECISIONS_BODY, &[]).await;
+        assert_eq!(status, 502, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(json_body(&raw)["error"]["code"], "backend_error");
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn orphan_sweep_deletes_decisions_never_archives() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let sessions = json!({"sessions": [
+            {"session_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+             "title": "limen-decisions-scratch-aaaa1111", "archived": false,
+             "updated_at_ms": now_ms - 7_200_000},
+            {"session_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+             "title": "limen-volatile-scratch-bbbb2222", "archived": false,
+             "updated_at_ms": now_ms - 7_200_000},
+        ]});
+        let (gateway_url, recorded) = start_fake_noise(lifecycle_responder(sessions, 200)).await;
+        // The model archives. The decisions leftover
+        // still deletes: it holds the state.
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Archive))],
+            ..config_with_web(&base)
+        };
+        let shim = shim_with_web_noise(config, Arc::new(FakeGadget::new()), &gateway_url);
+        shim.client.sweep_orphans().await;
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].path, "/api/session/list");
+        let closes: Vec<(&str, &str)> = recorded[1..]
+            .iter()
+            .map(|request| {
+                (
+                    request.path.as_str(),
+                    request.body["session_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            closes.contains(&("/session/delete", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")),
+            "{closes:?}"
+        );
+        assert!(
+            closes.contains(&("/session/archive", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")),
+            "{closes:?}"
+        );
     }
 }

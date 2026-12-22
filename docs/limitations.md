@@ -82,3 +82,19 @@
   guarantees, and `progress` reports coarse steps
   only. Thumbnail and spritesheet variants, remix,
   edits, and extensions are not served.
+- **Classifier probabilities are not calibrated.**
+  `POST /v1/decisions` probabilities are
+  model-reported estimates. Confidence is the
+  probability of the winning label or level, not a
+  correctness guarantee. Latency is seconds-scale.
+  The same request can answer differently on a
+  repeat, questions in one request are judged
+  jointly and not in isolation, and state text can
+  attempt to steer the judgment. Media in the state
+  and the `box` and `multi_choice` question types
+  are a named 400. Usage counts report zero. A
+  caller that needs decision-model speed or
+  calibration keeps a decision model and cascades.
+  On a shared `SHIM_DM_CHANNEL` session the state
+  stays in that transcript; the default volatile
+  channel deletes its session after each request.
