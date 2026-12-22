@@ -95,6 +95,6 @@
   are a named 400. Usage counts report zero. A
   caller that needs decision-model speed or
   calibration keeps a decision model and cascades.
-  On a shared `SHIM_DM_CHANNEL` session the state
-  stays in that transcript; the default volatile
-  channel deletes its session after each request.
+  On a shared decision model session the state stays
+  in that transcript. A volatile decision model
+  deletes its session after each request.

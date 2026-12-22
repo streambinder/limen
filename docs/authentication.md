@@ -9,10 +9,11 @@ identifiers appear in logs.
 OpenAI clients authenticate to the shim with a Bearer key. The key
 comes from `SHIM_API_KEYS`. The shim compares it in constant time.
 The key guards the shim. It has no relation to the Muse account.
-A key may carry a scope of models
-(`key=model1+model2`). A scoped key reaches only its
-scope, and a scope that excludes the default model
-blocks it. Rotate it by changing the
+A key may carry a scope of names
+(`key=name1+name2`). The scope names models and
+decision models in one set. A scoped key reaches
+only its scope, and a scope that excludes the
+default model blocks it. Rotate it by changing the
 environment and restarting the container. See
 [Configuration](configuration.md#environment-variables).
 
