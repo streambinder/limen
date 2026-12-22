@@ -13,6 +13,7 @@ pub mod responses;
 pub mod server;
 pub mod tools;
 pub mod translator;
+pub mod videos;
 pub mod webcred;
 pub mod widgets;
 

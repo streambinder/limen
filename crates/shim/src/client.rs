@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::config::{CloseStrategy, Config, ModelKind, log};
 use crate::gadget::{Gadget, SocketItem};
 use crate::image::ImageInput;
-use crate::images::{decode_fs_page, media_refs, write_chunks};
+use crate::images::{decode_fs_page, media_refs, video_refs, write_chunks};
 use crate::json::is_truthy;
 use crate::noise::{GATEWAY_NOISE_URL, NoiseClient, SessionEntry};
 use crate::webcred::WebChannel;
@@ -511,6 +511,15 @@ const HARVEST_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// Past it the harvest fails named, never truncated.
 const HARVEST_MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
+/// How often the video harvest re-reads session
+/// history while the job deadline runs.
+const VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The largest single video the media harvest
+/// collects. Past it the job fails named, never
+/// truncated.
+const HARVEST_MAX_VIDEO_BYTES: usize = 64 * 1024 * 1024;
+
 /// One `fs.write` chunk of the media upload: the
 /// third-party staging size, small enough for one
 /// tunnel exchange.
@@ -795,6 +804,12 @@ pub struct Client<G: Gadget> {
     /// The largest image the media harvest collects;
     /// tests shrink it to script the bound.
     pub harvest_max_image_bytes: usize,
+    /// The largest video the media harvest collects;
+    /// tests shrink it to script the bound.
+    pub harvest_max_video_bytes: usize,
+    /// The video harvest history poll interval; tests
+    /// shorten it.
+    pub video_poll_interval: Duration,
     /// One `fs.write` chunk of the media upload; tests
     /// shrink it to script multi-chunk staging.
     pub upload_chunk_bytes: usize,
@@ -834,6 +849,8 @@ impl<G: Gadget> Clone for Client<G> {
             harvest_poll_interval: self.harvest_poll_interval,
             harvest_page_bytes: self.harvest_page_bytes,
             harvest_max_image_bytes: self.harvest_max_image_bytes,
+            harvest_max_video_bytes: self.harvest_max_video_bytes,
+            video_poll_interval: self.video_poll_interval,
             upload_chunk_bytes: self.upload_chunk_bytes,
             retry_backoff: self.retry_backoff,
             rate_limit_backoff: self.rate_limit_backoff,
@@ -872,6 +889,8 @@ impl<G: Gadget + 'static> Client<G> {
             harvest_poll_interval: HARVEST_POLL_INTERVAL,
             harvest_page_bytes: HARVEST_PAGE_BYTES,
             harvest_max_image_bytes: HARVEST_MAX_IMAGE_BYTES,
+            harvest_max_video_bytes: HARVEST_MAX_VIDEO_BYTES,
+            video_poll_interval: VIDEO_POLL_INTERVAL,
             upload_chunk_bytes: UPLOAD_CHUNK_BYTES,
             retry_backoff: RETRY_BACKOFF,
             rate_limit_backoff: RATE_LIMIT_BACKOFF,
@@ -1380,6 +1399,92 @@ impl<G: Gadget + 'static> Client<G> {
         })
     }
 
+    /// The video harvest operation, on the media
+    /// harvest registry row: the web adapter is the
+    /// only candidate. Polls the session history until
+    /// a video reference appears or the job deadline
+    /// passes, then pages `fs.read` for the first
+    /// reference, at most the video byte bound. The
+    /// staged reference path never counts as a result.
+    /// Every failure is named; an empty harvest is an
+    /// error, never an empty success.
+    pub async fn harvest_video(
+        &self,
+        session_id: &str,
+        deadline: Instant,
+        exclude: &[String],
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(Vec<u8>, String), String> {
+        let client = self.lifecycle_client(Operation::MediaHarvest)?;
+        let outcome = self
+            .harvest_video_on(&client, session_id, deadline, exclude, cancelled)
+            .await;
+        outcome.inspect_err(|err| {
+            log_failure(Operation::MediaHarvest, Adapter::Web, err);
+        })
+    }
+
+    async fn harvest_video_on(
+        &self,
+        client: &NoiseClient,
+        session_id: &str,
+        deadline: Instant,
+        exclude: &[String],
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(Vec<u8>, String), String> {
+        let media = loop {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("job deleted".to_string());
+            }
+            let history = self
+                .with_retry(Operation::MediaHarvest, Adapter::Web, || {
+                    let client = client.clone();
+                    let session_id = session_id.to_string();
+                    async move { client.history(Some(&session_id)).await }
+                })
+                .await;
+            match history {
+                Ok(Some(history)) => {
+                    let found = video_refs(&history)
+                        .into_iter()
+                        .find(|media| !exclude.contains(&media.path));
+                    if let Some(media) = found {
+                        break media;
+                    }
+                }
+                Ok(None) => {
+                    return Err(
+                        "web channel degraded: chat.history denied (status 401 or 403); \
+                        the web token may be expired or lack scope"
+                            .to_string(),
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+            if Instant::now() >= deadline {
+                return Err("video request produced no video before the job deadline".to_string());
+            }
+            tokio::time::sleep(
+                self.video_poll_interval
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
+        };
+        let mime = media.content_mime();
+        let bytes = self
+            .harvest_one_bounded(client, &media.path, self.harvest_max_video_bytes, "video")
+            .await?;
+        Ok((bytes, mime))
+    }
+
+    /// Whether the web adapter is configured, as the
+    /// explicit missing-credential error when it is
+    /// not. Surfaces that must fail before any record
+    /// exists check here first.
+    pub fn require_web(&self, operation: Operation) -> Result<(), String> {
+        self.lifecycle_client(operation).map(|_| ())
+    }
+
     async fn harvest_on(
         &self,
         client: &NoiseClient,
@@ -1435,6 +1540,17 @@ impl<G: Gadget + 'static> Client<G> {
     /// progress before `eof` fails named instead of
     /// looping.
     async fn harvest_one(&self, client: &NoiseClient, path: &str) -> Result<Vec<u8>, String> {
+        self.harvest_one_bounded(client, path, self.harvest_max_image_bytes, "image")
+            .await
+    }
+
+    async fn harvest_one_bounded(
+        &self,
+        client: &NoiseClient,
+        path: &str,
+        max_bytes: usize,
+        noun: &str,
+    ) -> Result<Vec<u8>, String> {
         let mut bytes: Vec<u8> = Vec::new();
         loop {
             let offset = bytes.len() as u64;
@@ -1450,18 +1566,15 @@ impl<G: Gadget + 'static> Client<G> {
                 return Err("media harvest page made no progress".to_string());
             }
             bytes.extend_from_slice(&page.bytes);
-            if bytes.len() > self.harvest_max_image_bytes {
-                return Err(format!(
-                    "generated image exceeds {} bytes",
-                    self.harvest_max_image_bytes
-                ));
+            if bytes.len() > max_bytes {
+                return Err(format!("generated {noun} exceeds {max_bytes} bytes"));
             }
             if page.eof {
                 break;
             }
         }
         if bytes.is_empty() {
-            return Err("media harvest returned no image bytes".to_string());
+            return Err(format!("media harvest returned no {noun} bytes"));
         }
         Ok(bytes)
     }

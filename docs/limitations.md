@@ -72,3 +72,13 @@
   response cover chaining. A conversation on a
   session, title, or default model shares that
   session transcript with other surfaces.
+- **Video jobs do not survive a restart.** The job
+  store lives in memory, bounded by active, record,
+  and byte caps. A job keeps its bytes for 48 hours
+  from creation; after a restart or past retention
+  an earlier job ID answers a named 404 and the
+  client creates a new job. `seconds` and `size`
+  are requests conveyed in the prompt, not
+  guarantees, and `progress` reports coarse steps
+  only. Thumbnail and spritesheet variants, remix,
+  edits, and extensions are not served.
