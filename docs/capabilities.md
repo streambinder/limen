@@ -88,25 +88,26 @@ Each cell starts with one status. **Supported** means the
 credential serves the full operation. **Fallback** means a weaker
 form serves. **Unavailable** means no candidate serves.
 
-| Operation                    | Gadget token only                                                                  | Web token only                                                               | Both credentials                                                                    |
-| ---------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Turn send                    | Supported: wait path, widget distillation, image input, device identity            | Fallback: `chat.stream` send, reply by history poll                          | Supported: gadget first, web after a gadget transport failure                       |
-| Turn events (main session)   | Supported: live deltas from the gadget subscription                                | Fallback: unscoped web subscription deltas                                   | Supported: gadget first, web if gadget events fail before the first byte            |
-| Turn events (side session)   | Fallback: no side deltas, the wait text is the reply                               | Supported: live deltas from a per-session web subscription                   | Supported: web first, gadget if web events fail before the first byte               |
-| History                      | Unavailable: no history candidate                                                  | Supported: `chat.history` over the tunnel                                    | Supported: web `chat.history` over the tunnel                                       |
-| Cancel on disconnect         | Fallback: local stop only, the turn may still complete                             | Supported for side sessions: `chat.cancel` over the tunnel                   | Supported for side sessions: web `chat.cancel`; main session is a local stop only   |
-| Mark seen                    | Fallback: socket op sent, scope denial ignored, session stays unread               | Supported for side sessions: seen route over the tunnel                      | Supported for side sessions: web seen route, no gadget fallback on web failure      |
-| Session start                | Unavailable                                                                        | Supported: `session.start` over the tunnel                                   | Supported: web `session.start` over the tunnel                                      |
-| Session rename               | Unavailable                                                                        | Supported: `session.rename` over the tunnel                                  | Supported: web `session.rename` over the tunnel                                     |
-| Session archive              | Unavailable                                                                        | Supported: `session.archive` over the tunnel                                 | Supported: web `session.archive` over the tunnel                                    |
-| Session delete               | Unavailable                                                                        | Supported: `session.delete` over the tunnel                                  | Supported: web `session.delete` over the tunnel                                     |
-| Session list                 | Unavailable                                                                        | Supported: `sessions.list` over the tunnel                                   | Supported: web `sessions.list` over the tunnel                                      |
-| Title resolution             | Unavailable: resolution needs the web session list, start, and rename              | Supported: newest non-archived exact-title match, or create and rename       | Supported: web resolves the title, gadget stays first for turn send                 |
-| Volatile models              | Unavailable: explicit missing-credential error, no session starts                  | Supported: start and rename per request, archive or delete at close, sweep   | Supported: web owns the lifecycle, gadget stays first for turn send                 |
-| Identity and model discovery | Supported: identity query names the default model, declared models add to the list | Fallback: no identity query and no discovered default, declared models serve | Supported: gadget identity names the default model, declared models add to the list |
-| Audio speech                 | Supported: voice speak route, configured Muse voice                                | Unavailable: no speech candidate                                             | Supported: gadget voice speak route                                                 |
-| Media harvest                | Unavailable: no harvest candidate                                                  | Supported: history media references, `fs.read` paging over the tunnel        | Supported: web history references and `fs.read` paging                              |
-| Media upload                 | Unavailable: no upload candidate                                                   | Supported: `fs.write` chunk staging, `fs.stat` verify, `fs.delete`           | Supported: web `fs.write` staging and `fs.delete` cleanup                           |
+| Operation                    | Gadget token only                                                                          | Web token only                                                               | Both credentials                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Turn send                    | Supported: wait path, widget distillation, image input, device identity                    | Fallback: `chat.stream` send, reply by history poll                          | Supported: gadget first, web after a gadget transport failure                           |
+| Turn events (main session)   | Supported: live deltas from the gadget subscription                                        | Fallback: unscoped web subscription deltas                                   | Supported: gadget first, web if gadget events fail before the first byte                |
+| Turn events (side session)   | Fallback: no side deltas, the wait text is the reply                                       | Supported: live deltas from a per-session web subscription                   | Supported: web first, gadget if web events fail before the first byte                   |
+| History                      | Unavailable: no history candidate                                                          | Supported: `chat.history` over the tunnel                                    | Supported: web `chat.history` over the tunnel                                           |
+| Cancel on disconnect         | Fallback: local stop only, the turn may still complete                                     | Supported for side sessions: `chat.cancel` over the tunnel                   | Supported for side sessions: web `chat.cancel`; main session is a local stop only       |
+| Mark seen                    | Fallback: socket op sent, scope denial ignored, session stays unread                       | Supported for side sessions: seen route over the tunnel                      | Supported for side sessions: web seen route, no gadget fallback on web failure          |
+| Session start                | Unavailable                                                                                | Supported: `session.start` over the tunnel                                   | Supported: web `session.start` over the tunnel                                          |
+| Session rename               | Unavailable                                                                                | Supported: `session.rename` over the tunnel                                  | Supported: web `session.rename` over the tunnel                                         |
+| Session archive              | Unavailable                                                                                | Supported: `session.archive` over the tunnel                                 | Supported: web `session.archive` over the tunnel                                        |
+| Session delete               | Unavailable                                                                                | Supported: `session.delete` over the tunnel                                  | Supported: web `session.delete` over the tunnel                                         |
+| Session list                 | Unavailable                                                                                | Supported: `sessions.list` over the tunnel                                   | Supported: web `sessions.list` over the tunnel                                          |
+| Title resolution             | Unavailable: resolution needs the web session list, start, and rename                      | Supported: newest non-archived exact-title match, or create and rename       | Supported: web resolves the title, gadget stays first for turn send                     |
+| Volatile models              | Unavailable: explicit missing-credential error, no session starts                          | Supported: start and rename per request, archive or delete at close, sweep   | Supported: web owns the lifecycle, gadget stays first for turn send                     |
+| Classifier decisions         | Supported on `main` and UUID channels; volatile and title channels need the web credential | Supported: every channel, web owns the lifecycle where one is needed         | Supported: web owns the lifecycle where one is needed, gadget stays first for turn send |
+| Identity and model discovery | Supported: identity query names the default model, declared models add to the list         | Fallback: no identity query and no discovered default, declared models serve | Supported: gadget identity names the default model, declared models add to the list     |
+| Audio speech                 | Supported: voice speak route, configured Muse voice                                        | Unavailable: no speech candidate                                             | Supported: gadget voice speak route                                                     |
+| Media harvest                | Unavailable: no harvest candidate                                                          | Supported: history media references, `fs.read` paging over the tunnel        | Supported: web history references and `fs.read` paging                                  |
+| Media upload                 | Unavailable: no upload candidate                                                           | Supported: `fs.write` chunk staging, `fs.stat` verify, `fs.delete`           | Supported: web `fs.write` staging and `fs.delete` cleanup                               |
 
 A deployment with one credential keeps each operation in the form
 its column states. Both credentials give the strongest candidate
@@ -509,6 +510,115 @@ server-sent events: `response.created`,
 `response.completed` among them, each with a
 sequence number. A failure mid-stream ends with
 `response.failed`.
+
+## Classifier decisions
+
+`POST /v1/decisions` answers typed questions about
+one state, in the OpenRouter Decisions shape. Send a
+`state` and a `questions` object. Each question has
+a `type`, `instructions`, and `criteria`. The answer
+carries one typed answer per question key, with
+probabilities.
+
+```bash
+curl https://<host>/v1/decisions \
+  -H "Authorization: Bearer <key>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "scratch",
+    "state": {"ticket": "the printer on floor two is jammed"},
+    "questions": {
+      "urgent": {"type": "noul", "instructions": "Is this urgent?"},
+      "team": {
+        "type": "choice",
+        "instructions": "Which team owns this?",
+        "criteria": {"hardware": "physical devices", "network": null}
+      },
+      "severity": {
+        "type": "score",
+        "instructions": "How severe is this?",
+        "criteria": ["low", "medium", "high"]
+      }
+    }
+  }'
+```
+
+Three question types serve. A `noul` question
+answers the probability of yes, with no confidence
+field: threshold it in code, for example at 0.5. A
+`choice` question declares 2 to 64 labels and
+answers the most probable label, a probability per
+label, and a confidence value. A `score` question
+declares 2 to 10 ordered levels, lowest first, and
+answers the probability-weighted level position, a
+probability per level, the level legend, and a
+confidence value. Confidence is the probability of
+the winning label or level: how much of the reported
+distribution sits on the answer.
+
+Auth and model resolution match completions exactly,
+the omitted-model precedence included: a key scoped
+to one model needs no model field, and a model
+outside the key scope is refused. The state is a
+string, an object, or an array, at most 100,000
+characters serialized. One request carries 1 to 32
+questions, and 256 labels and levels in total.
+Question keys are 1 to 64 characters of ASCII
+letters, digits, underscores, and hyphens.
+Instructions are at most 2,000 characters. Media in
+the state, the `box` and `multi_choice` types, and
+parameters with no counterpart here, such as
+`stream` and `temperature`, are a named 400.
+`session_id` and `user` are accepted and ignored.
+Usage counts and cost report zero: the backend
+reports no token counts, so zero means unreported.
+`latency_ms` reports the wall time of the request.
+
+Requests run in the session `SHIM_DM_CHANNEL`
+names, whatever channel the model binds to. The
+default, `volatile`, runs each request in a fresh
+session and deletes it after the request, so no
+live transcript receives the state. `main`,
+`session:<uuid>` or a bare UUID, and
+`title:<title>` run in that shared session instead:
+turns serialize, the session is never deleted, and
+the state stays in its transcript, where later
+turns and the session owner can see it. Choose a
+shared channel only when that visibility is
+acceptable. A declared model prompt, when
+configured, precedes the classifier instruction.
+One request answers in 180 seconds by default.
+Past the bound the answer is a named 504, and a
+volatile session still deletes. See
+[Configuration](configuration.md#environment-variables).
+
+The volatile and title channels need the web
+credential: session creation and title resolution
+ride the web adapter. Without a web credential
+those requests fail with an explicit
+missing-credential error and no turn is sent. The
+`main` and UUID channels need no lifecycle call,
+so the gadget credential alone serves them. See
+[Routing](#routing).
+
+The limits are part of the feature. Probabilities
+are model-reported estimates. They are not
+calibrated, and confidence is not a correctness
+guarantee. Set thresholds from your own labeled
+data, as with any classifier. Latency is
+seconds-scale, not the fraction of a second a
+decision model answers in. The same request can
+answer differently on a repeat. Questions in one
+request are judged jointly, not in isolation. State
+text can attempt to steer the judgment: the state
+is framed as data to judge, and that framing
+mitigates the risk without removing it. A caller
+that needs decision-model speed or calibration
+keeps a decision model and cascades: the decision
+model first, this endpoint on low confidence, or
+the reverse. The value here is the typed shape
+without a third party, and judgment on states that
+must not leave.
 
 ## Models
 

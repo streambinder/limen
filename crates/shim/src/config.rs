@@ -42,6 +42,9 @@ pub const DEFAULT_CLIENT_PACE_MS: u64 = 100;
 pub const DEFAULT_RESPONSES_MAX_CONVERSATIONS: usize = 32;
 /// Idle seconds before a correlated conversation closes.
 pub const DEFAULT_RESPONSES_IDLE_TTL_S: u64 = 3600;
+/// Seconds one classifier decision request may take,
+/// session start, turn, and correction turns together.
+pub const DEFAULT_DECISIONS_TIMEOUT_S: u64 = 180;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -110,6 +113,36 @@ pub struct Config {
     /// Idle bound of a correlated conversation, from
     /// `SHIM_RESPONSES_IDLE_TTL_S`.
     pub responses_idle_ttl: Duration,
+    /// Deadline of one classifier decision request,
+    /// from `SHIM_DECISIONS_TIMEOUT_S`.
+    pub decisions_timeout: Duration,
+    /// The session classifier decisions run in, from
+    /// `SHIM_DM_CHANNEL`. Volatile unless configured.
+    pub dm_channel: DmChannel,
+}
+
+/// The session classifier decisions run in. The values
+/// mirror a model channel, plus `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmChannel {
+    /// A fresh session per request, deleted after it.
+    Volatile,
+    /// The main chat, shared and never deleted.
+    Main,
+    /// One configured session, by UUID, shared and
+    /// never deleted.
+    Session(String),
+    /// A session resolved by exact title, shared and
+    /// never deleted. Resolution needs the web
+    /// credential; a missing title creates the session.
+    Title(String),
+}
+
+impl DmChannel {
+    /// Whether turns serialize on a shared session.
+    pub fn is_shared(&self) -> bool {
+        !matches!(self, DmChannel::Volatile)
+    }
 }
 
 /// How a volatile session closes at the end of its request.
@@ -178,6 +211,8 @@ impl Default for Config {
             client_pace: Duration::from_millis(DEFAULT_CLIENT_PACE_MS),
             responses_max_conversations: DEFAULT_RESPONSES_MAX_CONVERSATIONS,
             responses_idle_ttl: Duration::from_secs(DEFAULT_RESPONSES_IDLE_TTL_S),
+            decisions_timeout: Duration::from_secs(DEFAULT_DECISIONS_TIMEOUT_S),
+            dm_channel: DmChannel::Volatile,
         }
     }
 }
@@ -414,6 +449,44 @@ fn parse_model_value(
     ))
 }
 
+/// Parse `SHIM_DM_CHANNEL`: `volatile` (the default,
+/// also empty), `main`, `session:<uuid>`, a bare uuid,
+/// or `title:<session title>`, like a model channel
+/// value. `volatile:delete` is accepted as the same
+/// volatile channel; any other value fails startup
+/// with a named error.
+pub fn parse_dm_channel(raw: &str) -> Result<DmChannel, String> {
+    let value = raw.trim();
+    match value {
+        "" | "volatile" | "volatile:delete" => return Ok(DmChannel::Volatile),
+        "main" => return Ok(DmChannel::Main),
+        _ => {}
+    }
+    if let Some(uuid) = value.strip_prefix("session:") {
+        let uuid = uuid.trim().to_ascii_lowercase();
+        if is_uuid(&uuid) {
+            return Ok(DmChannel::Session(uuid));
+        }
+        return Err(format!(
+            "SHIM_DM_CHANNEL session value is not a UUID: {uuid:?}"
+        ));
+    }
+    if let Some(title) = value.strip_prefix("title:") {
+        let title = title.trim();
+        if !title.is_empty() {
+            return Ok(DmChannel::Title(title.to_string()));
+        }
+        return Err("SHIM_DM_CHANNEL title value is empty".to_string());
+    }
+    let uuid = value.to_ascii_lowercase();
+    if is_uuid(&uuid) {
+        return Ok(DmChannel::Session(uuid));
+    }
+    Err(format!(
+        "SHIM_DM_CHANNEL={value:?} is not volatile, main, session:<uuid>, a uuid, or title:<title>"
+    ))
+}
+
 /// Parse the `SHIM_MODEL_<NAME>` declarations from an
 /// environment iterator. The exposed name is the suffix
 /// in lowercase; letters, digits, and underscores only.
@@ -604,6 +677,12 @@ impl Config {
                 DEFAULT_RESPONSES_IDLE_TTL_S as usize,
                 1,
             )? as u64),
+            decisions_timeout: Duration::from_secs(env_usize(
+                "SHIM_DECISIONS_TIMEOUT_S",
+                DEFAULT_DECISIONS_TIMEOUT_S as usize,
+                1,
+            )? as u64),
+            dm_channel: parse_dm_channel(&env::var("SHIM_DM_CHANNEL").unwrap_or_default())?,
         };
         Ok(config)
     }
@@ -672,6 +751,8 @@ mod tests {
         assert_eq!(config.volatile_strategy, CloseStrategy::Archive);
         assert_eq!(config.responses_max_conversations, 32);
         assert_eq!(config.responses_idle_ttl, Duration::from_secs(3600));
+        assert_eq!(config.decisions_timeout, Duration::from_secs(180));
+        assert_eq!(config.dm_channel, DmChannel::Volatile);
     }
 
     #[test]
@@ -941,6 +1022,40 @@ mod tests {
                     .unwrap_err();
             assert!(err.contains("SHIM_MODEL"), "{err}");
         }
+    }
+
+    #[test]
+    fn parse_dm_channel_cases() {
+        for raw in ["", " volatile ", "volatile:delete"] {
+            assert_eq!(parse_dm_channel(raw), Ok(DmChannel::Volatile), "{raw:?}");
+        }
+        assert_eq!(parse_dm_channel("main"), Ok(DmChannel::Main));
+        let uuid = "12345678-1234-1234-1234-1234567890ab";
+        assert_eq!(
+            parse_dm_channel(&format!("session:{}", uuid.to_uppercase())),
+            Ok(DmChannel::Session(uuid.to_string()))
+        );
+        assert_eq!(
+            parse_dm_channel(uuid),
+            Ok(DmChannel::Session(uuid.to_string()))
+        );
+        assert_eq!(
+            parse_dm_channel("title: classifier notes "),
+            Ok(DmChannel::Title("classifier notes".to_string()))
+        );
+        for raw in [
+            "sometimes",
+            "volatile:archive",
+            "volatile:keep",
+            "session:not-a-uuid",
+            "title:  ",
+            "Main",
+        ] {
+            let err = parse_dm_channel(raw).unwrap_err();
+            assert!(err.contains("SHIM_DM_CHANNEL"), "{raw:?}: {err}");
+        }
+        assert!(!DmChannel::Volatile.is_shared());
+        assert!(DmChannel::Main.is_shared());
     }
 
     #[test]

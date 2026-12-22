@@ -177,21 +177,44 @@ static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
 /// (or a JSON string holding one); anything else returns None and
 /// the reply stays plain text.
 pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> {
-    let trimmed = strip_fence(text);
-    let repaired = repair_escapes(trimmed);
-    let balanced = repair_braces(&repaired);
-    // The brace repair only runs on a text that ends with a closer:
-    // a reply cut off mid-value has lost content, and completing it
-    // would fabricate a call from partial arguments. That reply
-    // goes to the correction turn instead.
-    let mut candidates = vec![trimmed, repaired.as_str()];
-    if trimmed.ends_with('}') || trimmed.ends_with(']') {
-        candidates.push(balanced.as_str());
-    }
-    for candidate in candidates {
-        if let Some(calls) = try_parse_calls(candidate, tools) {
+    for candidate in reply_candidates(text) {
+        if let Some(calls) = try_parse_calls(&candidate, tools) {
             return Some(calls);
         }
+    }
+    None
+}
+
+/// Parse one JSON object out of a reply text, with
+/// the same slip tolerance as tool-call parsing: a
+/// markdown fence, prose around one JSON object, a
+/// lone invalid escape, and a missing closer on a
+/// reply that ends with a closer. A reply cut off
+/// mid-value is never completed from partial content.
+pub fn parse_json_object_reply(text: &str) -> Option<Value> {
+    for candidate in reply_candidates(text) {
+        if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(&candidate) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The candidate texts of one reply, in parse order:
+/// the reply proper, the escape repair, the brace
+/// repair, the outermost braces of each, and the
+/// missing-closer repair of each. The brace repair
+/// only runs on a text that ends with a closer: a
+/// reply cut off mid-value has lost content, and
+/// completing it would fabricate a result from
+/// partial content. That reply goes to the correction
+/// turn instead.
+fn reply_candidates(text: &str) -> Vec<String> {
+    let trimmed = strip_fence(text);
+    let repaired = repair_escapes(trimmed);
+    let mut candidates = vec![trimmed.to_string(), repaired.clone()];
+    if trimmed.ends_with('}') || trimmed.ends_with(']') {
+        candidates.push(repair_braces(&repaired));
     }
     for candidate in [trimmed, repaired.as_str()] {
         let Some(start) = candidate.find('{') else {
@@ -203,18 +226,14 @@ pub fn parse_tool_calls(text: &str, tools: &[ToolDef]) -> Option<Vec<ToolCall>> 
         if end <= start {
             continue;
         }
-        if let Some(calls) = try_parse_calls(&candidate[start..=end], tools) {
-            return Some(calls);
-        }
+        candidates.push(candidate[start..=end].to_string());
     }
     for base in [trimmed, repaired.as_str()] {
-        if let Some(fixed) = repair_missing_closer(base)
-            && let Some(calls) = try_parse_calls(&fixed, tools)
-        {
-            return Some(calls);
+        if let Some(fixed) = repair_missing_closer(base) {
+            candidates.push(fixed);
         }
     }
-    None
+    candidates
 }
 
 /// Strip a markdown fence and surrounding whitespace: the reply

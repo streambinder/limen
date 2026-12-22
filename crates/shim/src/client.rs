@@ -367,6 +367,13 @@ pub const VOLATILE_TITLE_PREFIX: &str = "limen-volatile-";
 /// under the model purge strategy.
 pub const RESPONSES_TITLE_PREFIX: &str = "limen-responses-";
 
+/// The title prefix a classifier decision session
+/// carries. The orphan sweep recognizes it beside the
+/// volatile prefix and always deletes it, whatever
+/// strategy the model declares: the session holds the
+/// state the caller asked to judge once.
+pub const DECISIONS_TITLE_PREFIX: &str = "limen-decisions-";
+
 /// The explicit error a lifecycle operation answers with
 /// when no web credential is configured. The gadget
 /// credential cannot run session lifecycle operations, so
@@ -488,7 +495,8 @@ fn retryable(operation: Operation, error: &str) -> bool {
 fn volatile_title_model(title: &str) -> Option<&str> {
     let rest = title
         .strip_prefix(VOLATILE_TITLE_PREFIX)
-        .or_else(|| title.strip_prefix(RESPONSES_TITLE_PREFIX))?;
+        .or_else(|| title.strip_prefix(RESPONSES_TITLE_PREFIX))
+        .or_else(|| title.strip_prefix(DECISIONS_TITLE_PREFIX))?;
     let (model, suffix) = rest.rsplit_once('-')?;
     if model.is_empty() || suffix.len() != 8 {
         return None;
@@ -536,6 +544,11 @@ pub fn responses_title(model_name: &str) -> String {
     titled_session(RESPONSES_TITLE_PREFIX, model_name)
 }
 
+/// The classifier decision title for one request.
+pub fn decisions_title(model_name: &str) -> String {
+    titled_session(DECISIONS_TITLE_PREFIX, model_name)
+}
+
 fn titled_session(prefix: &str, model_name: &str) -> String {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     format!("{prefix}{model_name}-{}", &suffix[..8])
@@ -561,9 +574,9 @@ pub fn pick_title_match<'a>(
 }
 
 /// The orphan session ids in one list: active sessions
-/// under the volatile or Responses title prefix whose
-/// last update is older than the age bound. Nothing
-/// else is selected.
+/// under the volatile, Responses, or decisions title
+/// prefix whose last update is older than the age
+/// bound. Nothing else is selected.
 pub fn orphan_ids(entries: &[SessionEntry], now_ms: u64) -> Vec<String> {
     let bound_ms = ORPHAN_AGE_BOUND.as_millis() as u64;
     entries
@@ -571,7 +584,8 @@ pub fn orphan_ids(entries: &[SessionEntry], now_ms: u64) -> Vec<String> {
         .filter(|entry| {
             !entry.archived
                 && (entry.title.starts_with(VOLATILE_TITLE_PREFIX)
-                    || entry.title.starts_with(RESPONSES_TITLE_PREFIX))
+                    || entry.title.starts_with(RESPONSES_TITLE_PREFIX)
+                    || entry.title.starts_with(DECISIONS_TITLE_PREFIX))
                 && entry.updated_at_ms.saturating_add(bound_ms) < now_ms
         })
         .map(|entry| entry.session_id.clone())
@@ -1833,6 +1847,21 @@ impl<G: Gadget + 'static> Client<G> {
             .await
     }
 
+    /// Create the classifier session for one decision
+    /// request. Creation is the volatile creation path
+    /// with the decisions title and the delete strategy,
+    /// whatever channel the model binds to and whatever
+    /// close strategy it declares: the session holds
+    /// the state, so deletion is the contract.
+    pub async fn create_decisions(&self, model_name: &str) -> Result<String, String> {
+        self.create_titled(
+            model_name,
+            CloseStrategy::Delete,
+            decisions_title(model_name),
+        )
+        .await
+    }
+
     async fn create_titled(
         &self,
         model_name: &str,
@@ -1886,9 +1915,13 @@ impl<G: Gadget + 'static> Client<G> {
     }
 
     /// The close strategy one orphan title resolves to:
-    /// the declared volatile model the title names, else
+    /// delete for a decisions title, always; else the
+    /// declared volatile model the title names, else
     /// the global default.
     fn orphan_strategy(&self, title: &str) -> CloseStrategy {
+        if title.starts_with(DECISIONS_TITLE_PREFIX) {
+            return CloseStrategy::Delete;
+        }
         let Some(model) = volatile_title_model(title) else {
             return self.config.volatile_strategy;
         };
@@ -2160,6 +2193,7 @@ mod tests {
                 "Turn events (side session)",
                 "Title resolution",
                 "Volatile models",
+                "Classifier decisions",
                 "Identity and model discovery",
             ]
             .iter()
@@ -2185,6 +2219,7 @@ mod tests {
         assert_eq!(title.len(), "limen-volatile-scratch-".len() + 8);
         assert_ne!(volatile_title("scratch"), volatile_title("scratch"));
         assert!(responses_title("scratch").starts_with("limen-responses-scratch-"));
+        assert!(decisions_title("scratch").starts_with("limen-decisions-scratch-"));
     }
 
     #[test]
@@ -2286,8 +2321,17 @@ mod tests {
                 false,
                 now - bound - 1,
             ),
+            entry(
+                "decisions",
+                "limen-decisions-scratch-ffff6666",
+                false,
+                now - bound - 1,
+            ),
         ];
-        assert_eq!(orphan_ids(&entries, now), ["old", "correlated"]);
+        assert_eq!(
+            orphan_ids(&entries, now),
+            ["old", "correlated", "decisions"]
+        );
     }
 
     #[test]
