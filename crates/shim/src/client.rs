@@ -361,6 +361,12 @@ const MARK_WINDOW: Duration = Duration::from_secs(10);
 /// sweep recognizes its sessions by this prefix alone.
 pub const VOLATILE_TITLE_PREFIX: &str = "limen-volatile-";
 
+/// The title prefix a correlated Responses session
+/// carries. The orphan sweep recognizes it beside the
+/// volatile prefix, so a restart leftover still closes
+/// under the model purge strategy.
+pub const RESPONSES_TITLE_PREFIX: &str = "limen-responses-";
+
 /// The explicit error a lifecycle operation answers with
 /// when no web credential is configured. The gadget
 /// credential cannot run session lifecycle operations, so
@@ -480,7 +486,9 @@ fn retryable(operation: Operation, error: &str) -> bool {
 /// minus the prefix and the random suffix. `None` when the
 /// title is not a volatile title shape.
 fn volatile_title_model(title: &str) -> Option<&str> {
-    let rest = title.strip_prefix(VOLATILE_TITLE_PREFIX)?;
+    let rest = title
+        .strip_prefix(VOLATILE_TITLE_PREFIX)
+        .or_else(|| title.strip_prefix(RESPONSES_TITLE_PREFIX))?;
     let (model, suffix) = rest.rsplit_once('-')?;
     if model.is_empty() || suffix.len() != 8 {
         return None;
@@ -511,8 +519,17 @@ const UPLOAD_CHUNK_BYTES: usize = 512 * 1024;
 /// The volatile title for one request: the prefix, the
 /// model name, and a short random suffix.
 pub fn volatile_title(model_name: &str) -> String {
+    titled_session(VOLATILE_TITLE_PREFIX, model_name)
+}
+
+/// The correlated Responses title for one conversation.
+pub fn responses_title(model_name: &str) -> String {
+    titled_session(RESPONSES_TITLE_PREFIX, model_name)
+}
+
+fn titled_session(prefix: &str, model_name: &str) -> String {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    format!("{VOLATILE_TITLE_PREFIX}{model_name}-{}", &suffix[..8])
+    format!("{prefix}{model_name}-{}", &suffix[..8])
 }
 
 /// Pick the session a title model resolves to: the most
@@ -535,15 +552,17 @@ pub fn pick_title_match<'a>(
 }
 
 /// The orphan session ids in one list: active sessions
-/// under the volatile title prefix whose last update is
-/// older than the age bound. Nothing else is selected.
+/// under the volatile or Responses title prefix whose
+/// last update is older than the age bound. Nothing
+/// else is selected.
 pub fn orphan_ids(entries: &[SessionEntry], now_ms: u64) -> Vec<String> {
     let bound_ms = ORPHAN_AGE_BOUND.as_millis() as u64;
     entries
         .iter()
         .filter(|entry| {
             !entry.archived
-                && entry.title.starts_with(VOLATILE_TITLE_PREFIX)
+                && (entry.title.starts_with(VOLATILE_TITLE_PREFIX)
+                    || entry.title.starts_with(RESPONSES_TITLE_PREFIX))
                 && entry.updated_at_ms.saturating_add(bound_ms) < now_ms
         })
         .map(|entry| entry.session_id.clone())
@@ -1681,11 +1700,36 @@ impl<G: Gadget + 'static> Client<G> {
         model_name: &str,
         strategy: CloseStrategy,
     ) -> Result<String, String> {
+        self.create_titled(model_name, strategy, volatile_title(model_name))
+            .await
+    }
+
+    /// Create the correlated session one Responses
+    /// conversation reuses across turns. Creation is the
+    /// volatile creation path with the Responses title:
+    /// start direct, registry entry at once, rename in
+    /// the background queue. The session stays live
+    /// until delete or idle expiry closes it through
+    /// `close_volatile`.
+    pub async fn create_correlated(
+        &self,
+        model_name: &str,
+        strategy: CloseStrategy,
+    ) -> Result<String, String> {
+        self.create_titled(model_name, strategy, responses_title(model_name))
+            .await
+    }
+
+    async fn create_titled(
+        &self,
+        model_name: &str,
+        strategy: CloseStrategy,
+        title: String,
+    ) -> Result<String, String> {
         let session_id = self.session_start().await?;
         self.register_volatile(&session_id, model_name, strategy);
         let client = self.clone();
         let rename_id = session_id.clone();
-        let title = volatile_title(model_name);
         tokio::spawn(async move {
             let _ = client.session_rename(&rename_id, &title).await;
         });
@@ -2027,6 +2071,7 @@ mod tests {
         assert!(title.starts_with("limen-volatile-scratch-"), "{title}");
         assert_eq!(title.len(), "limen-volatile-scratch-".len() + 8);
         assert_ne!(volatile_title("scratch"), volatile_title("scratch"));
+        assert!(responses_title("scratch").starts_with("limen-responses-scratch-"));
     }
 
     #[test]
@@ -2122,8 +2167,14 @@ mod tests {
                 now - bound - 1,
             ),
             entry("other", "work notes", false, now - bound - 1),
+            entry(
+                "correlated",
+                "limen-responses-scratch-eeee5555",
+                false,
+                now - bound - 1,
+            ),
         ];
-        assert_eq!(orphan_ids(&entries, now), ["old"]);
+        assert_eq!(orphan_ids(&entries, now), ["old", "correlated"]);
     }
 
     #[test]
@@ -2154,6 +2205,10 @@ mod tests {
         );
         assert_eq!(
             volatile_title_model("limen-volatile-my_model-bbbb2222"),
+            Some("my_model")
+        );
+        assert_eq!(
+            volatile_title_model("limen-responses-my_model-bbbb2222"),
             Some("my_model")
         );
         assert_eq!(volatile_title_model("work notes"), None);

@@ -100,7 +100,14 @@ A second agent instance needs its own shim.
 
 The model acts only inside a turn that the local agent started. The
 shim never initiates work on its own. The shim holds no conversation
-state: each turn carries only the new tail of the conversation.
+content state: each turn carries only the new tail of the
+conversation, and the backend session holds the transcript. The one
+exception is the Responses routing map (decision 0009): shim-issued
+conversation and response IDs map to one live session, bounded by a
+per-token cap and an idle TTL, with explicit delete and closure
+through the background queue and the orphan sweep. The map holds IDs,
+the bound model, a token hash, metadata, timestamps, and initial
+items held until the first bound response. It holds no transcript.
 
 ### Dual Credentials
 
@@ -191,4 +198,4 @@ review checks compliance with this constitution. A rule that proves
 wrong is amended through a recorded decision; the rule is never
 silently ignored.
 
-**Version**: 2.2.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-19
+**Version**: 2.3.0 | **Ratified**: 2026-12-07 | **Last Amended**: 2026-12-22

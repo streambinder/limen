@@ -59,3 +59,16 @@
   [#42](https://github.com/streambinder/limen/issues/42). After
   pairing, the state volume can move to the Docker Desktop daemon
   for normal use: the gadget re-registers and keeps working.
+- **Responses IDs do not survive a restart.** The
+  conversation map lives in memory. After a restart,
+  an earlier conversation or response ID answers a
+  named 404 and the client creates a new
+  conversation. A volatile session left behind
+  closes through the hourly sweep. Usage counts on
+  responses report zero: the backend reports no
+  token counts. Conversation item listing and
+  response retrieval endpoints are not served;
+  create, read, and delete conversation plus create
+  response cover chaining. A conversation on a
+  session, title, or default model shares that
+  session transcript with other surfaces.

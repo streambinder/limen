@@ -32,9 +32,15 @@ use crate::json::{is_truthy, py_str, python_dumps};
 use crate::model::{model_list, reachable_names, resolve_session_source, select_omitted_model};
 use crate::prompt::{build_prompt, build_prompt_incremental, extract_text, json_fallback};
 use crate::replies::{ReplyWait, reply_footer};
+use crate::responses::{
+    ConversationClose, ConversationRecord, ConversationStore, ResponseError, ResponseObject,
+    event_frame, function_call_item, message_item, opaque_id, parse_response_tool_choice,
+    parse_response_tools, response_object, token_hash, translate_input, translate_items,
+    validate_initial_items, validate_metadata,
+};
 use crate::tools::{
-    ToolCall, ToolDef, parse_diagnosis, parse_tool_calls, parse_tool_choice, parse_tools,
-    tool_appendix, tools_active,
+    ToolCall, ToolChoice, ToolDef, parse_diagnosis, parse_tool_calls, parse_tool_choice,
+    parse_tools, tool_appendix, tools_active,
 };
 use crate::translator::StreamTranslator;
 use crate::widgets::distill;
@@ -100,6 +106,28 @@ pub fn authorize(api_keys: &[ApiKey], authorization: Option<&str>) -> AuthOutcom
         Some(matched) => AuthOutcome::Allowed(matched.scope.clone()),
         None => AuthOutcome::Denied,
     }
+}
+
+/// The auth outcome plus the ownership hash of the
+/// presenting token. Responses conversations key
+/// ownership by this hash, never by the token itself.
+/// Open mode shares one owner: no token exists to
+/// separate callers.
+pub fn authorize_identity(
+    api_keys: &[ApiKey],
+    authorization: Option<&str>,
+) -> (AuthOutcome, String) {
+    let outcome = authorize(api_keys, authorization);
+    let owner = if api_keys.is_empty() {
+        token_hash("open")
+    } else {
+        token_hash(
+            authorization
+                .and_then(|header| header.strip_prefix("Bearer "))
+                .unwrap_or(""),
+        )
+    };
+    (outcome, owner)
 }
 
 fn json_response(status: StatusCode, obj: &Value) -> HttpResponse {
@@ -548,6 +576,34 @@ impl<G: Gadget + 'static> Drop for VolatileGuard<G> {
     }
 }
 
+/// One prepared Responses turn: the resolved
+/// conversation, its turn lock, and the built prompt.
+/// The lock guard rides with the turn, streaming
+/// included, so concurrent turns on one conversation
+/// serialize and delete waits for the turn.
+struct PreparedResponse<G: Gadget + 'static> {
+    response_id: String,
+    record: Option<ConversationRecord>,
+    session_id: Option<String>,
+    model: String,
+    prompt: String,
+    image: Option<ImageInput>,
+    tools: Vec<ToolDef>,
+    tool_choice: ToolChoice,
+    metadata: Value,
+    instructions: Option<String>,
+    previous_response_id: Option<String>,
+    store: bool,
+    stream: bool,
+    parallel_tool_calls: bool,
+    first_turn: bool,
+    created_new: bool,
+    volatile: Option<VolatileGuard<G>>,
+    #[allow(dead_code)]
+    lock_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    owner: String,
+}
+
 /// The turn the hybrid sender task sends: its text, its session,
 /// and its image, if any.
 #[derive(Clone)]
@@ -578,6 +634,10 @@ pub struct Shim<G: Gadget, R: ReplyWait> {
     pub config: Arc<Config>,
     pub client: Client<G>,
     pub replies: Arc<R>,
+    /// The Responses routing map: conversation and
+    /// response ids to live sessions, bounded by cap
+    /// and idle TTL.
+    pub conversations: Arc<ConversationStore>,
 }
 
 // Manual Clone: the derived one would demand G: Clone and R: Clone,
@@ -588,6 +648,7 @@ impl<G: Gadget, R: ReplyWait> Clone for Shim<G, R> {
             config: self.config.clone(),
             client: self.client.clone(),
             replies: self.replies.clone(),
+            conversations: self.conversations.clone(),
         }
     }
 }
@@ -596,10 +657,59 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
     pub fn new(config: Config, gadget: Arc<G>, replies: Arc<R>) -> Self {
         let config = Arc::new(config);
         let client = Client::new(config.clone(), gadget);
-        Shim {
+        let conversations = Arc::new(ConversationStore::new(
+            config.responses_max_conversations,
+            config.responses_idle_ttl,
+        ));
+        let shim = Shim {
             config,
             client,
             replies,
+            conversations,
+        };
+        shim.spawn_conversation_expiry();
+        shim
+    }
+
+    /// Close idle correlated conversations through the
+    /// background queue. The pass runs beside the
+    /// orphan sweep cadence, shortened for a short TTL.
+    fn spawn_conversation_expiry(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let shim = self.clone();
+        tokio::spawn(async move {
+            let interval = shim
+                .conversations
+                .idle_ttl()
+                .min(Duration::from_secs(60))
+                .max(Duration::from_millis(100));
+            loop {
+                tokio::time::sleep(interval).await;
+                shim.expire_conversations().await;
+            }
+        });
+    }
+
+    /// One expiry pass: drop idle records and close
+    /// their volatile sessions under the model purge
+    /// strategy. Bound sessions only unmap.
+    async fn expire_conversations(&self) {
+        for record in self.conversations.take_expired() {
+            log(&format!(
+                "responses conversation expired conversation={} model={}",
+                record.id, record.model
+            ));
+            self.close_conversation_record(&record).await;
+        }
+    }
+
+    async fn close_conversation_record(&self, record: &ConversationRecord) {
+        if let (ConversationClose::Purge(strategy), Some(session_id)) =
+            (record.close, record.session_id.as_deref())
+        {
+            self.client.close_volatile(session_id, strategy).await;
         }
     }
 
@@ -616,13 +726,26 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Method::GET => match target.as_str() {
                 "/v1/models" => self.get_models(&req),
                 "/healthz" => self.get_healthz(),
-                _ => not_found(),
+                _ => match target.strip_prefix("/v1/conversations/") {
+                    Some(id) if !id.is_empty() && !id.contains('/') => {
+                        self.get_conversation(&req, id).await
+                    }
+                    _ => not_found(),
+                },
             },
             Method::POST => match target.as_str() {
                 "/v1/chat/completions" => self.post_completions(req).await,
+                "/v1/responses" => self.post_responses(req).await,
+                "/v1/conversations" => self.post_conversations(req).await,
                 "/v1/audio/speech" => self.post_speech(req).await,
                 "/v1/images/generations" => self.post_images(req).await,
                 "/v1/images/edits" => self.post_image_edits(req).await,
+                _ => not_found(),
+            },
+            Method::DELETE => match target.strip_prefix("/v1/conversations/") {
+                Some(id) if !id.is_empty() && !id.contains('/') => {
+                    self.delete_conversation(&req, id).await
+                }
                 _ => not_found(),
             },
             _ => unsupported_method(),
@@ -645,6 +768,25 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             AuthOutcome::Denied => Err(Box::new(deny())),
             AuthOutcome::Open => Ok(None),
             AuthOutcome::Allowed(scope) => Ok(scope),
+        }
+    }
+
+    /// The token scope and ownership hash of one
+    /// request, or the denial response.
+    fn auth_identity(
+        &self,
+        req: &Request<Incoming>,
+    ) -> Result<(Option<HashSet<String>>, String), Box<HttpResponse>> {
+        let (outcome, owner) = authorize_identity(
+            &self.config.api_keys,
+            req.headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok()),
+        );
+        match outcome {
+            AuthOutcome::Denied => Err(Box::new(deny())),
+            AuthOutcome::Open => Ok((None, owner)),
+            AuthOutcome::Allowed(scope) => Ok((scope, owner)),
         }
     }
 
@@ -702,6 +844,1023 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 }}),
             )))
         }
+    }
+
+    fn responses_error(error: ResponseError) -> HttpResponse {
+        let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
+        json_response(status, &error.to_value())
+    }
+
+    fn backend_error(message: String) -> HttpResponse {
+        Self::responses_error(ResponseError {
+            status: 502,
+            message,
+            param: None,
+            code: "backend_error".to_string(),
+        })
+    }
+
+    fn declared_prompt(&self, model: &str) -> Option<String> {
+        self.config
+            .models
+            .iter()
+            .find(|decl| decl.name == model)
+            .and_then(|decl| {
+                decl.prompt
+                    .clone()
+                    .or_else(|| self.config.model_prompts.get(&decl.name).cloned())
+            })
+    }
+
+    /// Create one correlated conversation: reserve a cap
+    /// slot, resolve or start the session, then insert
+    /// the routing record. A volatile model session is
+    /// created once here and reused by every bound turn
+    /// until delete or expiry. A bound model session is
+    /// shared and only unmaps at close.
+    async fn create_conversation_record(
+        &self,
+        owner: &str,
+        model: &str,
+        metadata: Value,
+        initial_items: Vec<Value>,
+    ) -> Result<ConversationRecord, Box<HttpResponse>> {
+        self.conversations
+            .reserve(owner)
+            .map_err(|error| Box::new(Self::responses_error(error)))?;
+        let declared = self
+            .config
+            .models
+            .iter()
+            .find(|decl| decl.name == model)
+            .cloned();
+        let resolved: Result<(Option<String>, ConversationClose), String> = match declared {
+            Some(decl) => match decl.kind {
+                ModelKind::Volatile(strategy) => self
+                    .client
+                    .create_correlated(model, strategy)
+                    .await
+                    .map(|session_id| (Some(session_id), ConversationClose::Purge(strategy))),
+                ModelKind::Session(uuid) => Ok((Some(uuid), ConversationClose::UnmapOnly)),
+                ModelKind::Title(title) => self
+                    .client
+                    .resolve_title(&title)
+                    .await
+                    .map(|session_id| (Some(session_id), ConversationClose::UnmapOnly)),
+            },
+            None => Ok((None, ConversationClose::UnmapOnly)),
+        };
+        let (session_id, close) = match resolved {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.conversations.cancel_reservation(owner);
+                return Err(Box::new(Self::backend_error(err)));
+            }
+        };
+        let turn_lock = match close {
+            ConversationClose::Purge(_) => Arc::new(tokio::sync::Mutex::new(())),
+            ConversationClose::UnmapOnly => self
+                .conversations
+                .bound_lock(session_id.as_deref().unwrap_or("main")),
+        };
+        let record = ConversationRecord {
+            id: opaque_id("conv"),
+            owner: owner.to_string(),
+            model: model.to_string(),
+            session_id,
+            close,
+            metadata,
+            created_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+            last_turn: Instant::now(),
+            initial_items,
+            first_turn_done: false,
+            turn_lock,
+        };
+        self.conversations.insert(record.clone());
+        log(&format!(
+            "responses conversation created conversation={} model={} session={}",
+            record.id,
+            record.model,
+            record.session_id.as_deref().unwrap_or("main")
+        ));
+        Ok(record)
+    }
+
+    async fn post_conversations(&self, req: Request<Incoming>) -> HttpResponse {
+        let (scope, owner) = match self.auth_identity(&req) {
+            Ok(identity) => identity,
+            Err(response) => return *response,
+        };
+        let body = match read_json_object(req).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        self.expire_conversations().await;
+        let metadata = match validate_metadata(body.get("metadata")) {
+            Ok(metadata) => metadata,
+            Err(error) => return Self::responses_error(error),
+        };
+        let initial_items = match validate_initial_items(body.get("items")) {
+            Ok(items) => items,
+            Err(error) => return Self::responses_error(error),
+        };
+        if let Some(model) = body.get("model")
+            && !model.is_null()
+            && model.as_str().is_none_or(|name| name.trim().is_empty())
+        {
+            return Self::responses_error(ResponseError::bad_request(
+                "model must be a non-empty string",
+                "model",
+                "invalid_model",
+            ));
+        }
+        let model = match self.resolve_model(&body, &scope) {
+            Ok(model) => model,
+            Err(response) => return *response,
+        };
+        match self
+            .create_conversation_record(&owner, &model, metadata, initial_items)
+            .await
+        {
+            Ok(record) => json_response(StatusCode::OK, &record.object()),
+            Err(response) => *response,
+        }
+    }
+
+    async fn get_conversation(&self, req: &Request<Incoming>, id: &str) -> HttpResponse {
+        let (_, owner) = match self.auth_identity(req) {
+            Ok(identity) => identity,
+            Err(response) => return *response,
+        };
+        self.expire_conversations().await;
+        match self.conversations.get(&owner, id) {
+            Some(record) => json_response(StatusCode::OK, &record.object()),
+            None => Self::responses_error(ResponseError::new(
+                404,
+                "conversation not found",
+                "conversation",
+                "conversation_not_found",
+            )),
+        }
+    }
+
+    async fn delete_conversation(&self, req: &Request<Incoming>, id: &str) -> HttpResponse {
+        let (_, owner) = match self.auth_identity(req) {
+            Ok(identity) => identity,
+            Err(response) => return *response,
+        };
+        self.expire_conversations().await;
+        let Some(record) = self.conversations.get(&owner, id) else {
+            return Self::responses_error(ResponseError::new(
+                404,
+                "conversation not found",
+                "conversation",
+                "conversation_not_found",
+            ));
+        };
+        let wait = Duration::from_secs(match self.config.reply_wait_s {
+            0 => MAX_WAIT_S,
+            wait => wait.min(MAX_WAIT_S),
+        });
+        let _guard = match tokio::time::timeout(wait, record.turn_lock.clone().lock_owned()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Self::responses_error(ResponseError::new(
+                    429,
+                    "conversation is busy with another turn",
+                    "conversation",
+                    "conversation_busy",
+                ));
+            }
+        };
+        let Some(record) = self.conversations.remove(&owner, id) else {
+            return Self::responses_error(ResponseError::new(
+                404,
+                "conversation not found",
+                "conversation",
+                "conversation_not_found",
+            ));
+        };
+        self.close_conversation_record(&record).await;
+        log(&format!(
+            "responses conversation deleted conversation={} model={}",
+            record.id, record.model
+        ));
+        json_response(
+            StatusCode::OK,
+            &json!({"id": record.id, "object": "conversation", "deleted": true}),
+        )
+    }
+
+    /// Prepare one Responses turn: validate the shape,
+    /// resolve or create the conversation, take its turn
+    /// lock, and build the prompt from the model prompt
+    /// on the first turn, instructions, held initial
+    /// items, new input, and the tool appendix. Only the
+    /// new input forwards on a chained turn: the live
+    /// session already holds the transcript.
+    async fn prepare_response(
+        &self,
+        body: &serde_json::Map<String, Value>,
+        scope: &Option<HashSet<String>>,
+        owner: &str,
+    ) -> Result<PreparedResponse<G>, Box<HttpResponse>> {
+        self.expire_conversations().await;
+        let bool_field = |name: &str, default: bool| -> Result<bool, Box<HttpResponse>> {
+            match body.get(name) {
+                None | Some(Value::Null) => Ok(default),
+                Some(Value::Bool(value)) => Ok(*value),
+                Some(_) => Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                    format!("{name} must be a boolean"),
+                    name,
+                    "invalid_request",
+                )))),
+            }
+        };
+        let store = bool_field("store", true)?;
+        let stream = bool_field("stream", false)?;
+        let parallel_tool_calls = bool_field("parallel_tool_calls", true)?;
+        let instructions = match body.get("instructions") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                    "instructions must be a string",
+                    "instructions",
+                    "invalid_instructions",
+                ))));
+            }
+        };
+        let metadata = validate_metadata(body.get("metadata"))
+            .map_err(|error| Box::new(Self::responses_error(error)))?;
+        let tools =
+            parse_response_tools(body).map_err(|error| Box::new(Self::responses_error(error)))?;
+        let tool_choice = parse_response_tool_choice(body)
+            .map_err(|error| Box::new(Self::responses_error(error)))?;
+        if let ToolChoice::Function(name) = &tool_choice
+            && !tools.iter().any(|tool| &tool.name == name)
+        {
+            return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                format!("tool_choice names unknown function `{name}`"),
+                "tool_choice",
+                "invalid_tool_choice",
+            ))));
+        }
+        let conversation_id = match body.get("conversation") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+            Some(Value::Object(map)) => match map.get("id").and_then(Value::as_str) {
+                Some(id) if !id.trim().is_empty() => Some(id.to_string()),
+                _ => {
+                    return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                        "conversation must carry an id",
+                        "conversation",
+                        "invalid_conversation",
+                    ))));
+                }
+            },
+            Some(_) => {
+                return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                    "conversation must be an id string or an object with id",
+                    "conversation",
+                    "invalid_conversation",
+                ))));
+            }
+        };
+        let previous_response_id = match body.get("previous_response_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+            Some(_) => {
+                return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                    "previous_response_id must be a non-empty string",
+                    "previous_response_id",
+                    "invalid_previous_response",
+                ))));
+            }
+        };
+        if conversation_id.is_some() && previous_response_id.is_some() {
+            return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                "conversation and previous_response_id are mutually exclusive",
+                "conversation",
+                "mutually_exclusive_parameters",
+            ))));
+        }
+        if !store && (conversation_id.is_some() || previous_response_id.is_some()) {
+            return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                "store false cannot chain a conversation or previous response",
+                "store",
+                "mutually_exclusive_parameters",
+            ))));
+        }
+        let explicit_model = match body.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) if !name.trim().is_empty() => {
+                Some(name.trim().to_ascii_lowercase())
+            }
+            Some(_) => {
+                return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                    "model must be a non-empty string",
+                    "model",
+                    "invalid_model",
+                ))));
+            }
+        };
+        let input = translate_input(body.get("input"))
+            .map_err(|error| Box::new(Self::responses_error(error)))?;
+
+        let mut record: Option<ConversationRecord> = None;
+        let mut created_new = false;
+        let mut volatile: Option<VolatileGuard<G>> = None;
+        let model: String;
+        let session_id: Option<String>;
+        if let Some(id) = &conversation_id {
+            let Some(found) = self.conversations.get(owner, id) else {
+                return Err(Box::new(Self::responses_error(ResponseError::new(
+                    404,
+                    "conversation not found",
+                    "conversation",
+                    "conversation_not_found",
+                ))));
+            };
+            record = Some(found);
+        } else if let Some(id) = &previous_response_id {
+            let Some(found) = self.conversations.get_by_response(owner, id) else {
+                return Err(Box::new(Self::responses_error(ResponseError::new(
+                    404,
+                    "previous response not found",
+                    "previous_response_id",
+                    "previous_response_not_found",
+                ))));
+            };
+            record = Some(found);
+        }
+        if let Some(found) = &record {
+            model = match &explicit_model {
+                Some(_) => {
+                    let resolved = self.resolve_model(body, scope)?;
+                    if resolved != found.model {
+                        return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                            format!(
+                                "model `{resolved}` does not match the conversation model `{}`",
+                                found.model
+                            ),
+                            "model",
+                            "model_mismatch",
+                        ))));
+                    }
+                    resolved
+                }
+                None => {
+                    // The bound model still has to sit in
+                    // the token scope.
+                    let mut check = serde_json::Map::new();
+                    check.insert("model".to_string(), Value::String(found.model.clone()));
+                    self.resolve_model(&check, scope)?
+                }
+            };
+            session_id = found.session_id.clone();
+        } else if store {
+            model = self.resolve_model(body, scope)?;
+            let created = self
+                .create_conversation_record(owner, &model, metadata.clone(), Vec::new())
+                .await?;
+            session_id = created.session_id.clone();
+            record = Some(created);
+            created_new = true;
+        } else {
+            model = self.resolve_model(body, scope)?;
+            let strategy = self
+                .config
+                .models
+                .iter()
+                .find(|decl| decl.name == model)
+                .and_then(|decl| match decl.kind {
+                    ModelKind::Volatile(strategy) => Some(strategy),
+                    _ => None,
+                })
+                .unwrap_or(self.config.volatile_strategy);
+            let created = self
+                .client
+                .create_volatile(&model, strategy)
+                .await
+                .map_err(|error| Box::new(Self::backend_error(error)))?;
+            volatile = Some(VolatileGuard {
+                client: self.client.clone(),
+                session_id: Some(created.clone()),
+                strategy,
+            });
+            session_id = Some(created);
+        }
+
+        let lock_guard = match &record {
+            Some(found) => {
+                let wait = Duration::from_secs(match self.config.reply_wait_s {
+                    0 => MAX_WAIT_S,
+                    wait => wait.min(MAX_WAIT_S),
+                });
+                match tokio::time::timeout(wait, found.turn_lock.clone().lock_owned()).await {
+                    Ok(guard) => Some(guard),
+                    Err(_) => {
+                        return Err(Box::new(Self::responses_error(ResponseError::new(
+                            429,
+                            "conversation is busy with another turn",
+                            "conversation",
+                            "conversation_busy",
+                        ))));
+                    }
+                }
+            }
+            None => None,
+        };
+        // Re-read the record under its lock: held items
+        // and the first-turn marker are current here.
+        if let Some(found) = &record {
+            let id = found.id.clone();
+            record = self.conversations.get(owner, &id);
+            if record.is_none() {
+                return Err(Box::new(Self::responses_error(ResponseError::new(
+                    404,
+                    "conversation not found",
+                    "conversation",
+                    "conversation_not_found",
+                ))));
+            }
+            self.conversations.touch(&id);
+        }
+        let first_turn = record.as_ref().is_none_or(|found| !found.first_turn_done);
+        let mut sections: Vec<String> = Vec::new();
+        if first_turn && let Some(prompt) = self.declared_prompt(&model) {
+            sections.push(format!("system: {prompt}"));
+        }
+        if let Some(text) = &instructions
+            && !text.trim().is_empty()
+        {
+            sections.push(format!("developer: {text}"));
+        }
+        let mut image = input.image.clone();
+        if let Some(found) = &record
+            && !found.initial_items.is_empty()
+        {
+            let initial = translate_items(&found.initial_items, "items")
+                .map_err(|error| Box::new(Self::responses_error(error)))?;
+            if initial.image.is_some() && image.is_some() {
+                return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                    "one image per request",
+                    "input",
+                    "invalid_image",
+                ))));
+            }
+            if image.is_none() {
+                image = initial.image;
+            }
+            if !initial.prompt.is_empty() {
+                sections.push(initial.prompt);
+            }
+        }
+        if !input.prompt.is_empty() {
+            sections.push(input.prompt.clone());
+        }
+        let mut prompt = sections.join("\n\n");
+        if prompt.trim().is_empty() {
+            if image.is_some() {
+                prompt = "user: Image uploaded".to_string();
+            } else {
+                return Err(Box::new(Self::responses_error(ResponseError::bad_request(
+                    "input carries no message content",
+                    "input",
+                    "invalid_input",
+                ))));
+            }
+        }
+        if tools_active(&tools, &tool_choice) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&tool_appendix(&tools, &tool_choice));
+        }
+        Ok(PreparedResponse {
+            response_id: opaque_id("resp"),
+            record,
+            session_id,
+            model,
+            prompt,
+            image,
+            tools,
+            tool_choice,
+            metadata,
+            instructions,
+            previous_response_id,
+            store,
+            stream,
+            parallel_tool_calls,
+            first_turn,
+            created_new,
+            volatile,
+            lock_guard,
+            owner: owner.to_string(),
+        })
+    }
+
+    fn response_value(
+        prepared: &PreparedResponse<G>,
+        status: &str,
+        output: Vec<Value>,
+        error: Option<Value>,
+    ) -> Value {
+        response_object(ResponseObject {
+            id: &prepared.response_id,
+            model: &prepared.model,
+            status,
+            output,
+            conversation_id: prepared.record.as_ref().map(|record| record.id.as_str()),
+            previous_response_id: prepared.previous_response_id.as_deref(),
+            instructions: prepared.instructions.as_deref(),
+            metadata: prepared.metadata.clone(),
+            tools: &prepared.tools,
+            tool_choice: &prepared.tool_choice,
+            parallel_tool_calls: prepared.parallel_tool_calls,
+            store: prepared.store,
+            error,
+        })
+    }
+
+    /// Drop the routing entry when the backend session
+    /// is gone, so the next chained turn answers the
+    /// named 404 instead of failing on a dead session.
+    fn drop_dead_conversation(&self, prepared: &PreparedResponse<G>, message: &str) {
+        let dead = [
+            "status 404",
+            "status 409",
+            "archived",
+            "deleted",
+            "session unavailable",
+        ]
+        .iter()
+        .any(|marker| message.to_ascii_lowercase().contains(marker));
+        if dead && let Some(record) = &prepared.record {
+            self.conversations.remove(&prepared.owner, &record.id);
+            log(&format!(
+                "responses conversation dropped conversation={} model={}; session unavailable",
+                record.id, record.model
+            ));
+        }
+    }
+
+    /// A conversation created by a stored response
+    /// whose first turn failed has no client handle:
+    /// the error carries no conversation id. Close it
+    /// instead of holding a cap slot until expiry. An
+    /// explicit conversation stays for the retry.
+    async fn discard_new_conversation(&self, prepared: &PreparedResponse<G>) {
+        if prepared.created_new
+            && let Some(record) = &prepared.record
+            && let Some(removed) = self.conversations.remove(&prepared.owner, &record.id)
+        {
+            self.close_conversation_record(&removed).await;
+        }
+    }
+
+    fn finish_response_success(&self, prepared: &PreparedResponse<G>) {
+        if let Some(record) = &prepared.record {
+            if prepared.first_turn {
+                self.conversations.complete_first_turn(&record.id);
+            } else {
+                self.conversations.touch(&record.id);
+            }
+            self.conversations
+                .add_response(&prepared.response_id, &record.id);
+            if record.close == ConversationClose::UnmapOnly {
+                self.client.mark_seen(&record.session_id);
+            }
+        }
+    }
+
+    async fn post_responses(&self, req: Request<Incoming>) -> HttpResponse {
+        let started = Instant::now();
+        let (scope, owner) = match self.auth_identity(&req) {
+            Ok(identity) => identity,
+            Err(response) => return *response,
+        };
+        let body = match read_json_object(req).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        let mut prepared = match self.prepare_response(&body, &scope, &owner).await {
+            Ok(prepared) => prepared,
+            Err(response) => return *response,
+        };
+        log(&format!(
+            "responses model={} conversation={} session={} prompt_chars={} stream={} store={}",
+            prepared.model,
+            prepared
+                .record
+                .as_ref()
+                .map(|record| record.id.as_str())
+                .unwrap_or("-"),
+            prepared.session_id.as_deref().unwrap_or("main"),
+            prepared.prompt.chars().count(),
+            prepared.stream,
+            prepared.store,
+        ));
+        if prepared.stream {
+            return self.stream_response_api(prepared, started).await;
+        }
+        let wait_s = match self.config.reply_wait_s {
+            0 => MAX_WAIT_S,
+            wait => wait.min(MAX_WAIT_S),
+        };
+        let outcome = self
+            .ask_turn_result(
+                prepared.prompt.clone(),
+                prepared.session_id.clone(),
+                Some(wait_s),
+                started,
+                prepared.image.clone(),
+            )
+            .await;
+        let content = match outcome {
+            Ok(content) => content,
+            Err(message) => {
+                self.drop_dead_conversation(&prepared, &message);
+                self.discard_new_conversation(&prepared).await;
+                if let Some(guard) = &mut prepared.volatile {
+                    guard.close().await;
+                }
+                return Self::backend_error(message);
+            }
+        };
+        let output = if tools_active(&prepared.tools, &prepared.tool_choice) {
+            let (calls, content) = self
+                .tool_calls_with_retry(
+                    content,
+                    prepared.session_id.clone(),
+                    &prepared.tools,
+                    started,
+                )
+                .await;
+            match calls {
+                Some(calls) => calls.iter().map(function_call_item).collect(),
+                None => vec![message_item(&content)],
+            }
+        } else {
+            vec![message_item(&content)]
+        };
+        self.finish_response_success(&prepared);
+        if let Some(guard) = &mut prepared.volatile {
+            guard.close().await;
+        }
+        log(&format!(
+            "responses ok in {:.1}s model={} conversation={}",
+            started.elapsed().as_secs_f32(),
+            prepared.model,
+            prepared
+                .record
+                .as_ref()
+                .map(|record| record.id.as_str())
+                .unwrap_or("-"),
+        ));
+        json_response(
+            StatusCode::OK,
+            &Self::response_value(&prepared, "completed", output, None),
+        )
+    }
+
+    /// Streaming Responses: typed events with sequence
+    /// numbers. Live deltas ride the turn events
+    /// subscription while the wait send runs; a tool
+    /// turn buffers, so tool JSON never leaks as text.
+    /// A failure after the first event ends the stream
+    /// with `response.failed`.
+    async fn stream_response_api(
+        &self,
+        prepared: PreparedResponse<G>,
+        started: Instant,
+    ) -> HttpResponse {
+        let (tx, mut rx) = mpsc::unbounded_channel::<StreamMsg>();
+        let (abort_tx, abort_rx) = watch::channel(false);
+        let shim = self.clone();
+        tokio::spawn(async move {
+            shim.run_responses_stream(prepared, started, tx, abort_rx)
+                .await;
+        });
+        match rx.recv().await {
+            Some(StreamMsg::Frame(first)) => {
+                let body = StreamBody::new(FrameStream {
+                    rx,
+                    first: Some(first),
+                    abort: abort_tx,
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header("X-Accel-Buffering", "no")
+                    .header(header::CONNECTION, "close")
+                    .body(body.boxed())
+                    .unwrap()
+            }
+            Some(StreamMsg::Fail(message)) => Self::backend_error(message),
+            None => Self::backend_error("musegadget unreachable: stream ended".to_string()),
+        }
+    }
+
+    async fn run_responses_stream(
+        &self,
+        mut prepared: PreparedResponse<G>,
+        started: Instant,
+        tx: mpsc::UnboundedSender<StreamMsg>,
+        mut abort: watch::Receiver<bool>,
+    ) {
+        let tools_on = tools_active(&prepared.tools, &prepared.tool_choice);
+        let mut sequence = 0u64;
+        let mut send_event = |event: Value| {
+            let frame = event_frame(sequence, event);
+            sequence += 1;
+            let _ = tx.send(StreamMsg::Frame(Bytes::from(frame)));
+        };
+        send_event(json!({
+            "type": "response.created",
+            "response": Self::response_value(&prepared, "in_progress", Vec::new(), None),
+        }));
+        send_event(json!({
+            "type": "response.in_progress",
+            "response": Self::response_value(&prepared, "in_progress", Vec::new(), None),
+        }));
+        let message_id = opaque_id("msg");
+        if !tools_on {
+            send_event(json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": message_id,
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                },
+            }));
+            send_event(json!({
+                "type": "response.content_part.added",
+                "item_id": message_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            }));
+        }
+
+        // Subscribe before the send, in registry order,
+        // so live deltas land while the wait runs.
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut events_rx = None;
+        for candidate in candidates(Operation::TurnEvents, prepared.session_id.is_none()) {
+            if candidate.adapter == Adapter::Web && !self.client.web_configured() {
+                continue;
+            }
+            if let Some(rx) = self.client.events(
+                candidate.adapter,
+                prepared.session_id.as_deref(),
+                Some(ready_tx.clone()),
+                Some(stop_rx.clone()),
+            ) {
+                events_rx = Some(rx);
+                break;
+            }
+        }
+        if events_rx.is_some() {
+            let mut ready = ready_rx;
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if *ready.borrow() {
+                        break;
+                    }
+                    if ready.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+
+        let wait_s = match self.config.reply_wait_s {
+            0 => MAX_WAIT_S,
+            wait => wait.min(MAX_WAIT_S),
+        };
+        let shim = self.clone();
+        let prompt = prepared.prompt.clone();
+        let session_id = prepared.session_id.clone();
+        let image = prepared.image.clone();
+        let mut sender = tokio::spawn(async move {
+            shim.ask_turn_result(prompt, session_id, Some(wait_s), started, image)
+                .await
+        });
+        let mut translator = StreamTranslator::new();
+        let bound = self.stream_bound() + STREAM_DRAIN_SLACK;
+        let deadline = tokio::time::sleep(bound);
+        tokio::pin!(deadline);
+        let outcome: Result<String, String> = loop {
+            tokio::select! {
+                result = &mut sender => {
+                    break match result {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err("musegadget unreachable: send task ended".to_string()),
+                    };
+                }
+                item = async {
+                    match &mut events_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match item {
+                        Some(Ok(SocketItem::Event(event))) => {
+                            let delta = translator.feed(&event);
+                            if !tools_on && !delta.is_empty() {
+                                send_event(json!({
+                                    "type": "response.output_text.delta",
+                                    "item_id": message_id,
+                                    "output_index": 0,
+                                    "content_index": 0,
+                                    "delta": delta,
+                                }));
+                            }
+                        }
+                        Some(Ok(SocketItem::Result(_))) | None => {
+                            events_rx = None;
+                        }
+                        Some(Err(_)) => {
+                            // The wait send still decides the
+                            // outcome; deltas already sent stand.
+                            events_rx = None;
+                        }
+                    }
+                }
+                _ = &mut deadline => {
+                    sender.abort();
+                    break Err(format!(
+                        "stream timed out after {}s without a reply",
+                        bound.as_secs()
+                    ));
+                }
+                _ = abort.changed() => {
+                    sender.abort();
+                    let _ = stop_tx.send(true);
+                    self.client.cancel(prepared.session_id.as_deref());
+                    if let Some(guard) = &mut prepared.volatile {
+                        guard.close().await;
+                    }
+                    return;
+                }
+            }
+        };
+        let _ = stop_tx.send(true);
+        let content = match outcome {
+            Ok(content) => content,
+            Err(message) => {
+                self.drop_dead_conversation(&prepared, &message);
+                self.discard_new_conversation(&prepared).await;
+                let error = json!({"code": "backend_error", "message": message});
+                send_event(json!({
+                    "type": "response.failed",
+                    "response": Self::response_value(
+                        &prepared,
+                        "failed",
+                        Vec::new(),
+                        Some(error),
+                    ),
+                }));
+                if let Some(guard) = &mut prepared.volatile {
+                    guard.close().await;
+                }
+                return;
+            }
+        };
+        let output: Vec<Value> = if tools_on {
+            let (calls, content) = self
+                .tool_calls_with_retry(
+                    content,
+                    prepared.session_id.clone(),
+                    &prepared.tools,
+                    started,
+                )
+                .await;
+            match calls {
+                Some(calls) => {
+                    let items: Vec<Value> = calls.iter().map(function_call_item).collect();
+                    for (index, item) in items.iter().enumerate() {
+                        send_event(json!({
+                            "type": "response.output_item.added",
+                            "output_index": index,
+                            "item": item,
+                        }));
+                        send_event(json!({
+                            "type": "response.output_item.done",
+                            "output_index": index,
+                            "item": item,
+                        }));
+                    }
+                    items
+                }
+                None => {
+                    let item = json!({
+                        "id": message_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": content,
+                            "annotations": [],
+                        }],
+                    });
+                    send_event(json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": item,
+                    }));
+                    send_event(json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": item,
+                    }));
+                    vec![item]
+                }
+            }
+        } else {
+            let mut text = translator.accumulated.clone();
+            if text.is_empty() {
+                text = content.clone();
+                if !text.is_empty() {
+                    send_event(json!({
+                        "type": "response.output_text.delta",
+                        "item_id": message_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": text,
+                    }));
+                }
+            } else if content.starts_with(&text) && content.len() > text.len() {
+                let suffix = content[text.len()..].to_string();
+                send_event(json!({
+                    "type": "response.output_text.delta",
+                    "item_id": message_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": suffix,
+                }));
+                text = content.clone();
+            }
+            let item = json!({
+                "id": message_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": text,
+                    "annotations": [],
+                }],
+            });
+            send_event(json!({
+                "type": "response.output_text.done",
+                "item_id": message_id,
+                "output_index": 0,
+                "content_index": 0,
+                "text": text,
+            }));
+            send_event(json!({
+                "type": "response.content_part.done",
+                "item_id": message_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": text, "annotations": []},
+            }));
+            send_event(json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item,
+            }));
+            vec![item]
+        };
+        self.finish_response_success(&prepared);
+        send_event(json!({
+            "type": "response.completed",
+            "response": Self::response_value(&prepared, "completed", output, None),
+        }));
+        if let Some(guard) = &mut prepared.volatile {
+            guard.close().await;
+        }
+        log(&format!(
+            "responses stream ok in {:.1}s model={} conversation={}",
+            started.elapsed().as_secs_f32(),
+            prepared.model,
+            prepared
+                .record
+                .as_ref()
+                .map(|record| record.id.as_str())
+                .unwrap_or("-"),
+        ));
     }
 
     /// The audio speech endpoint: OpenAI shape in, raw
@@ -1422,6 +2581,27 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
         started: Instant,
         image: Option<ImageInput>,
     ) -> Result<String, Box<HttpResponse>> {
+        self.ask_turn_result(prompt, session_id, wait_s, started, image)
+            .await
+            .map_err(|message| {
+                Box::new(json_response(
+                    StatusCode::BAD_GATEWAY,
+                    &json!({"error": {"message": message}}),
+                ))
+            })
+    }
+
+    /// One turn and its reply text, with the failure as
+    /// a message. Responses handlers read the message to
+    /// drop a routing entry whose session is gone.
+    async fn ask_turn_result(
+        &self,
+        prompt: String,
+        session_id: Option<String>,
+        wait_s: Option<u64>,
+        started: Instant,
+        image: Option<ImageInput>,
+    ) -> Result<String, String> {
         let reply = self
             .client
             .send_turn(prompt, session_id, wait_s, image)
@@ -1431,10 +2611,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
             Ok(reply) => reply,
             Err(e) => {
                 log(&format!("chat failed after {elapsed:.1}s: {e}"));
-                return Err(Box::new(json_response(
-                    StatusCode::BAD_GATEWAY,
-                    &json!({"error": {"message": format!("musegadget unreachable: {e}")}}),
-                )));
+                return Err(format!("musegadget unreachable: {e}"));
             }
         };
         if !is_truthy(reply.get("ok").unwrap_or(&Value::Null)) {
@@ -1442,10 +2619,7 @@ impl<G: Gadget + 'static, R: ReplyWait + 'static> Shim<G, R> {
                 "chat not ok after {elapsed:.1}s: {}",
                 error_or_status(&reply)
             ));
-            return Err(Box::new(json_response(
-                StatusCode::BAD_GATEWAY,
-                &json!({"error": {"message": format!("Muse turn failed: {}", error_or_reply(&reply))}}),
-            )));
+            return Err(format!("Muse turn failed: {}", error_or_reply(&reply)));
         }
         let mut content = if wait_s.is_some() {
             wait_reply_text(&reply, elapsed)
@@ -7378,5 +8552,454 @@ mod tests {
             ]
         );
         assert_eq!(recorded[3].body["session_id"], VOLATILE_ID);
+    }
+
+    // -- Responses API (cycle 013) ---------------------------------------
+
+    async fn post_path(
+        port: u16,
+        path: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, Option<String>, Vec<u8>) {
+        http_request(port, "POST", path, Some(body), headers).await
+    }
+
+    #[tokio::test]
+    async fn responses_chain_reuses_one_volatile_session() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Delete))],
+            ..config_with_web(&base)
+        };
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": "first answer"})),
+            Ok(json!({"ok": true, "reply": "second answer"})),
+        ]));
+        let server = serve_shim(shim_with_web_noise(config, gadget.clone(), &gateway_url)).await;
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/responses",
+            r#"{"model": "scratch", "input": "first question"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let first = json_body(&raw);
+        assert_eq!(first["object"], "response");
+        assert_eq!(first["output"][0]["content"][0]["text"], "first answer");
+        assert_eq!(first["usage"]["total_tokens"], 0);
+        let response_id = first["id"].as_str().unwrap().to_string();
+        let conversation_id = first["conversation"]["id"].as_str().unwrap().to_string();
+        assert!(response_id.starts_with("resp_"));
+        assert!(conversation_id.starts_with("conv_"));
+
+        let body =
+            format!(r#"{{"previous_response_id": "{response_id}", "input": "second question"}}"#);
+        let (status, _, raw) = post_path(server.port, "/v1/responses", &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(
+            json_body(&raw)["output"][0]["content"][0]["text"],
+            "second answer"
+        );
+        // One session start for two turns, both sends to
+        // the same live session, second prompt carries
+        // only the new input.
+        assert!(wait_for_noise(&recorded, 2, Duration::from_secs(5)).await);
+        let paths = noise_paths(&recorded);
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| *path == "/session/start")
+                .count(),
+            1,
+            "{paths:?}"
+        );
+        let rename = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.path == "/session/rename")
+            .unwrap()
+            .clone();
+        assert!(
+            rename.body["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("limen-responses-scratch-")
+        );
+        {
+            let asks = gadget.ask_calls.lock().unwrap();
+            assert_eq!(asks.len(), 2);
+            assert_eq!(asks[0].1.as_deref(), Some(VOLATILE_ID));
+            assert_eq!(asks[1].1.as_deref(), Some(VOLATILE_ID));
+            assert!(asks[1].0.contains("second question"));
+            assert!(!asks[1].0.contains("first question"), "{}", asks[1].0);
+        }
+
+        let path = format!("/v1/conversations/{conversation_id}");
+        let (status, _, raw) = http_request(server.port, "DELETE", &path, None, &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(json_body(&raw)["deleted"], true);
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+        let body = format!(r#"{{"conversation": "{conversation_id}", "input": "again"}}"#);
+        let (status, _, raw) = post_path(server.port, "/v1/responses", &body, &[]).await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "conversation_not_found");
+    }
+
+    #[tokio::test]
+    async fn conversation_initial_items_and_model_prompt_first_turn_only() {
+        let mut alice = decl("alice", ModelKind::Session(THREAD_ID.to_string()));
+        alice.prompt = Some("declared prompt".to_string());
+        let config = Config {
+            auto_mark_read: false,
+            models: vec![alice],
+            ..config_open()
+        };
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": "one"})),
+            Ok(json!({"ok": true, "reply": "two"})),
+        ]));
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/conversations",
+            r#"{"model": "alice", "metadata": {"job": "batch-1"}, "items": [
+                {"type": "message", "role": "developer", "content": "initial context"}
+            ]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let conversation = json_body(&raw);
+        assert_eq!(conversation["object"], "conversation");
+        assert_eq!(conversation["metadata"]["job"], "batch-1");
+        let id = conversation["id"].as_str().unwrap().to_string();
+        assert!(gadget.ask_calls.lock().unwrap().is_empty());
+
+        let body = format!(r#"{{"conversation": {{"id": "{id}"}}, "input": "go"}}"#);
+        let (status, _, _) = post_path(server.port, "/v1/responses", &body, &[]).await;
+        assert_eq!(status, 200);
+        let body = format!(r#"{{"conversation": "{id}", "input": "again"}}"#);
+        let (status, _, _) = post_path(server.port, "/v1/responses", &body, &[]).await;
+        assert_eq!(status, 200);
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert!(asks[0].0.contains("declared prompt"), "{}", asks[0].0);
+        assert!(asks[0].0.contains("initial context"), "{}", asks[0].0);
+        assert!(!asks[1].0.contains("declared prompt"), "{}", asks[1].0);
+        assert!(!asks[1].0.contains("initial context"), "{}", asks[1].0);
+        assert_eq!(asks[0].1.as_deref(), Some(THREAD_ID));
+        assert_eq!(asks[1].1.as_deref(), Some(THREAD_ID));
+    }
+
+    #[tokio::test]
+    async fn responses_owner_scope_mismatch_and_exclusion_errors() {
+        let config = Config {
+            auto_mark_read: false,
+            api_keys: vec![api_key("key-one"), api_key("key-two")],
+            models: vec![
+                decl("alice", ModelKind::Session(THREAD_ID.to_string())),
+                decl(
+                    "bob",
+                    ModelKind::Session("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                ),
+            ],
+            ..config_open()
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "hi"}));
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        let one = [("Authorization", "Bearer key-one")];
+        let two = [("Authorization", "Bearer key-two")];
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/conversations",
+            r#"{"model": "alice"}"#,
+            &one,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let id = json_body(&raw)["id"].as_str().unwrap().to_string();
+        let path = format!("/v1/conversations/{id}");
+        let (status, _, raw) = http_request(server.port, "GET", &path, None, &two).await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "conversation_not_found");
+
+        let body = format!(r#"{{"conversation": "{id}", "model": "bob", "input": "hi"}}"#);
+        let (status, _, raw) = post_path(server.port, "/v1/responses", &body, &one).await;
+        assert_eq!(status, 400);
+        assert_eq!(json_body(&raw)["error"]["code"], "model_mismatch");
+
+        let body = format!(
+            r#"{{"conversation": "{id}", "previous_response_id": "resp_x", "input": "hi"}}"#
+        );
+        let (status, _, raw) = post_path(server.port, "/v1/responses", &body, &one).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            json_body(&raw)["error"]["code"],
+            "mutually_exclusive_parameters"
+        );
+
+        let body = format!(r#"{{"conversation": "{id}", "store": false, "input": "hi"}}"#);
+        let (status, _, raw) = post_path(server.port, "/v1/responses", &body, &one).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            json_body(&raw)["error"]["code"],
+            "mutually_exclusive_parameters"
+        );
+
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/responses",
+            r#"{"model": "alice", "input": "hi", "tools": [{"type": "web_search"}]}"#,
+            &one,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(json_body(&raw)["error"]["code"], "unsupported_tool");
+    }
+
+    #[tokio::test]
+    async fn conversation_cap_and_bound_delete_unmaps_only() {
+        let config = Config {
+            auto_mark_read: false,
+            responses_max_conversations: 1,
+            models: vec![decl("alice", ModelKind::Session(THREAD_ID.to_string()))],
+            ..config_open()
+        };
+        let gadget = Arc::new(FakeGadget::new());
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/conversations",
+            r#"{"model": "alice"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let id = json_body(&raw)["id"].as_str().unwrap().to_string();
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/conversations",
+            r#"{"model": "alice"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 429);
+        assert_eq!(json_body(&raw)["error"]["code"], "conversation_limit");
+        let path = format!("/v1/conversations/{id}");
+        let (status, _, _) = http_request(server.port, "DELETE", &path, None, &[]).await;
+        assert_eq!(status, 200);
+        let (status, _, _) = http_request(server.port, "GET", &path, None, &[]).await;
+        assert_eq!(status, 404);
+        // The slot frees after delete.
+        let (status, _, _) = post_path(
+            server.port,
+            "/v1/conversations",
+            r#"{"model": "alice"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn responses_store_false_closes_and_does_not_chain() {
+        let (base, _) = start_fake_web_gateway(200, b"{}".to_vec()).await;
+        let (gateway_url, recorded) =
+            start_fake_noise(lifecycle_responder(json!({"sessions": []}), 200)).await;
+        let config = Config {
+            models: vec![decl("scratch", ModelKind::Volatile(CloseStrategy::Delete))],
+            ..config_with_web(&base)
+        };
+        let gadget = gadget_with_reply(json!({"ok": true, "reply": "once"}));
+        let server = serve_shim(shim_with_web_noise(config, gadget, &gateway_url)).await;
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/responses",
+            r#"{"model": "scratch", "store": false, "input": "hi"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let body = json_body(&raw);
+        assert_eq!(body["store"], false);
+        assert!(body["conversation"].is_null());
+        let response_id = body["id"].as_str().unwrap().to_string();
+        assert!(wait_for_path(&recorded, "/session/delete", Duration::from_secs(5)).await);
+        let chained = format!(r#"{{"previous_response_id": "{response_id}", "input": "again"}}"#);
+        let (status, _, raw) = post_path(server.port, "/v1/responses", &chained, &[]).await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            json_body(&raw)["error"]["code"],
+            "previous_response_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_stream_typed_events() {
+        let config = Config {
+            auto_mark_read: false,
+            models: vec![decl("alice", ModelKind::Session(THREAD_ID.to_string()))],
+            ..config_open()
+        };
+        let mut gadget = FakeGadget::new()
+            .with_ask_replies(vec![Ok(json!({"ok": true, "reply": "Hello world"}))]);
+        gadget.listen_items = Mutex::new(
+            vec![
+                ev(event("message.user", "n1", "")),
+                ev(event("delta.text_append", "a1", "Hello ")),
+                ev(event("delta.text_append", "a1", "world")),
+                ev(event("delta.message_done", "a1", "Hello world")),
+            ]
+            .into(),
+        );
+        let server = serve_with(config, Arc::new(gadget), Arc::new(FakeReplyWait::new())).await;
+        let (status, content_type, raw) = post_path(
+            server.port,
+            "/v1/responses",
+            r#"{"model": "alice", "stream": true, "input": "hi"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("text/event-stream"));
+        let text = String::from_utf8_lossy(&raw);
+        let types: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("event: "))
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+            "{text}"
+        );
+        assert!(text.contains("\"sequence_number\": 9"), "{text}");
+        assert!(text.contains("Hello world"), "{text}");
+        assert!(!text.contains("[DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn responses_function_tool_round_trip() {
+        let config = Config {
+            auto_mark_read: false,
+            models: vec![decl("alice", ModelKind::Session(THREAD_ID.to_string()))],
+            ..config_open()
+        };
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": "{\"tool_calls\": [{\"name\": \"lookup\", \"arguments\": {\"q\": \"x\"}}]}"})),
+            Ok(json!({"ok": true, "reply": "found it"})),
+        ]));
+        let server = serve_with(config, gadget.clone(), Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/responses",
+            r#"{"model": "alice", "input": "look up x", "tools": [
+                {"type": "function", "name": "lookup", "description": "Look up",
+                 "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}
+            ]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        let first = json_body(&raw);
+        assert_eq!(first["output"][0]["type"], "function_call");
+        assert_eq!(first["output"][0]["name"], "lookup");
+        let call_id = first["output"][0]["call_id"].as_str().unwrap().to_string();
+        let response_id = first["id"].as_str().unwrap().to_string();
+        let body = format!(
+            r#"{{"previous_response_id": "{response_id}", "input": [
+                {{"type": "function_call_output", "call_id": "{call_id}", "output": "result-x"}}
+            ]}}"#
+        );
+        let (status, _, raw) = post_path(server.port, "/v1/responses", &body, &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(
+            json_body(&raw)["output"][0]["content"][0]["text"],
+            "found it"
+        );
+        let asks = gadget.ask_calls.lock().unwrap();
+        assert!(asks[1].0.contains("result-x"), "{}", asks[1].0);
+        assert_eq!(asks[0].1, asks[1].1);
+    }
+
+    #[tokio::test]
+    async fn responses_concurrent_turns_serialize() {
+        let config = Config {
+            auto_mark_read: false,
+            models: vec![decl("alice", ModelKind::Session(THREAD_ID.to_string()))],
+            ..config_open()
+        };
+        let gadget = Arc::new(FakeGadget::new().with_ask_replies(vec![
+            Ok(json!({"ok": true, "reply": "one"})),
+            Ok(json!({"ok": true, "reply": "two"})),
+        ]));
+        *gadget.ask_sleep.lock().unwrap() = Duration::from_millis(300);
+        let server = serve_with(config, gadget, Arc::new(FakeReplyWait::new())).await;
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/conversations",
+            r#"{"model": "alice"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let id = json_body(&raw)["id"].as_str().unwrap().to_string();
+        let body = format!(r#"{{"conversation": "{id}", "input": "hi"}}"#);
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            post_path(server.port, "/v1/responses", &body, &[]),
+            post_path(server.port, "/v1/responses", &body, &[]),
+        );
+        assert_eq!(first.0, 200);
+        assert_eq!(second.0, 200);
+        assert!(
+            started.elapsed() >= Duration::from_millis(550),
+            "turns overlapped: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_idle_expiry_unmaps() {
+        let config = Config {
+            auto_mark_read: false,
+            responses_idle_ttl: Duration::from_millis(100),
+            models: vec![decl("alice", ModelKind::Session(THREAD_ID.to_string()))],
+            ..config_open()
+        };
+        let server = serve_with(
+            config,
+            Arc::new(FakeGadget::new()),
+            Arc::new(FakeReplyWait::new()),
+        )
+        .await;
+        let (status, _, raw) = post_path(
+            server.port,
+            "/v1/conversations",
+            r#"{"model": "alice"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let id = json_body(&raw)["id"].as_str().unwrap().to_string();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let path = format!("/v1/conversations/{id}");
+        let (status, _, raw) = http_request(server.port, "GET", &path, None, &[]).await;
+        assert_eq!(status, 404);
+        assert_eq!(json_body(&raw)["error"]["code"], "conversation_not_found");
     }
 }
