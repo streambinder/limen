@@ -1,5 +1,5 @@
 # Limen: the Muse Gadget (Linux Device SDK) service from
-# facebookincubator/muse-gadget-sdk, packaged as a container image.
+# meta/muse-gadget-sdk, packaged as a container image.
 # Built and published to GHCR by the limen push workflow; hosts
 # consume the published image and never build it locally.
 # The image carries org.opencontainers.image.source, set by the
@@ -21,8 +21,8 @@ RUN cargo build --release --locked
 
 FROM docker.io/library/debian:bookworm-slim
 
-# Pinned upstream commit of facebookincubator/muse-gadget-sdk.
-ARG MUSEGADGET_COMMIT=6a1630e38ee1444b648beea70b02a2ef10bc9ac1
+# Pinned upstream commit of meta/muse-gadget-sdk.
+ARG MUSEGADGET_COMMIT=4b7ad0f4b8cfd443b4e1a9581cadf96c4f60cd9c
 
 # python3-dbus / python3-gi / python3-cryptography come from the distro,
 # exactly like the upstream installer does on Debian/Raspberry Pi OS.
@@ -33,7 +33,7 @@ RUN apt-get update \
         curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL "https://github.com/facebookincubator/muse-gadget-sdk/archive/${MUSEGADGET_COMMIT}.tar.gz" -o /tmp/sdk.tgz \
+RUN curl -fsSL "https://github.com/meta/muse-gadget-sdk/archive/${MUSEGADGET_COMMIT}.tar.gz" -o /tmp/sdk.tgz \
     && mkdir -p /opt/src \
     && tar -xzf /tmp/sdk.tgz -C /opt/src --strip-components=1 \
     && python3 -m venv --system-site-packages /opt/musegadget/venv \

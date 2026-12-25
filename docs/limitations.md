@@ -3,7 +3,7 @@
 - **Live thread deltas need the web credential.** The gadget
   subscription emits `delta.*` events only for turns in the
   primary session (upstream issue
-  [#330](https://github.com/facebookincubator/muse-gadget-sdk/issues/330)
+  [#330](https://github.com/meta/muse-gadget-sdk/issues/330)
   records the discussion). A per-session web subscription emits
   live deltas for thread sessions, including gadget-sent turns.
   Without a web credential a thread turn answers through the wait

@@ -205,7 +205,7 @@ state directory with mode 600. Pairing data stays in the state
 volume across restarts. Re-pairing is not needed after a redeploy.
 
 For the official pairing guide, read the Linux SDK readme:
-<https://github.com/facebookincubator/muse-gadget-sdk/blob/main/linux/README.md>.
+<https://github.com/meta/muse-gadget-sdk/blob/main/linux/README.md>.
 Get an SDK token first. Every gadget needs one to pair.
 
 ## Client configuration

@@ -23,7 +23,7 @@ The OpenAI Chat API reference describes that surface:
 <https://platform.openai.com/docs/api-reference/chat>.
 
 Limen does not reimplement Muse. It wraps the upstream SDK
-([facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk),
+([meta/muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk),
 pinned in the Dockerfile) and adds two local patches: one raises the
 chat timeout, one streams subscription events over the local socket.
 The upstream SDK owns the protocol. The shim owns the HTTP surface.
