@@ -750,6 +750,92 @@ fn normalize_row(row: &Value, target: Option<&str>) -> Option<Value> {
     Some(json!({"event": name, "text": text}))
 }
 
+/// Sequence fields observed on accepted subscription rows.
+/// The live probe of cycle 017 proved the field paths but
+/// no replay after a cursor, so the shim only records a
+/// per-subscription summary: a future mid-turn loss then
+/// carries the cursor state needed to judge a resume
+/// design. Row text never enters the summary.
+#[derive(Debug, Default)]
+struct SequenceSummary {
+    rows: u64,
+    delta_rows: u64,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+    max_seq: Option<u64>,
+    seq_regressions: u64,
+    last_delta_seq: Option<u64>,
+    max_delta_seq: Option<u64>,
+    last_message_seq: Option<u64>,
+    max_chat_event_seq: Option<u64>,
+}
+
+impl SequenceSummary {
+    fn observe(&mut self, row: &Value, name: &str) {
+        self.rows += 1;
+        if let Some(seq) = row.get("seq").and_then(Value::as_u64) {
+            if self.first_seq.is_none() {
+                self.first_seq = Some(seq);
+            }
+            if self.last_seq.is_some_and(|last| seq <= last) {
+                self.seq_regressions += 1;
+            }
+            self.last_seq = Some(seq);
+            self.max_seq = Some(self.max_seq.map_or(seq, |max| max.max(seq)));
+        }
+        let payload = row.get("payload");
+        if name.starts_with("delta.") {
+            self.delta_rows += 1;
+            if let Some(seq) = payload
+                .and_then(|payload| payload.get("seq"))
+                .and_then(Value::as_u64)
+            {
+                self.last_delta_seq = Some(seq);
+                self.max_delta_seq = Some(self.max_delta_seq.map_or(seq, |max| max.max(seq)));
+            }
+            if let Some(seq) = payload
+                .and_then(|payload| payload.get("message_seq"))
+                .and_then(Value::as_u64)
+            {
+                self.last_message_seq = Some(seq);
+            }
+        }
+        let chat_event_seq = payload
+            .and_then(|payload| payload.get("chat_event_seq"))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                payload
+                    .and_then(|payload| payload.get("payload"))
+                    .and_then(|nested| nested.get("chat_event_seq"))
+                    .and_then(Value::as_u64)
+            });
+        if let Some(seq) = chat_event_seq {
+            self.max_chat_event_seq = Some(self.max_chat_event_seq.map_or(seq, |max| max.max(seq)));
+        }
+    }
+
+    fn log_line(&self) -> String {
+        fn field(value: Option<u64>) -> String {
+            value.map_or_else(|| "-".to_string(), |value| value.to_string())
+        }
+        format!(
+            "noise subscribe sequences rows={} delta_rows={} seq_first={} seq_last={} \
+             seq_max={} seq_regressions={} delta_seq_last={} delta_seq_max={} \
+             message_seq_last={} chat_event_seq_max={}",
+            self.rows,
+            self.delta_rows,
+            field(self.first_seq),
+            field(self.last_seq),
+            field(self.max_seq),
+            self.seq_regressions,
+            field(self.last_delta_seq),
+            field(self.max_delta_seq),
+            field(self.last_message_seq),
+            field(self.max_chat_event_seq),
+        )
+    }
+}
+
 /// Forward every complete NDJSON row in `buffer` as a
 /// normalized event. Returns false when the receiver is
 /// gone. The translator emits nothing before the turn user
@@ -761,6 +847,7 @@ fn forward_rows(
     buffer: &mut Vec<u8>,
     target: Option<&str>,
     user_sent: &mut bool,
+    sequences: &mut SequenceSummary,
     tx: &mpsc::UnboundedSender<Result<SocketItem, String>>,
 ) -> bool {
     while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
@@ -772,6 +859,7 @@ fn forward_rows(
             continue;
         };
         let name = event.get("event").and_then(Value::as_str).unwrap_or("");
+        sequences.observe(&row, name);
         if name == "message.user" {
             *user_sent = true;
         } else if name == "delta.message_start" && !*user_sent {
@@ -1124,6 +1212,7 @@ impl NoiseClient {
         let head_deadline = Instant::now() + self.exchange_timeout;
         let mut buffer: Vec<u8> = Vec::new();
         let mut user_sent = false;
+        let mut sequences = SequenceSummary::default();
         loop {
             if !head_seen && Instant::now() >= head_deadline {
                 let _ = tx.send(Err("web chat.subscribe timed out".to_string()));
@@ -1167,7 +1256,7 @@ impl NoiseClient {
                         let _ = ready.send(true);
                     }
                     buffer.extend_from_slice(&response.body);
-                    if !forward_rows(&mut buffer, thread_id, &mut user_sent, &tx) {
+                    if !forward_rows(&mut buffer, thread_id, &mut user_sent, &mut sequences, &tx) {
                         break;
                     }
                     if response.end_body {
@@ -1179,7 +1268,7 @@ impl NoiseClient {
                         continue;
                     }
                     buffer.extend_from_slice(&chunk.data);
-                    if !forward_rows(&mut buffer, thread_id, &mut user_sent, &tx) {
+                    if !forward_rows(&mut buffer, thread_id, &mut user_sent, &mut sequences, &tx) {
                         break;
                     }
                     if chunk.end_body {
@@ -1197,6 +1286,9 @@ impl NoiseClient {
                 }
                 _ => continue,
             }
+        }
+        if head_seen {
+            log(&sequences.log_line());
         }
         tunnel.close().await;
     }
@@ -2688,6 +2780,48 @@ pub(crate) mod tests {
             json!({"event": "delta.text_append", "text": "y"})
         );
         assert!(normalize_row(&json!({"payload": {}}), None).is_none());
+    }
+
+    #[test]
+    fn sequence_summary_tracks_proven_fields() {
+        let mut summary = SequenceSummary::default();
+        assert_eq!(
+            summary.log_line(),
+            "noise subscribe sequences rows=0 delta_rows=0 seq_first=- seq_last=- \
+             seq_max=- seq_regressions=0 delta_seq_last=- delta_seq_max=- \
+             message_seq_last=- chat_event_seq_max=-"
+        );
+        summary.observe(
+            &json!({"event": "message.user", "seq": 10,
+                    "payload": {"seq": 10, "payload": {"chat_event_seq": 10}}}),
+            "message.user",
+        );
+        summary.observe(
+            &json!({"event": "delta.message_start", "seq": 20,
+                    "payload": {"seq": 1, "message_seq": 11}}),
+            "delta.message_start",
+        );
+        summary.observe(
+            &json!({"event": "delta.text_append", "seq": 21,
+                    "payload": {"seq": 2, "message_seq": 11, "text": "x"}}),
+            "delta.text_append",
+        );
+        summary.observe(
+            &json!({"event": "message.user", "seq": 10,
+                    "payload": {"chat_event_seq": 10}}),
+            "message.user",
+        );
+        summary.observe(
+            &json!({"event": "delta.message_done", "seq": 22,
+                    "payload": {"seq": 3, "message_seq": 11}}),
+            "delta.message_done",
+        );
+        assert_eq!(
+            summary.log_line(),
+            "noise subscribe sequences rows=5 delta_rows=3 seq_first=10 seq_last=22 \
+             seq_max=22 seq_regressions=1 delta_seq_last=3 delta_seq_max=3 \
+             message_seq_last=11 chat_event_seq_max=10"
+        );
     }
 
     // -- session lifecycle -------------------------------------------------
