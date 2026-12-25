@@ -85,10 +85,10 @@ def _update_reply(reply: Reply, name: str, payload: dict) -> Reply:
 ''',
     ),
     (
-        """        if name == "delta.message_done" or payload.get("display_text_ready") is not False:
+        """        if ready:
             done = True
 """,
-        """        if name == "delta.message_done" or payload.get("display_text_ready") is not False:
+        """        if ready:
             done = True
         widgets = _option_widgets(payload) or widgets
 """,

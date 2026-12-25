@@ -122,6 +122,12 @@ def test_update_reply_carries_widgets_and_keeps_them(patched_sdk):
     assert reply.widgets == (
         {"id": "widget-1", "kind": "option", "options": ["Yes, repair it", "Wait, talk first"]},
     )
+    stale = {"display_text": "stale", "widgets": [_widget("stale", ("No",))]}
+    reply = muse_turn._update_reply(reply, "delta.message_done", stale)
+    assert reply.widgets[0]["id"] == "widget-1"
+    row = {"display_text": "Pick again", "widgets": [_widget("widget-2", ("Go",))]}
+    reply = muse_turn._update_reply(reply, "message.assistant", row)
+    assert reply.widgets == ({"id": "widget-2", "kind": "option", "options": ["Go"]},)
 
 
 def test_reply_defaults_to_no_widgets(patched_sdk):

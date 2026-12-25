@@ -32,8 +32,8 @@ import sys
 
 SERVICE_PATCHES = [
     (
-        "import asyncio\nimport base64\nimport json\n",
-        "import asyncio\nimport collections\nimport base64\nimport json\n",
+        "import asyncio\nimport base64\nimport concurrent.futures\n",
+        "import asyncio\nimport base64\nimport collections\nimport concurrent.futures\n",
     ),
     (
         "MAX_LOCAL_REQUEST = 4 * 1024 * 1024  # room for a 2 MiB image in base64\n",
