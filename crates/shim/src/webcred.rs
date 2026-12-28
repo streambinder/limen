@@ -30,7 +30,7 @@ use bytes::Bytes;
 use cookie_store::{CookieStore, RawCookie};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, Uri};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::{ConfigBuilderExt, HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -51,9 +51,12 @@ pub type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 /// native roots, HTTP/1.1. The derivation measurement ran on
 /// exactly this stack.
 pub fn build_https_client() -> Result<HttpsClient, String> {
-    let https = HttpsConnectorBuilder::new()
+    let tls = rustls::ClientConfig::builder()
         .with_native_roots()
         .map_err(|err| format!("cannot load native root certificates: {err}"))?
+        .with_no_client_auth();
+    let https = HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
         .https_or_http()
         .enable_http1()
         .build();
